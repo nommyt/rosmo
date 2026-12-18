@@ -1,0 +1,255 @@
+//! Compute backend shared by Metal and Vulkan. Each worker keeps its own
+//! reusable upload/readback buffers. The UI never waits on a GPU fence.
+use crate::edit::{Grade, Render};
+use anyhow::{Context, Result, bail, ensure};
+use glam::Mat3;
+use pollster::block_on;
+use std::{cell::RefCell, sync::OnceLock};
+use wgpu::*;
+static DEVICE: OnceLock<Result<Engine, String>> = OnceLock::new();
+thread_local! {static SCRATCH:RefCell<Option<Buffers>>=const{RefCell::new(None)};}
+struct Engine {
+    device: Device,
+    queue: Queue,
+    pipeline: ComputePipeline,
+    name: String,
+    limit: u64,
+}
+struct Buffers {
+    src: Buffer,
+    out: Buffer,
+    params: Buffer,
+    lut: Buffer,
+    flow: Buffer,
+    read: Buffer,
+    bind: BindGroup,
+    sizes: [usize; 3],
+}
+fn device() -> Option<&'static Engine> {
+    DEVICE
+        .get_or_init(|| match Engine::init() {
+            Ok(g) => {
+                eprintln!("rosmo: {}", g.name);
+                Ok(g)
+            }
+            Err(e) => {
+                eprintln!("rosmo: using CPU ({e:#})");
+                Err(e.to_string())
+            }
+        })
+        .as_ref()
+        .ok()
+}
+pub fn label() -> String {
+    match DEVICE.get() {
+        Some(Ok(g)) => g.name.clone(),
+        Some(Err(_)) => "CPU".into(),
+        None => "Initializing".into(),
+    }
+}
+pub fn try_render(r: &Render) -> Option<Vec<u8>> {
+    let engine = device()?;
+    SCRATCH.with_borrow_mut(|cache| match engine.render(r, cache) {
+        Ok(buf) => Some(buf),
+        Err(e) => {
+            eprintln!("rosmo: CPU fallback: {e:#}");
+            *cache = None;
+            None
+        }
+    })
+}
+impl Engine {
+    fn init() -> Result<Self> {
+        ensure!(std::env::var_os("ROSMO_CPU").is_none(), "CPU requested");
+        let mut desc = InstanceDescriptor::new_without_display_handle();
+        desc.backends = if cfg!(target_os = "macos") {
+            Backends::METAL
+        } else {
+            Backends::VULKAN
+        };
+        let instance = Instance::new(desc);
+        let adapter = block_on(instance.request_adapter(&RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+            ..Default::default()
+        }))?;
+        let info = adapter.get_info();
+        ensure!(
+            info.device_type != DeviceType::Cpu || std::env::var_os("ROSMO_SOFTWARE_GPU").is_some(),
+            "Software adapter"
+        );
+        let limits = adapter.limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            .min(256 << 20);
+        let (device, queue) = block_on(adapter.request_device(&DeviceDescriptor {
+            required_limits: Limits {
+                max_storage_buffer_binding_size: limit,
+                ..Limits::default()
+            },
+            ..Default::default()
+        }))?;
+        let errors = device.push_error_scope(ErrorFilter::Validation);
+        let module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Rosmo stitch"),
+            source: ShaderSource::Wgsl(include_str!("stitch.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            module: &module,
+            layout: None,
+            entry_point: Some("render"),
+            label: None,
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        if let Some(error) = block_on(errors.pop()) {
+            bail!("{error}")
+        }
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            name: format!("{:?} · {}", info.backend, info.name),
+            limit,
+        })
+    }
+    fn buffers(&self, sizes: [usize; 3]) -> Buffers {
+        let make = |n, usage| {
+            self.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: n as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let upload = BufferUsages::STORAGE | BufferUsages::COPY_DST;
+        let src = make(sizes[0], upload);
+        let out = make(sizes[1], BufferUsages::STORAGE | BufferUsages::COPY_SRC);
+        let read = make(sizes[1], BufferUsages::MAP_READ | BufferUsages::COPY_DST);
+        let lut = make(sizes[2], upload);
+        let params = make(16 * 24, upload);
+        let flow = make(8192, upload);
+        let entries: Vec<_> = [&src, &out, &params, &lut, &flow]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        let bind = self.device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        Buffers {
+            src,
+            out,
+            read,
+            lut,
+            flow,
+            params,
+            bind,
+            sizes,
+        }
+    }
+    fn render(&self, r: &Render, cache: &mut Option<Buffers>) -> Result<Vec<u8>> {
+        let (w, h) = r.dims;
+        let deep = r.frame.deep;
+        let bytes = w * h * if deep { 6 } else { 4 };
+        let table: Vec<[f32; 4]> = r
+            .lut
+            .map(|l| l.table.iter().map(|p| p.extend(0.).to_array()).collect())
+            .unwrap_or_default();
+        let sizes = [r.frame.data.len(), bytes, table.len().max(1) * 16];
+        ensure!(
+            w.is_multiple_of(2)
+                && sizes
+                    .iter()
+                    .all(|n| (*n as u64) <= self.limit && n.is_multiple_of(4)),
+            "Unsupported GPU buffer size"
+        );
+        if cache.as_ref().is_none_or(|c| c.sizes != sizes) {
+            *cache = Some(self.buffers(sizes))
+        }
+        let b = cache.as_ref().context("GPU scratch")?;
+        let mut p = [[0f32; 4]; 24];
+        let e = r.e;
+        p[0] = [w as f32, h as f32, r.frame.side as f32, deep as u8 as f32];
+        p[1] = [
+            (e.format == 3) as u8 as f32,
+            2. * (e.at(r.f)[3].to_radians() / 2.).tan() / w as f32,
+            r.flow.0.len() as f32,
+            e.lut_strength / 100.,
+        ];
+        for (i, q) in [
+            r.rotation(),
+            r.rig.lenses[0].rotation,
+            r.rig.lenses[1].rotation,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, v) in Mat3::from_quat(q).to_cols_array_2d().iter().enumerate() {
+                p[i * 3 + j + 2][..3].copy_from_slice(v);
+            }
+        }
+        for (i, l) in r.rig.lenses.iter().enumerate() {
+            p[11 + i * 3] = [l.focal.x, l.focal.y, l.center.x, l.center.y];
+            p[12 + i * 3].copy_from_slice(&l.k[..4]);
+            p[13 + i * 3][0] = l.k[4];
+        }
+        p[17] = Grade::new(e, None)
+            .gain
+            .extend(1. + e.grade[1] / 100.)
+            .to_array();
+        p[18] = [
+            1. + e.grade[2] / 100.,
+            e.grade[5] / 100.,
+            e.grade[6] / 100.,
+            0.,
+        ];
+        p[19] = [
+            e.tone[0] * 0.0025,
+            e.tone[1] * 0.0025,
+            2f32.powf(-e.tone[2] / 100.),
+            e.tone[3] * 0.01,
+        ];
+        let (s, c) = e.tone[4].to_radians().sin_cos();
+        p[20] = [s, c, 0., 0.];
+        if let Some(l) = r.lut {
+            p[21] = l.min.extend(l.size as f32).to_array();
+            p[22] = l.scale.extend(0.).to_array();
+            self.queue
+                .write_buffer(&b.lut, 0, bytemuck::cast_slice(&table));
+        }
+        if !r.flow.0.is_empty() {
+            self.queue
+                .write_buffer(&b.flow, 0, bytemuck::cast_slice(&r.flow.0));
+            self.queue
+                .write_buffer(&b.flow, 4096, bytemuck::cast_slice(&r.flow.1))
+        }
+        self.queue.write_buffer(&b.src, 0, &r.frame.data);
+        self.queue
+            .write_buffer(&b.params, 0, bytemuck::cast_slice(&p));
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &b.bind, &[]);
+            pass.dispatch_workgroups((w as u32).div_ceil(16), (h as u32).div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&b.out, 0, &b.read, 0, bytes as u64);
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slice = b.read.slice(..);
+        slice.map_async(MapMode::Read, move |v| {
+            let _ = tx.send(v);
+        });
+        self.device.poll(PollType::wait_indefinitely())?;
+        rx.recv()??;
+        let out = slice.get_mapped_range()?.to_vec();
+        b.read.unmap();
+        Ok(out)
+    }
+}

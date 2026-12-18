@@ -1,0 +1,1914 @@
+use crate::{
+    edit::{DJI_LUT, Edit, wrap},
+    state::State,
+};
+use rune::{
+    Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Phase, ScrollSpec, SurfaceFit, Tx, col,
+    el, icon, row, text, tok::TextStyle,
+};
+use std::{path::Path, sync::atomic::Ordering};
+
+const BG: u32 = 0x101115;
+const PANEL: u32 = 0x191b20;
+const FAINT: u32 = 0x24272e;
+const LINE: u32 = 0x30343d;
+const LIGHT: u32 = 0xf0f1f5;
+const DIM: u32 = 0xa1a7b4;
+const BLUE: u32 = 0x7ebaff;
+const MINT: u32 = 0x73efd1;
+const INK: u32 = 0x102923;
+const LEFT: f32 = 232.;
+const RIGHT: f32 = 292.;
+const PAD: f32 = 18.;
+const TRACK: f32 = RIGHT - PAD * 2.;
+
+macro_rules! glyph{
+    ($name:ident,$path:literal)=>{
+        static $name:Icon=Icon{name:stringify!($name),view:24.,body:concat!(r#"<path fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.8" d=""#,$path,r#""/>"#)};
+    }
+}
+glyph!(
+    LOGO,
+    "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M2 12c2-8 18-8 20 0C20 20 4 20 2 12Zm10-10c-7 4-7 16 0 20 7-4 7-16 0-20Z"
+);
+glyph!(FOLDER, "M2 6V4h8l3 3h9v13H2ZM2 10h20");
+glyph!(ADD, "M12 4v16M4 12h16");
+glyph!(UNDO, "M8 4 3 9l5 5M3 9h11a6 6 0 0 1 0 12h-3");
+glyph!(REDO, "M16 4l5 5-5 5m5-5H10a6 6 0 0 0 0 12h3");
+glyph!(UP, "M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5");
+glyph!(BACK, "M5 5v14m14-14L9 12l10 7V5Z");
+glyph!(NEXT, "M19 5v14M5 5l10 7-10 7V5Z");
+glyph!(KEY, "M12 2 22 12 12 22 2 12Z");
+glyph!(SOUND, "M3 9h4l6-5v16l-6-5H3Zm13-1q4 4 0 8m3-11q6 7 0 14");
+glyph!(MUTE, "M3 9h4l6-5v16l-6-5H3Zm13 1 6 5m0-5-6 5");
+glyph!(
+    CAM,
+    "M3 7h4l2-3h6l2 3h4v13H3ZM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"
+);
+glyph!(COMPARE, "M12 2v20M9 5H3v14h6m6-14h6v14h-6");
+glyph!(FRAME, "M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5m6-3h6m-3-3v6");
+glyph!(RESET, "M3 4v6h6m-6 0a9 9 0 1 1 1 7");
+static PLAY: Icon = Icon {
+    name: "play",
+    view: 24.,
+    body: r#"<path fill="currentColor" d="M6 3v18l15-9Z"/>"#,
+};
+static PAUSE: Icon = Icon {
+    name: "pause",
+    view: 24.,
+    body: r#"<path fill="currentColor" d="M5 4h5v16H5zm9 0h5v16h-5Z"/>"#,
+};
+
+fn c(rgb: u32) -> Color {
+    Color::srgb(rgb)
+}
+fn label(t: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
+    text(t.into())
+        .font(TextStyle::new(size, weight))
+        .color(c(color))
+}
+fn mono(t: impl Into<String>, size: f32, color: u32) -> El {
+    text(t.into())
+        .font(TextStyle::new(size, 500.).mono())
+        .color(c(color))
+}
+fn heading(t: &str) -> El {
+    label(t, 14., 600., LIGHT)
+}
+fn line() -> El {
+    el().h(1.).w_full().fill(c(LINE))
+}
+fn spacer() -> El {
+    el().grow(1.)
+}
+fn base(key: &str, name: &str) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(name.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .center()
+        .radius(6.)
+        .h(30.)
+        .gap(6.)
+        .hover(c(0x383c46))
+        .press(c(LINE))
+}
+fn btn(key: &str, name: &str, f: impl Fn(&mut State) + 'static) -> El {
+    base(key, name)
+        .px(10.)
+        .fill(c(FAINT))
+        .child(label(name, 12., 500., LIGHT))
+        .on_press(f)
+}
+fn tool(key: &str, name: &str, glyph: &'static Icon, f: impl Fn(&mut State) + 'static) -> El {
+    base(key, name)
+        .w(30.)
+        .child(icon(glyph, 16.).color(c(LIGHT)))
+        .on_press(f)
+}
+fn primary(key: &str, name: &str) -> El {
+    base(key, name)
+        .px(15.)
+        .h(34.)
+        .fill(c(MINT))
+        .hover(c(0xa2ffe6))
+        .child(icon(&UP, 16.).color(c(INK)))
+        .child(label(name, 13., 600., INK))
+}
+fn choose(s: &mut State, tx: &mut Tx) {
+    s.pause();
+    tx.open_files(
+        FileDialogOptions {
+            title: "Import Osmo 360 footage".into(),
+            filters: vec![("Osmo 360".into(), vec!["osv".into(), "OSV".into()])],
+            ..Default::default()
+        },
+        |s: &mut State, result, _| match result {
+            Ok(Some(files)) => s.import(&files),
+            Err(e) => s.status = e.to_string(),
+            _ => {}
+        },
+    );
+}
+fn folder(s: &mut State, tx: &mut Tx) {
+    s.pause();
+    tx.open_folder(
+        FileDialogOptions {
+            title: "Import folder".into(),
+            ..Default::default()
+        },
+        |s: &mut State, result, _| match result {
+            Ok(Some(p)) => s.import(&[p]),
+            Err(e) => s.status = e.to_string(),
+            _ => {}
+        },
+    );
+}
+fn export_dialog(s: &mut State, tx: &mut Tx, still: bool) {
+    s.pause();
+    let Some(clip) = s.clip.as_ref() else { return };
+    let ext = if still { "png" } else { "mp4" };
+    let stem = clip.path.file_stem().unwrap().to_string_lossy();
+    let name = if still {
+        format!("{stem}-{}.png", s.frame)
+    } else {
+        format!("{stem}-rosmo.mp4")
+    };
+    tx.save_file(
+        FileDialogOptions {
+            title: "Export".into(),
+            file_name: Some(name),
+            filters: vec![(ext.to_uppercase(), vec![ext.into()])],
+            ..Default::default()
+        },
+        move |s: &mut State, result, _| match result {
+            Ok(Some(mut p)) => {
+                p.set_extension(ext);
+                if still { s.still(p) } else { s.export(p) }
+            }
+            Err(e) => s.status = e.to_string(),
+            _ => {}
+        },
+    );
+}
+fn header(s: &State) -> El {
+    let mut bar = row()
+        .h(60.)
+        .px(18.)
+        .gap(8.)
+        .center_y()
+        .fill(c(PANEL))
+        .child(icon(&LOGO, 29.).color(c(MINT)))
+        .child(label("rosmo", 22., 650., LIGHT))
+        .child(el().w(1.).h(24.).mx(12.).fill(c(LINE)))
+        .child(
+            base("import", "Import files")
+                .px(12.)
+                .fill(c(LINE))
+                .child(icon(&ADD, 16.).color(c(LIGHT)))
+                .child(label("Import", 13., 550., LIGHT))
+                .on_press(choose),
+        )
+        .child(
+            base("folder", "Open folder")
+                .w(32.)
+                .child(icon(&FOLDER, 17.).color(c(DIM)))
+                .on_press(folder),
+        )
+        .child(spacer());
+    if let Some(clip) = &s.clip {
+        bar = bar
+            .child(label(
+                clip.path.file_name().unwrap().to_string_lossy(),
+                13.,
+                550.,
+                LIGHT,
+            ))
+            .child(spacer())
+            .child(
+                tool("undo", "Undo", &UNDO, |s| s.restore(false)).opacity(if s.undo.is_empty() {
+                    0.35
+                } else {
+                    1.
+                }),
+            )
+            .child(
+                tool("redo", "Redo", &REDO, |s| s.restore(true)).opacity(if s.redo.is_empty() {
+                    0.35
+                } else {
+                    1.
+                }),
+            )
+            .child(el().w(1.).h(20.).mx(5.).fill(c(LINE)))
+            .child(
+                base("photo", "Save current frame")
+                    .w(34.)
+                    .child(icon(&CAM, 17.).color(c(LIGHT)))
+                    .on_press(|s: &mut State, tx: &mut Tx| export_dialog(s, tx, true)),
+            );
+    }
+    if let Some(job) = &s.job {
+        if job.still {
+            return bar.child(label("Saving frame…", 12., 550., MINT));
+        }
+        bar = bar
+            .child(mono(
+                format!("{:.0}%", job.done as f64 * 100. / job.total as f64),
+                13.,
+                MINT,
+            ))
+            .child(btn("cancel", "Cancel", |s| {
+                if let Some(j) = &s.job {
+                    j.cancel.store(true, Ordering::Relaxed)
+                }
+            }));
+    } else if s.clip.is_some() {
+        bar = bar.child(primary("export", "Export").on_press(|s: &mut State| {
+            s.pause();
+            s.tab = 2
+        }));
+    }
+    bar
+}
+
+fn library(s: &State, h: f32) -> El {
+    let mut list = col()
+        .key("library")
+        .w(LEFT)
+        .h(h - 50.)
+        .px(10.)
+        .gap(5.)
+        .scroll(ScrollSpec::default());
+    for (i, item) in s.items.iter().enumerate() {
+        let selected = Some(i) == s.selected;
+        let stem = item.path.file_stem().unwrap().to_string_lossy();
+        let parts: Vec<_> = stem.split('_').collect();
+        let (title, desc) = if parts.len() >= 3 && parts[1].len() == 14 && parts[1].is_ascii() {
+            let d = parts[1];
+            (
+                format!("CAM {}", parts[2]),
+                format!("{}/{}  {}:{}", &d[4..6], &d[6..8], &d[8..10], &d[10..12]),
+            )
+        } else {
+            (stem.chars().take(12).collect(), "OSV".into())
+        };
+        list = list.child(
+            row()
+                .key(format!("clip{i}"))
+                .on_visible(move |s: &mut State, visible, tx| {
+                    if visible {
+                        s.request_cover(i);
+                        tx.wake_after(std::time::Duration::from_millis(10))
+                    }
+                })
+                .role("button")
+                .label(stem.to_string())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w(LEFT - 20.)
+                .h(69.)
+                .px(8.)
+                .gap(11.)
+                .center_y()
+                .radius(7.)
+                .fill(c(if selected { 0x203c38 } else { PANEL }))
+                .border(1., c(if selected { MINT } else { PANEL }))
+                .hover(c(FAINT))
+                .child(
+                    el().size(88., 50.)
+                        .radius(4.)
+                        .fill(c(BG))
+                        .pixels_fit(&item.cover, SurfaceFit::Fill),
+                )
+                .child(
+                    col()
+                        .gap(5.)
+                        .child(label(title, 13., 600., if selected { MINT } else { LIGHT }))
+                        .child(label(
+                            if item.bad { "Unavailable".into() } else { desc },
+                            11.,
+                            450.,
+                            DIM,
+                        )),
+                )
+                .on_press(move |s: &mut State| s.select(i)),
+        );
+    }
+    col()
+        .size(LEFT, h)
+        .fill(c(PANEL))
+        .child(
+            row()
+                .h(50.)
+                .px(18.)
+                .center_y()
+                .child(heading("Media"))
+                .child(spacer())
+                .child(mono(
+                    format!(
+                        "{} clip{}",
+                        s.items.len(),
+                        if s.items.len() == 1 { "" } else { "s" }
+                    ),
+                    11.,
+                    DIM,
+                )),
+        )
+        .child(list)
+}
+
+fn segment<const N: usize>(
+    id: &'static str,
+    options: [&str; N],
+    active: u8,
+    change: fn(&mut State, u8),
+) -> El {
+    let mut r = row()
+        .size(TRACK, 34.)
+        .padding(3.)
+        .gap(3.)
+        .radius(7.)
+        .fill(c(BG));
+    for (i, name) in options.iter().enumerate() {
+        let on = active == i as u8;
+        r = r.child(
+            base(&format!("{id}{i}"), name)
+                .w((TRACK - 3. * (N + 1) as f32) / N as f32)
+                .h(28.)
+                .radius(5.)
+                .fill(c(if on { LINE } else { BG }))
+                .child(label(*name, 12., 550., if on { MINT } else { DIM }))
+                .on_press(move |s: &mut State| change(s, i as u8)),
+        );
+    }
+    r
+}
+fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
+    let m = &s.edit.sound;
+    let v = match i {
+        0..=3 => s.live.unwrap_or_else(|| s.edit.at(s.frame))[i],
+        4..=10 => s.edit.grade[i - 4],
+        11..=15 => s.edit.tone[i - 11],
+        16 => s.edit.lut_strength,
+        17 => m.original,
+        18 => m.volume,
+        19 => m.start,
+        20 => m.offset,
+        21 => m.duration,
+        22 => m.fade_in,
+        23 => m.fade_out,
+        24 => s.edit.tracking.as_ref().map_or(65., |t| t.smooth),
+        _ => unreachable!(),
+    };
+    let x = ((v - lo) / (hi - lo)).clamp(0., 1.) * TRACK;
+    let origin = if lo < 0. { -lo / (hi - lo) * TRACK } else { 0. };
+    let value = match i {
+        0..=3 | 15 => format!("{v:.1}°"),
+        4 => format!("{v:+.2} EV"),
+        16..=18 | 24 => format!("{v:.0}%"),
+        19.. => format!("{v:.2} s"),
+        _ => format!("{v:+.0}"),
+    };
+    let tint = match i {
+        7 if v < 0. => 0x75adff,
+        7 => 0xffb862,
+        8 if v > 0. => 0xff92d7,
+        24 => BLUE,
+        17.. => 0xb19aff,
+        _ => MINT,
+    };
+    let update = move |s: &mut State, v: f32, done: bool| {
+        let m = &mut s.edit.sound;
+        match i {
+            0..=3 => {
+                let mut cam = s.live.unwrap_or_else(|| s.edit.at(s.frame));
+                cam[i] = v;
+                return s.camera_drag(cam, done);
+            }
+            4..=10 => s.edit.grade[i - 4] = v,
+            11..=15 => s.edit.tone[i - 11] = v,
+            16 => s.edit.lut_strength = v,
+            17 => m.original = v,
+            18 => m.volume = v,
+            19 => m.start = v,
+            20 => {
+                m.offset = v;
+                m.duration = m.duration.min((hi + 0.01 - v).max(0.001))
+            }
+            21 => m.duration = v,
+            22 => m.fade_in = v,
+            23 => m.fade_out = v,
+            24 => {
+                if let Some(t) = &mut s.edit.tracking {
+                    t.smooth = v;
+                    s.changed()
+                }
+                return;
+            }
+            _ => unreachable!(),
+        }
+        if i >= 17 {
+            m.fade_in = m.fade_in.min(m.duration);
+            m.fade_out = m.fade_out.min(m.duration);
+            s.audio_changed()
+        } else {
+            s.changed()
+        }
+    };
+    col()
+        .w(TRACK)
+        .h(44.)
+        .gap(2.)
+        .child(
+            row()
+                .center_y()
+                .child(label(name, 12., 500., LIGHT))
+                .child(spacer())
+                .child(mono(value, 12., DIM)),
+        )
+        .child(
+            el().key(format!("slider{i}"))
+                .size(TRACK, 20.)
+                .cursor(Cursor::Pointer)
+                .role("slider")
+                .label(name)
+                .range_value(v as f64, lo as f64, hi as f64)
+                .focusable(true)
+                .child(
+                    el().size(TRACK, 5.)
+                        .absolute(0., 8.)
+                        .fill(c(0x40454e))
+                        .radius(2.),
+                )
+                .child(
+                    el().size((x - origin).abs(), 5.)
+                        .absolute(x.min(origin), 8.)
+                        .fill(c(tint))
+                        .radius(2.),
+                )
+                .child(
+                    el().size(13., 13.)
+                        .radius(6.)
+                        .absolute(x - 6.5, 4.)
+                        .fill(c(LIGHT)),
+                )
+                .on_drag(move |s: &mut State, d: &mut Drag, _| {
+                    if matches!(d.phase, Phase::Down) {
+                        s.begin()
+                    }
+                    let mut val = lo + (hi - lo) * (d.x / d.w).clamp(0., 1.);
+                    if d.clicks == 2 {
+                        val = match i {
+                            3 | 16 | 17 => 100.,
+                            18 | 24 => 65.,
+                            21 => hi,
+                            _ => 0.,
+                        }
+                    }
+                    update(s, val, matches!(d.phase, Phase::Up))
+                })
+                .on_step(move |s: &mut State, n, _| {
+                    s.begin();
+                    update(s, (v + (hi - lo) * n as f32 / 100.).clamp(lo, hi), true)
+                }),
+        )
+}
+
+fn load_file(
+    key: &str,
+    title: &str,
+    ext: &'static str,
+    apply: fn(&mut State, &Path) -> anyhow::Result<()>,
+) -> El {
+    let caption = title.to_string();
+    base(key, title)
+        .px(8.)
+        .fill(c(FAINT))
+        .child(label(title, 12., 550., MINT))
+        .on_press(move |_: &mut State, tx: &mut Tx| {
+            tx.open_file(
+                FileDialogOptions {
+                    title: caption.clone(),
+                    filters: vec![(ext.into(), vec![ext.into()])],
+                    ..Default::default()
+                },
+                move |s: &mut State, result, _| match result {
+                    Ok(Some(path)) => {
+                        s.status = match apply(s, &path) {
+                            Ok(()) => format!(
+                                "Loaded {}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                            Err(err) => err.to_string(),
+                        }
+                    }
+                    Err(err) => s.status = err.to_string(),
+                    _ => {}
+                },
+            )
+        })
+}
+fn reframe(s: &State) -> El {
+    let f = s.frame;
+    let keyed = s.edit.keys.iter().any(|k| k.0 == f);
+    let mut p = col()
+        .gap(10.)
+        .child(heading("Aspect ratio"))
+        .child(segment(
+            "ratio",
+            ["16:9", "9:16", "1:1", "360°"],
+            s.edit.format,
+            |s, i| {
+                s.armed = false;
+                s.selection = None;
+                s.magnification = 1.;
+                s.change(|e| e.format = i)
+            },
+        ))
+        .child(line())
+        .child(heading("Stitching"))
+        .child(segment(
+            "stitch",
+            ["Fixed", "Optical flow"],
+            s.edit.flow as u8,
+            |s, i| s.change(|e| e.flow = i == 1),
+        ))
+        .child(heading("Stabilization"))
+        .child(segment(
+            "stab",
+            ["Off", "Horizon", "Lock"],
+            s.edit.level,
+            |s, i| {
+                let Some(c) = s.clip.clone() else { return };
+                s.change(|e| {
+                    if e.level != i
+                        && let Some(t) = &mut e.tracking
+                    {
+                        t.rebase(&c.rig, e.level, i)
+                    }
+                    e.level = i;
+                })
+            },
+        ));
+    p = p.child(line()).child(
+        row()
+            .center_y()
+            .child(heading("Tracking"))
+            .child(spacer())
+            .child(load_file(
+                "read-track",
+                "Load track",
+                "rosmotrack",
+                State::import_track,
+            )),
+    );
+    if let Some(m) = &s.model {
+        p = p.child(
+            row()
+                .center_y()
+                .gap(4.)
+                .child(label(
+                    m.name.chars().take(13).collect::<String>(),
+                    12.,
+                    500.,
+                    BLUE,
+                ))
+                .child(spacer())
+                .child(btn(
+                    "assist",
+                    if s.assisted { "AI on" } else { "AI off" },
+                    |s| s.assisted = !s.assisted,
+                ))
+                .child(btn(
+                    "uninstall",
+                    "Remove",
+                    |s| match crate::extensions::Model::remove() {
+                        Ok(()) => {
+                            s.model = None;
+                            s.status = "Removed local model".into()
+                        }
+                        Err(e) => s.status = e.to_string(),
+                    },
+                )),
+        )
+    } else {
+        p = p.child(load_file(
+            "install",
+            "Install AI extension",
+            "rosmoext",
+            |s, path| {
+                s.model = Some(crate::extensions::Model::install(path)?);
+                s.assisted = true;
+                Ok(())
+            },
+        ))
+    }
+    if s.armed {
+        p = p
+            .child(line())
+            .child(heading(if s.connect {
+                "Reacquire subject"
+            } else {
+                "Select subject"
+            }))
+            .child(label("Drag a box around the subject.", 12., 500., BLUE))
+            .child(label(
+                "Tracking runs both ways to the trim.",
+                12.,
+                450.,
+                DIM,
+            ))
+            .child(btn("disarm", "Cancel selection", State::arm))
+    } else if let Some(t) = &s.edit.tracking {
+        let fps = s.fps() as f64;
+        if t.estimated(f) {
+            p = p.child(label("Estimated path · check subject", 12., 550., 0xffbf75))
+        }
+        if t.estimated(f) || !t.contains(f) {
+            p = p.child(btn("join-track", "Reacquire subject", |s| {
+                s.arm();
+                s.connect = s.armed
+            }))
+        }
+        p = p
+            .child(line())
+            .child(
+                row()
+                    .center_y()
+                    .child(heading("Subject tracking"))
+                    .child(spacer())
+                    .child(mono(
+                        format!("{:.1} s", (t.end - t.start) as f64 / fps),
+                        12.,
+                        BLUE,
+                    )),
+            )
+            .child(mono(
+                format!(
+                    "{}  –  {}",
+                    timestamp(t.start, fps),
+                    timestamp(t.end - 1, fps)
+                ),
+                11.,
+                DIM,
+            ))
+            .child(
+                row()
+                    .gap(6.)
+                    .child(btn("track-in", "Start here", |s| {
+                        s.trim_track(true, s.frame)
+                    }))
+                    .child(btn("track-out", "End here", |s| {
+                        s.trim_track(false, s.frame)
+                    }))
+                    .child(tool(
+                        "reset-track",
+                        "Restore full tracking range",
+                        &RESET,
+                        |s| {
+                            s.change(|e| {
+                                if let Some(t) = &mut e.tracking {
+                                    t.start = t.first;
+                                    t.end = t.limit()
+                                }
+                            })
+                        },
+                    )),
+            )
+            .child(slider(s, "Camera smoothing", 24, 0., 100.))
+            .child(
+                row()
+                    .gap(6.)
+                    .child(btn(
+                        "box",
+                        if s.show_box { "Hide box" } else { "Show box" },
+                        |s| s.show_box = !s.show_box,
+                    ))
+                    .child(btn("bake", "To keys", |s| {
+                        s.change(Edit::bake_track);
+                        s.status = "Converted subject track to camera keys".into()
+                    }))
+                    .child(btn("clear-track", "Remove", |s| {
+                        s.change(|e| e.tracking = None);
+                        s.status.clear()
+                    })),
+            );
+    }
+    p = p.child(line()).child(
+        row()
+            .center_y()
+            .child(heading("Camera"))
+            .child(spacer())
+            .child(tool("resetcam", "Reset camera", &RESET, |s| {
+                let f = s.frame;
+                s.change(|e| {
+                    let mut cam = Edit::new(1).camera;
+                    if e.tracking_at(f) {
+                        e.tracking.as_mut().unwrap().offset = [0.; 2];
+                        cam[..2].copy_from_slice(&e.at(f)[..2]);
+                    }
+                    e.set_camera(f, cam, false)
+                })
+            })),
+    );
+    for (i, (name, min, max)) in [
+        ("Pan", -180., 180.),
+        ("Tilt", -90., 90.),
+        ("Roll", -180., 180.),
+        ("Field of view", 35., 145.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i != 3 || s.edit.format != 3 {
+            p = p.child(slider(s, name, i, min, max))
+        }
+    }
+    p.child(line())
+        .child(
+            row()
+                .center_y()
+                .child(heading("Keyframes"))
+                .child(spacer())
+                .child(mono(s.edit.keys.len().to_string(), 12., DIM)),
+        )
+        .child(
+            row()
+                .gap(6.)
+                .child(tool("prev-key", "Previous keyframe", &BACK, |s| {
+                    if let Some(&(f, _)) = s.edit.keys.iter().rev().find(|k| k.0 < s.frame) {
+                        s.seek(f)
+                    }
+                }))
+                .child(
+                    base("key", "Toggle keyframe")
+                        .grow(1.)
+                        .fill(c(FAINT))
+                        .child(icon(&KEY, 15.).color(c(MINT)))
+                        .child(label(
+                            if keyed {
+                                "Remove keyframe"
+                            } else {
+                                "Add keyframe"
+                            },
+                            12.,
+                            550.,
+                            LIGHT,
+                        ))
+                        .on_press(State::keyframe),
+                )
+                .child(tool("next-key", "Next keyframe", &NEXT, |s| {
+                    if let Some(&(f, _)) = s.edit.keys.iter().find(|k| k.0 > s.frame) {
+                        s.seek(f)
+                    }
+                })),
+        )
+}
+
+fn color(s: &State) -> El {
+    let mut p = col()
+        .gap(7.)
+        .child(
+            row()
+                .center_y()
+                .gap(5.)
+                .child(heading("Presets"))
+                .child(spacer())
+                .child(load_file(
+                    "load-look",
+                    "Load",
+                    "rosmolook",
+                    State::load_look,
+                ))
+                .child(
+                    base("save-look", "Save color preset")
+                        .px(9.)
+                        .fill(c(FAINT))
+                        .child(label("Save as…", 12., 550., MINT))
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let e = s.edit.clone();
+                            tx.save_file(
+                                FileDialogOptions {
+                                    title: "Save LUT and color settings".into(),
+                                    file_name: Some("My look.rosmolook".into()),
+                                    filters: vec![(
+                                        "Rosmo preset".into(),
+                                        vec!["rosmolook".into()],
+                                    )],
+                                    ..Default::default()
+                                },
+                                move |s: &mut State, result, _| match result {
+                                    Ok(Some(mut path)) => {
+                                        path.set_extension("rosmolook");
+                                        s.status = match crate::extensions::save_look(&path, &e) {
+                                            Ok(()) => "Saved color preset".into(),
+                                            Err(err) => format!("Preset not saved · {err}"),
+                                        }
+                                    }
+                                    Err(err) => s.status = err.to_string(),
+                                    _ => {}
+                                },
+                            )
+                        }),
+                ),
+        )
+        .child(line())
+        .child(heading("RGB histogram"))
+        .child(el().size(TRACK, 62.).pixels(&s.histogram).radius(4.))
+        .child(
+            row()
+                .center_y()
+                .child(heading("Input LUT"))
+                .child(spacer())
+                .child(
+                    base("choose-lut", "Open LUT")
+                        .px(8.)
+                        .child(label("Load .cube", 12., 550., MINT))
+                        .on_press(|_: &mut State, tx: &mut Tx| {
+                            tx.open_file(
+                                FileDialogOptions {
+                                    title: "Open 3D LUT".into(),
+                                    filters: vec![("Cube".into(), vec!["cube".into()])],
+                                    ..Default::default()
+                                },
+                                |s: &mut State, result, _| match result {
+                                    Ok(Some(p)) => s.load_lut(Some(p)),
+                                    Err(e) => s.status = e.to_string(),
+                                    _ => {}
+                                },
+                            );
+                        }),
+                ),
+        );
+    if let Some(path) = &s.edit.lut {
+        p = p.child(
+            row()
+                .center_y()
+                .child(label(
+                    if path == Path::new(DJI_LUT) {
+                        "D-Log M  →  Rec.709".to_string()
+                    } else {
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .chars()
+                            .take(23)
+                            .collect::<String>()
+                    },
+                    12.,
+                    500.,
+                    MINT,
+                ))
+                .child(spacer())
+                .child(btn("clear-lut", "Off", |s| s.load_lut(None))),
+        );
+    } else if Path::new(DJI_LUT).exists() {
+        p = p.child(btn("dji-lut", "DJI D-Log M  →  Rec.709", |s| {
+            s.load_lut(Some(DJI_LUT.into()))
+        }))
+    } else {
+        p = p.child(label("No LUT applied", 12., 450., DIM))
+    }
+    if s.edit.lut.is_some() {
+        p = p.child(slider(s, "LUT strength", 16, 0., 100.))
+    }
+    p = p.child(line()).child(
+        row()
+            .center_y()
+            .child(heading("Light & color"))
+            .child(spacer())
+            .child(tool("resetgrade", "Reset grade", &RESET, |s| {
+                s.change(|e| {
+                    e.grade = [0.; 7];
+                    e.tone = [0.; 5];
+                    e.lut_strength = 100.
+                })
+            })),
+    );
+    for (i, name) in [
+        "Exposure",
+        "Contrast",
+        "Saturation",
+        "Temperature",
+        "Tint",
+        "Shadows",
+        "Highlights",
+        "Blacks",
+        "Whites",
+        "Gamma",
+        "Vibrance",
+        "Hue",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let max = match i {
+            0 => 3.,
+            11 => 180.,
+            _ => 100.,
+        };
+        p = p.child(slider(s, name, i + 4, -max, max))
+    }
+    p
+}
+
+fn audio(s: &State) -> El {
+    let m = &s.edit.sound;
+    let mut p = col()
+        .gap(9.)
+        .child(heading("Camera audio"))
+        .child(segment(
+            "cam_audio",
+            ["Off", "On"],
+            s.edit.audio as u8,
+            |s, i| {
+                s.begin();
+                s.edit.audio = i == 1;
+                s.audio_changed()
+            },
+        ))
+        .child(slider(s, "Camera level", 17, 0., 150.))
+        .child(line())
+        .child(heading("Music"))
+        .child(btn_music(m.track.is_some()));
+    if let Some(path) = &m.track {
+        p = p.child(
+            row()
+                .center_y()
+                .child(label(
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .chars()
+                        .take(22)
+                        .collect::<String>(),
+                    12.,
+                    500.,
+                    MINT,
+                ))
+                .child(spacer())
+                .child(btn("remove_music", "Remove", |s| {
+                    s.begin();
+                    s.edit.sound.track = None;
+                    s.audio_changed()
+                })),
+        );
+        let len = s.music_len.max(m.offset + m.duration).max(0.02);
+        p = p
+            .child(slider(s, "Music level", 18, 0., 150.))
+            .child(slider(
+                s,
+                "Timeline start",
+                19,
+                0.,
+                (s.frames() - 1).max(1) as f32 / s.fps(),
+            ))
+            .child(slider(s, "Trim from start", 20, 0., len - 0.01))
+            .child(slider(s, "Duration", 21, 0.001, (len - m.offset).max(0.01)))
+            .child(slider(s, "Fade in", 22, 0., m.duration.clamp(0.001, 30.)))
+            .child(slider(s, "Fade out", 23, 0., m.duration.clamp(0.001, 30.)));
+    } else {
+        p = p.child(label("Music starts at the playhead.", 12., 450., DIM))
+    }
+    p
+}
+fn btn_music(replace: bool) -> El {
+    primary(
+        "music",
+        if replace {
+            "Replace music…"
+        } else {
+            "Add music…"
+        },
+    )
+    .on_press(|_: &mut State, tx: &mut Tx| {
+        tx.open_file(
+            FileDialogOptions {
+                title: "Choose music".into(),
+                filters: vec![(
+                    "Audio".into(),
+                    [
+                        "mp3", "m4a", "aac", "ogg", "flac", "wav", "opus", "aiff", "mp4", "mov",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                )],
+                ..Default::default()
+            },
+            |s: &mut State, result, _| match result {
+                Ok(Some(path)) => s.music(path),
+                Err(e) => s.status = e.to_string(),
+                _ => {}
+            },
+        );
+    })
+}
+
+fn delivery(s: &State) -> El {
+    let e = &s.edit;
+    let (w, h) = e.dimensions(false);
+    let clip = s.clip.as_ref().unwrap();
+    let mut sizes = vec![];
+    for size in 0..3 {
+        let mut edit = e.clone();
+        edit.size = size;
+        sizes.push(format!("{}p", edit.dimensions(false).1))
+    }
+    col()
+        .gap(11.)
+        .child(heading("Export video"))
+        .child(label("Resolution", 12., 500., DIM))
+        .child(segment(
+            "res",
+            [&sizes[0], &sizes[1], &sizes[2]],
+            e.size,
+            |s, i| s.change(|e| e.size = i),
+        ))
+        .child(label("Video codec", 12., 500., DIM))
+        .child(segment(
+            "codec",
+            ["H.264", "HEVC 10-bit"],
+            e.hevc as u8,
+            |s, i| s.change(|e| e.hevc = i == 1),
+        ))
+        .child(label("Encoder", 12., 500., DIM))
+        .child(segment(
+            "encoder",
+            [
+                "Software",
+                if cfg!(target_os = "macos") {
+                    "VideoToolbox"
+                } else {
+                    "NVENC"
+                },
+            ],
+            e.hardware as u8,
+            |s, i| s.change(|e| e.hardware = i == 1),
+        ))
+        .child(label("Camera audio", 12., 500., DIM))
+        .child(segment("audio", ["Off", "On"], e.audio as u8, |s, i| {
+            s.begin();
+            s.edit.audio = i == 1;
+            s.audio_changed()
+        }))
+        .child(line())
+        .child(label(
+            if e.sound.track.is_some() {
+                "Music track in mix"
+            } else {
+                "No music track"
+            },
+            12.,
+            450.,
+            DIM,
+        ))
+        .child(heading(if e.format == 3 {
+            "Equirectangular 360°"
+        } else {
+            "Reframed video"
+        }))
+        .child(mono(format!("{w} × {h}  ·  {:.2} fps", clip.fps), 12., DIM))
+        .child(mono(
+            format!("MP4  ·  {:.2} seconds", clip.seconds(e.end - e.start)),
+            12.,
+            DIM,
+        ))
+        .child(if s.job.is_none() {
+            primary("render", "Export MP4…")
+                .on_press(|s: &mut State, tx: &mut Tx| export_dialog(s, tx, false))
+        } else {
+            label("Processing…", 12., 500., MINT)
+        })
+}
+
+fn inspector(s: &State, h: f32) -> El {
+    let mut tabs = row().gap(4.).h(52.).px(PAD).center_y();
+    for (i, name) in [(0, "Frame"), (1, "Color"), (3, "Audio"), (2, "Export")] {
+        let on = s.tab == i;
+        let fg = c(if on { MINT } else { DIM });
+        tabs = tabs.child(
+            base(&format!("tab{i}"), name)
+                .w((TRACK - 12.) / 4.)
+                .fill(c(if on { LINE } else { PANEL }))
+                .child(label(name, 12., 550., LIGHT).color(fg))
+                .on_press(move |s: &mut State| s.tab = i),
+        )
+    }
+    let content = if s.clip.is_none() {
+        label("No clip selected", 13., 500., DIM)
+    } else {
+        match s.tab {
+            0 => reframe(s),
+            1 => color(s),
+            3 => audio(s),
+            _ => delivery(s),
+        }
+    };
+    col()
+        .size(RIGHT, h)
+        .fill(c(PANEL))
+        .child(tabs)
+        .child(line())
+        .child(
+            col()
+                .key(format!("inspector{}", s.tab))
+                .w(RIGHT)
+                .h(h - 53.)
+                .px(PAD)
+                .py(15.)
+                .scroll(ScrollSpec::default())
+                .child(content),
+        )
+}
+
+fn monitor(s: &State, w: f32, h: f32) -> El {
+    let Some(clip) = &s.clip else {
+        return col()
+            .size(w, h)
+            .gap(16.)
+            .center()
+            .child(icon(&LOGO, 48.).color(c(MINT)))
+            .child(heading(if s.selected.is_some() {
+                &s.status
+            } else {
+                "Drop Osmo 360 footage here"
+            }))
+            .child(
+                base("browse", "Browse files")
+                    .px(16.)
+                    .fill(c(FAINT))
+                    .child(label("Choose .OSV files", 13., 500., MINT))
+                    .on_press(choose),
+            );
+    };
+    let (pw, ph) = s.edit.dimensions(true);
+    let scale = ((w - 28.) / pw as f32).min((h - 88.) / ph as f32);
+    let mag = if s.edit.format == 3 {
+        s.magnification
+    } else {
+        1.
+    };
+    let (vw, vh) = (scale * pw as f32, scale * ph as f32);
+    let viewer = if s.ready {
+        let mut viewer = el()
+            .key("viewer")
+            .size(scale * pw as f32, scale * ph as f32)
+            .clip_rounded(1.)
+            .child(
+                el().size(vw * mag, vh * mag)
+                    .absolute(vw * (1. - mag) / 2., vh * (1. - mag) / 2.)
+                    .pixels_fit(&s.monitor, SurfaceFit::Fit),
+            )
+            .pointer_buttons([rune::PointerButton::Secondary])
+            .on_secondary_press_local(|s: &mut State, ev, _| {
+                if !s.armed {
+                    s.menu = Some((ev.window_x, ev.window_y, s.frame))
+                }
+            })
+            .on_press(|s: &mut State| {
+                if !s.armed {
+                    s.toggle()
+                }
+            })
+            .on_wheel(|s: &mut State, ev, tx| {
+                if !ev.cancelled {
+                    s.wheel_zoom(ev.ticks.map_or(ev.dy * 0.0025, |n| n * 0.075))
+                }
+                tx.instant();
+                true
+            })
+            .on_magnify(|s: &mut State, ev, tx| {
+                s.wheel_zoom(ev.delta);
+                tx.instant();
+                true
+            })
+            .cursor(if s.armed {
+                Cursor::Pointer
+            } else {
+                Cursor::Grab
+            })
+            .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                let point = || {
+                    glam::Vec2::splat(0.5)
+                        + (glam::Vec2::new(d.x / d.w, d.y / d.h) - glam::Vec2::splat(0.5)) / mag
+                };
+                if matches!(d.phase, Phase::Down)
+                    && s.armed
+                    && tx.button() == rune::PointerButton::Primary
+                {
+                    d.data = -1.;
+                    d.data_xy = point().to_array();
+                }
+                if d.data < 0. {
+                    if !s.armed || d.cancelled || d.escaped {
+                        s.selection = None;
+                        return;
+                    }
+                    let bounds = crate::track::rect(glam::Vec2::from_array(d.data_xy), point());
+                    s.selection = Some(bounds);
+                    if matches!(d.phase, Phase::Up) {
+                        if (bounds[2] - bounds[0]) * d.w * mag < 6.
+                            || (bounds[3] - bounds[1]) * d.h * mag < 6.
+                        {
+                            s.selection = None;
+                            s.status = "Drag a larger box around the subject".into();
+                        } else {
+                            s.track(bounds)
+                        }
+                    }
+                    return;
+                }
+                if matches!(d.phase, Phase::Down) {
+                    d.data_rect = s.edit.at(s.frame);
+                    return;
+                }
+                if d.cancelled || d.escaped {
+                    s.live = None;
+                    s.refresh();
+                    return;
+                }
+                if d.data < 0. || (d.data == 0. && d.dx.hypot(d.dy) <= 4.) {
+                    return;
+                }
+                if d.data == 0. {
+                    s.begin();
+                    d.data = 1.
+                }
+                let mut cam = d.data_rect;
+                let angle = if s.edit.format == 3 {
+                    360. / mag
+                } else {
+                    cam[3]
+                };
+                cam[0] = wrap(cam[0] - d.dx * angle / d.w);
+                cam[1] = (cam[1] + d.dy * angle / d.w).clamp(-90., 90.);
+                s.camera_drag(cam, matches!(d.phase, Phase::Up))
+            });
+        let bounds = if s.armed {
+            s.selection
+        } else if s.show_box {
+            s.edit
+                .tracking
+                .as_ref()
+                .and_then(|t| t.overlay(&s.edit, s.frame))
+        } else {
+            None
+        };
+        if let Some([l, t, r, b]) = bounds {
+            let (x, y, w, h) = (
+                ((l - 0.5) * mag + 0.5) * vw,
+                ((t - 0.5) * mag + 0.5) * vh,
+                (r - l) * vw * mag,
+                (b - t) * vh * mag,
+            );
+            if w > 2. && h > 2. {
+                let mut outline = el()
+                    .size(w, h)
+                    .absolute(x, y)
+                    .border(2., c(BLUE))
+                    .radius(4.)
+                    .fill(c(BLUE).alpha(if s.armed { 0.13 } else { 0.035 }));
+                for (u, v) in [(0., 0.), (w, 0.), (0., h), (w, h)] {
+                    outline = outline.child(
+                        el().size(7., 7.)
+                            .absolute(u - 3.5, v - 3.5)
+                            .fill(c(LIGHT))
+                            .border(1., c(BLUE))
+                            .radius(2.),
+                    )
+                }
+                viewer = viewer.child(outline)
+            }
+        }
+        viewer
+    } else {
+        label("Decoding preview…", 13., 450., DIM)
+    };
+    let top = row()
+        .h(44.)
+        .center_y()
+        .px(16.)
+        .gap(8.)
+        .child(el().size(6., 6.).radius(3.).fill(c(MINT)))
+        .child(label(
+            if s.detail_frame == Some(s.frame) {
+                "Full source"
+            } else if clip.proxy.is_some() {
+                "Proxy preview"
+            } else {
+                "Original preview"
+            },
+            12.,
+            500.,
+            DIM,
+        ))
+        .child(
+            base(
+                "hq",
+                "Automatically refine paused frames from both original lenses",
+            )
+            .h(23.)
+            .px(8.)
+            .fill(c(if s.hq { MINT } else { FAINT }))
+            .child(label("Auto HQ", 11., 650., if s.hq { INK } else { DIM }))
+            .on_press(|s: &mut State| {
+                s.hq = !s.hq;
+                s.refresh()
+            }),
+        )
+        .child(spacer())
+        .child(mono(
+            format!("{}   /   {:.2} fps", crate::gpu::label(), clip.fps),
+            11.,
+            DIM,
+        ));
+    let top = if mag > 1. {
+        top.child(label(format!("{mag:.1}×"), 11., 550., MINT))
+    } else {
+        top
+    };
+    let footer = row()
+        .h(44.)
+        .center_y()
+        .px(14.)
+        .gap(8.)
+        .child(icon(&FRAME, 15.).color(c(DIM)))
+        .child({
+            base("track", "Drag a box around the subject")
+                .px(8.)
+                .fill(c(if s.armed { MINT } else { FAINT }))
+                .child(label(
+                    if s.armed {
+                        "Drag a box · Cancel"
+                    } else {
+                        "Track subject"
+                    },
+                    12.,
+                    550.,
+                    if s.armed { INK } else { LIGHT },
+                ))
+                .on_press(|s: &mut State| s.arm())
+        })
+        .child(spacer())
+        .child(
+            base("compare", "Bypass grade")
+                .px(9.)
+                .fill(c(if s.before { LINE } else { BG }))
+                .child(icon(&COMPARE, 15.).color(c(if s.before { MINT } else { DIM })))
+                .child(label(
+                    if s.before {
+                        "Original color"
+                    } else {
+                        "Compare"
+                    },
+                    12.,
+                    500.,
+                    if s.before { MINT } else { DIM },
+                ))
+                .on_press(|s: &mut State| {
+                    s.before = !s.before;
+                    s.refresh()
+                }),
+        );
+    col()
+        .size(w, h)
+        .fill(c(BG))
+        .child(top)
+        .child(col().size(w, h - 88.).center().child(viewer))
+        .child(footer)
+}
+
+fn timestamp(frame: usize, fps: f64) -> String {
+    let base = fps.round().max(1.) as usize;
+    let t = frame / base;
+    format!(
+        "{:02}:{:02}:{:02}:{:02}",
+        t / 3600,
+        t / 60 % 60,
+        t % 60,
+        frame % base
+    )
+}
+fn track_height(s: &State) -> f32 {
+    if s.edit.tracking.is_some() { 25. } else { 0. }
+}
+fn timeline(s: &State, w: f32) -> El {
+    let Some(clip) = &s.clip else {
+        return col().size(w, 222.).center().fill(c(PANEL)).child(label(
+            "Import footage to begin",
+            13.,
+            500.,
+            DIM,
+        ));
+    };
+    let fps = clip.fps;
+    let e = &s.edit;
+    let frames = s.frames();
+    let playing = s.playing.is_some();
+    let controls = row()
+        .size(w, 52.)
+        .px(20.)
+        .center_y()
+        .gap(6.)
+        .child(mono(timestamp(s.frame, fps), 14., MINT))
+        .child(mono(format!("/  {}", timestamp(frames, fps)), 12., DIM))
+        .child(spacer())
+        .child(tool(
+            "sound",
+            "Toggle monitor audio",
+            if s.muted { &MUTE } else { &SOUND },
+            State::mute,
+        ))
+        .child(tool("back", "Previous frame", &BACK, |s| {
+            s.seek(s.frame.saturating_sub(1))
+        }))
+        .child(
+            base("play", "Play or pause")
+                .size(36., 36.)
+                .radius(18.)
+                .fill(c(MINT))
+                .hover(c(0xa2ffe6))
+                .child(icon(if playing { &PAUSE } else { &PLAY }, 18.).color(c(INK)))
+                .on_press(State::toggle),
+        )
+        .child(tool("forward", "Next frame", &NEXT, |s| {
+            s.seek(s.frame + 1)
+        }))
+        .child(tool("add-key", "Toggle keyframe", &KEY, State::keyframe))
+        .child(spacer())
+        .child(btn("zoom_out", "−", |s| s.scale_time(false)))
+        .child(mono(format!("{}×", s.zoom), 11., DIM))
+        .child(btn("zoom_in", "+", |s| s.scale_time(true)))
+        .child(btn("mark-in", "Set in", |s| s.trim(true)))
+        .child(btn("mark-out", "Set out", |s| s.trim(false)))
+        .child(tool("resettrim", "Reset trim", &RESET, |s| {
+            let n = s.frames();
+            s.change(|e| {
+                e.start = 0;
+                e.end = n
+            })
+        }));
+    let width = w - 40.;
+    let extra = track_height(s);
+    let span = s.span();
+    let left = s.left;
+    let right = left + span;
+    let at = |f: usize| (f as f32 - left as f32) * width / span as f32;
+    let mut track = el()
+        .key("timeline")
+        .size(width, 136. + extra)
+        .cursor(Cursor::Pointer)
+        .on_drag(move |s: &mut State, d: &mut Drag, _| {
+            if matches!(d.phase, Phase::Down) {
+                d.data_rect = [left as f32, span as f32, 0., 0.];
+                let x = |f: usize| (f as f32 - left as f32) * d.w / span as f32;
+                if (73.0..=98.).contains(&d.y)
+                    && let Some((i, k)) = s
+                        .edit
+                        .keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, k)| (x(k.0) - d.x).abs() < 11.)
+                        .min_by_key(|(_, k)| (x(k.0) - d.x).abs() as usize)
+                {
+                    d.data = 10. + i as f32;
+                    d.data_rect[2] = k.0 as f32;
+                } else if (24.0..73.).contains(&d.y) && (x(s.edit.start) - d.x).abs() < 9. {
+                    d.data = 1.;
+                    d.data_rect[2] = s.edit.start as f32;
+                } else if (24.0..73.).contains(&d.y) && (x(s.edit.end) - d.x).abs() < 9. {
+                    d.data = 2.;
+                    d.data_rect[2] = s.edit.end as f32;
+                } else if (123.0..148.).contains(&d.y)
+                    && let Some(t) = &s.edit.tracking
+                {
+                    let a = (x(t.start) - d.x).abs();
+                    let b = (x(t.end) - d.x).abs();
+                    if a.min(b) < 11. {
+                        d.data = if a <= b { 6. } else { 7. };
+                        d.data_rect[2] = if a <= b { t.start as f32 } else { t.end as f32 };
+                    }
+                    s.tab = 0;
+                } else if d.y > 123. + extra && s.zoom > 1 {
+                    d.data = 4.
+                } else if d.y > 98. && s.edit.sound.track.is_some() {
+                    let m = &s.edit.sound;
+                    let t = (left as f32 + d.x / d.w * span as f32) / s.fps();
+                    if (m.start..=m.start + m.duration).contains(&t) {
+                        d.data = 3.;
+                        d.data_rect[2] = m.start * s.fps();
+                        s.tab = 3
+                    }
+                } else if d.y > 98. {
+                    s.tab = 3;
+                    d.data = 5.;
+                }
+            }
+            let [base, len, origin, _] = d.data_rect;
+            let moved = (origin + d.dx / d.w * len).round() as usize;
+            let f = (base + d.x / d.w * len).round() as usize;
+            let mode = d.data as usize;
+            if matches!(mode,1..=3|6|7|10..) && d.dx.abs() > 1. && d.data_rect[3] == 0. {
+                s.begin();
+                d.data_rect[3] = 1.
+            }
+            match mode {
+                0 => s.scrub(f),
+                1 | 2 if d.data_rect[3] != 0. => {
+                    if mode == 1 {
+                        s.edit.start = moved.min(s.edit.end - 1)
+                    } else {
+                        s.edit.end = moved.clamp(s.edit.start + 1, frames)
+                    }
+                    s.audio_changed();
+                    if s.playing.is_none() {
+                        s.scrub(if mode == 1 {
+                            s.edit.start
+                        } else {
+                            s.edit.end - 1
+                        })
+                    }
+                }
+                3 if d.data_rect[3] != 0. => {
+                    s.edit.sound.start = moved.min(frames - 1) as f32 / s.fps();
+                    s.audio_changed()
+                }
+                4 => {
+                    s.left = ((d.x / d.w * frames as f32) as usize)
+                        .saturating_sub(span / 2)
+                        .min(frames - span)
+                }
+                6 | 7 if d.data_rect[3] != 0. => {
+                    if let Some(t) = &mut s.edit.tracking {
+                        t.trim(mode == 6, moved);
+                        if s.playing.is_none() {
+                            s.frame = if mode == 6 { t.start } else { t.end - 1 }
+                        }
+                        s.changed();
+                    }
+                }
+                10.. => {
+                    let i = mode - 10;
+                    if i >= s.edit.keys.len() {
+                        return;
+                    }
+                    if d.data_rect[3] != 0. {
+                        let t = s.edit.retime(i, moved, frames);
+                        if s.playing.is_none() {
+                            s.frame = t
+                        }
+                        s.changed()
+                    } else if matches!(d.phase, Phase::Up) {
+                        s.scrub(s.edit.keys[i].0)
+                    }
+                }
+                _ => {}
+            }
+        });
+    let ticks = if w < 1200. { 8 } else { 10 };
+    for i in 0..=ticks * 5 {
+        let x = width * i as f32 / (ticks * 5) as f32;
+        if i % 5 == 0 {
+            let f = left + span * i / (ticks * 5);
+            let time = timestamp(f.min(frames - 1), fps);
+            let t = if (span as f64) < fps * ticks as f64 || f as f64 >= 3600. * fps {
+                time
+            } else {
+                time[3..8].into()
+            };
+            track = track.child(
+                mono(t.clone(), 10., DIM)
+                    .absolute((x - 15.).clamp(0., width - t.len() as f32 * 6.5), 0.),
+            )
+        }
+        track = track.child(
+            el().size(1., if i % 5 == 0 { 7. } else { 4. })
+                .fill(c(0x505560))
+                .absolute(x, 16.),
+        );
+    }
+    let mut film = el()
+        .size(width, 46.)
+        .absolute(0., 26.)
+        .fill(c(BG))
+        .clip_rounded(5.);
+    let tile = frames as f32 / span as f32 * width / s.strip.len() as f32;
+    for (i, pic) in s.strip.iter().enumerate() {
+        let x = at(0) + tile * i as f32;
+        if x + tile > 0. && x < width {
+            film = film.child(
+                el().size(tile, 46.)
+                    .absolute(x, 0.)
+                    .pixels_fit(pic, SurfaceFit::Fill),
+            )
+        }
+    }
+    track = track.child(film);
+    let (x1, x2) = (at(e.start).max(0.).min(width), at(e.end).max(0.).min(width));
+    for (x, len) in [(0., x1), (x2, width - x2)] {
+        if len > 0. {
+            track = track.child(el().size(len, 46.).absolute(x, 26.).fill(c(BG).alpha(0.75)))
+        }
+    }
+    if x2 > x1 {
+        track = track.child(
+            el().size(x2 - x1, 46.)
+                .absolute(x1, 26.)
+                .radius(4.)
+                .border(1.5, c(MINT)),
+        );
+        for x in [at(e.start), at(e.end)] {
+            if (0.0..=width).contains(&x) {
+                track = track.child(
+                    el().size(9., 46.)
+                        .absolute(x - 4.5, 26.)
+                        .fill(c(MINT))
+                        .radius(3.)
+                        .child(el().size(2., 16.).absolute(3.5, 15.).fill(c(INK))),
+                );
+            }
+        }
+    }
+    track = track.child(
+        el().size(width, 22.)
+            .absolute(0., 75.)
+            .fill(c(FAINT))
+            .radius(4.),
+    );
+    if e.keys.is_empty() {
+        track = track.child(label("K   Add camera keyframe", 11., 500., DIM).absolute(9., 79.))
+    }
+    for (f, _) in &e.keys {
+        if (left..right).contains(f) {
+            let x = at(*f);
+            track = track.child(
+                icon(&KEY, 18.)
+                    .absolute(x - 9., 77.)
+                    .color(c(if *f == s.frame { LIGHT } else { MINT })),
+            )
+        }
+    }
+    let m = &e.sound;
+    track = track.child(
+        el().size(width, 22.)
+            .absolute(0., 100.)
+            .fill(c(FAINT))
+            .radius(4.),
+    );
+    if let Some(path) = &m.track {
+        let x = at((m.start * s.fps()).round() as usize).max(0.);
+        let end = at(((m.start + m.duration) * s.fps()).round() as usize).min(width);
+        if end > x {
+            track = track.child(
+                el().size(end - x, 22.)
+                    .absolute(x, 100.)
+                    .fill(c(0x51457c))
+                    .clip_rounded(4.)
+                    .child(
+                        label(
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            11.,
+                            500.,
+                            LIGHT,
+                        )
+                        .absolute(10., 4.),
+                    ),
+            );
+        }
+    } else {
+        track = track.child(label("+   Add music", 11., 500., 0xc5b6ff).absolute(9., 104.))
+    }
+    if let Some(t) = &e.tracking {
+        let a = at(t.first).max(0.);
+        let b = at(t.limit()).min(width);
+        track = track.child(
+            el().size(width, 22.)
+                .absolute(0., 125.)
+                .fill(c(FAINT))
+                .radius(4.),
+        );
+        if b > a {
+            track = track.child(
+                el().size(b - a, 22.)
+                    .absolute(a, 125.)
+                    .fill(c(0x23384d))
+                    .radius(4.),
+            )
+        }
+        let x = at(t.start).max(0.);
+        let y = at(t.end).min(width);
+        if y > x {
+            let title = format!("Subject   ·   {:.2} s", (t.end - t.start) as f64 / fps);
+            track = track.child(
+                el().size(y - x, 22.)
+                    .absolute(x, 125.)
+                    .fill(c(0x2c547e))
+                    .clip_rounded(4.)
+                    .child(label(title, 11., 550., LIGHT).absolute(12., 4.)),
+            );
+            let mut start = t.start;
+            while start < t.end {
+                if !t.estimated(start) {
+                    start += 1;
+                    continue;
+                }
+                let mut stop = start + 1;
+                while stop < t.end && t.estimated(stop) {
+                    stop += 1
+                }
+                let x = at(start).max(0.);
+                let w = at(stop).min(width) - x;
+                if w > 0.5 {
+                    track = track.child(el().size(w, 3.).absolute(x, 144.).fill(c(0xffbf75)))
+                }
+                start = stop;
+            }
+            for edge in [at(t.start), at(t.end)] {
+                if (0.0..=width).contains(&edge) {
+                    track = track.child(
+                        el().size(10., 22.)
+                            .absolute(edge - 5., 125.)
+                            .fill(c(BLUE))
+                            .radius(3.)
+                            .child(el().size(2., 10.).absolute(4., 6.).fill(c(INK))),
+                    )
+                }
+            }
+        }
+    }
+    if s.zoom > 1 {
+        track = track
+            .child(
+                el().size(width, 5.)
+                    .absolute(0., 127. + extra)
+                    .fill(c(LINE))
+                    .radius(2.),
+            )
+            .child(
+                el().size(width * span as f32 / frames as f32, 5.)
+                    .absolute(width * left as f32 / frames as f32, 127. + extra)
+                    .fill(c(DIM))
+                    .radius(2.),
+            )
+    }
+    if (left..right).contains(&s.frame) {
+        let x = at(s.frame);
+        track = track
+            .child(
+                el().size(2., 108. + extra)
+                    .absolute(x - 1., 14.)
+                    .fill(c(LIGHT)),
+            )
+            .child(
+                el().size(10., 10.)
+                    .radius(3.)
+                    .absolute(x - 5., 10.)
+                    .fill(c(LIGHT)),
+            );
+    }
+    let status = if !s.status.is_empty() {
+        s.status.clone()
+    } else {
+        format!(
+            "In  {}     Out  {}     ·     {:.2} s",
+            timestamp(e.start, fps),
+            timestamp(e.end - 1, fps),
+            clip.seconds(e.end - e.start)
+        )
+    };
+    col().size(w,222.+extra).fill(c(PANEL)).child(controls)
+        .child(el().px(20.).child(track))
+        .child(row().h(34.).center_y().px(20.).child(label(status.chars().take(98).collect::<String>(),11.,500.,DIM)).child(spacer()).child(label("Space   Play / pause      I   In      O   Out      K   Keyframe      B   Compare",11.,450.,DIM)))
+}
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let (w, h) = cx.window_size();
+    let panel = h - 284. - track_height(s);
+    let main = col()
+        .size(w, h)
+        .fill(c(BG))
+        .child(header(s))
+        .child(line())
+        .child(
+            row()
+                .size(w, panel)
+                .child(library(s, panel))
+                .child(monitor(s, w - LEFT - RIGHT, panel))
+                .child(inspector(s, panel)),
+        )
+        .child(line())
+        .child(timeline(s, w))
+        .on_drop_files(|s: &mut State, files, _| s.import(files));
+    let Some((x, y, f)) = s.menu else { return main };
+    let action = |key: &str, title: &str, run: fn(&mut State, usize)| {
+        base(key, title)
+            .w(194.)
+            .child(label(title, 13., 500., LIGHT))
+            .on_press(move |s: &mut State| {
+                s.menu = None;
+                run(s, f)
+            })
+    };
+    let menu = col()
+        .w(210.)
+        .px(8.)
+        .py(8.)
+        .gap(3.)
+        .absolute(x.clamp(4., w - 216.), y.clamp(4., h - 270.))
+        .radius(10.)
+        .fill(c(PANEL))
+        .border(1., c(LINE))
+        .child(mono(
+            format!("  {}", timestamp(f, s.fps() as f64)),
+            12.,
+            MINT,
+        ))
+        .child(line())
+        .child(action(
+            "menu-key",
+            if s.edit.tracking_at(f) {
+                "Convert track to keys"
+            } else if s.edit.keys.iter().any(|k| k.0 == f) {
+                "Remove keyframe"
+            } else {
+                "Add keyframe"
+            },
+            |s, f| {
+                if s.edit.tracking_at(f) {
+                    s.change(Edit::bake_track)
+                } else {
+                    s.change(|e| e.toggle_key(f))
+                }
+            },
+        ))
+        .child(action("menu-track", "Track subject here", |s, f| {
+            s.seek(f);
+            s.arm()
+        }))
+        .child(action("menu-in", "Set in point", |s, f| {
+            s.change(|e| {
+                e.start = f;
+                e.end = e.end.max(f + 1)
+            })
+        }))
+        .child(action("menu-out", "Set out point", |s, f| {
+            s.change(|e| {
+                e.end = f + 1;
+                e.start = e.start.min(f)
+            })
+        }))
+        .child(line())
+        .child(action("menu-zoom", "Reset zoom", |s, f| {
+            s.magnification = 1.;
+            if s.edit.format != 3 {
+                s.change(|e| {
+                    let mut cam = e.at(f);
+                    cam[3] = 100.;
+                    e.set_camera(f, cam, false)
+                })
+            }
+        }))
+        .child(action("menu-color", "Compare color", |s, _| {
+            s.before = !s.before;
+            s.refresh()
+        }))
+        .child(
+            base("menu-still", "Save frame")
+                .w(194.)
+                .child(label("Save frame…", 13., 500., LIGHT))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.menu = None;
+                    s.seek(f);
+                    export_dialog(s, tx, true)
+                }),
+        );
+    main.child(
+        el().key("dismiss")
+            .size(w, h)
+            .absolute(0., 0.)
+            .on_press(|s: &mut State| s.menu = None)
+            .on_secondary_press(|s: &mut State, _, _| s.menu = None),
+    )
+    .child(menu)
+}

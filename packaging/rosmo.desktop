@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rosmo
+GenericName=360° video editor
+Comment=Reframe and color grade Osmo 360 footage
+Exec=rosmo %F
+Icon=rosmo
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+StartupWMClass=rosmo

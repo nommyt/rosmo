@@ -1,0 +1,27 @@
+[package]
+name = "rosmo"
+version = "0.4.0"
+edition = "2024"
+
+[dependencies]
+wgpu = {version="31", default-features=false, features=["metal","vulkan","wgsl","std"]}
+bytemuck = "1"
+pollster = "0.4"
+rune = {features=["native-file-dialog"],git="https://github.com/anomalyco/rune", rev="f2b66bcd8f27051660dc11547e3e9b281a5669c8"}
+serde = {version="1", features=["derive","rc"]}
+serde_json = "1"
+rayon = "1"
+anyhow = "1"
+glam = "0.33"
+tempfile = "3"
+png = "0.18"
+sha2 = "0.11.3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+
+[features]
+tooling = ["rune/tooling"]

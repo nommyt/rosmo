@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.rosmo.studio</string>
+<key>CFBundleExecutable</key><string>rosmo</string>
+<key>CFBundleName</key><string>rosmo</string>
+<key>CFBundleIconFile</key><string>rosmo.icns</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMoviesFolderUsageDescription</key><string>Open your Osmo 360 originals and their camera proxies.</string>
+</dict></plist>
