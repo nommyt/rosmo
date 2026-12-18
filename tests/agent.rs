@@ -1,0 +1,94 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    process::{Command, Stdio},
+};
+
+#[test]
+fn machine_contract() {
+    for args in [&["agent", "schema"][..], &["agent", "nonexistent"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rosmo"))
+            .args(args)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if args[1] == "schema" {
+            assert!(out.status.success());
+            assert_eq!(v["api"], 1)
+        } else {
+            assert!(!out.status.success());
+            assert!(v["error"].is_string())
+        }
+    }
+}
+
+#[test]
+#[ignore = "Set ROSMO_TEST_CLIP to a short Osmo recording"]
+fn agent_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let run = |args: &[&str], body: Option<Value>, ok: bool| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rosmo"))
+            .current_dir(cwd)
+            .arg("agent")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(value) = body {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(value.to_string().as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.success(), ok, "{v}");
+        v
+    };
+    let clip = fs::canonicalize(std::env::var_os("ROSMO_TEST_CLIP").unwrap()).unwrap();
+    run(&["init", clip.to_str().unwrap(), "a.rosmo"], None, true);
+    let change = ["edit", "a.rosmo", "-"];
+    let patch = json!({"revision":0,"preset":"reels","set":{"start":1,"end":5,"color":{"profile":2,"shoulder":22}}});
+    let saved = run(&change, Some(patch.clone()), true);
+    assert_eq!(saved["dimensions"], json!([1080, 1920]));
+    let before = fs::read(cwd.join("a.rosmo")).unwrap();
+    for bad in [
+        patch,
+        json!({"revision":1,"set":{"color":{"profil":2}}}),
+        json!({"revision":1,"set":{"end":0}}),
+    ] {
+        run(&change, Some(bad), false);
+        assert_eq!(fs::read(cwd.join("a.rosmo")).unwrap(), before);
+    }
+    let tiles = run(&["sheet", "a.rosmo", "sheet.png", "2"], None, true);
+    assert_eq!(tiles["sheet"]["frames"], json!([2, 4]));
+    run(&["still", "a.rosmo", "2", "still.png"], None, true);
+    run(
+        &["export", "a.rosmo", "test.mp4", "--background", "job"],
+        None,
+        true,
+    );
+    run(
+        &change,
+        Some(json!({"revision":1,"set":{"format":0}})),
+        true,
+    );
+    for _ in 0..300 {
+        let v = run(&["status", "job"], None, true);
+        match v["state"].as_str().unwrap() {
+            "queued" | "running" => std::thread::sleep(std::time::Duration::from_millis(100)),
+            "done" => {
+                assert_eq!(v["revision"], 1);
+                assert!(cwd.join("test.mp4").is_file());
+                return;
+            }
+            _ => panic!("{v}"),
+        }
+    }
+    panic!("job timed out")
+}

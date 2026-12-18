@@ -1,8 +1,10 @@
 use crate::{
-    edit::{Edit, Lut},
+    color::Lut,
+    edit::Edit,
     media::{self, Clip, Decoder, Process},
 };
 use anyhow::{Context, Result};
+use rosmo::library::{self, Folder};
 use rune::{Key, KeyEvent, Pixels, Tx};
 use std::{
     fs,
@@ -24,6 +26,7 @@ pub struct Item {
 }
 pub struct Job {
     pub still: bool,
+    pub started: Instant,
     pub done: usize,
     pub total: usize,
     pub cancel: Arc<AtomicBool>,
@@ -37,12 +40,13 @@ enum Event {
     Cover(PathBuf, Result<Vec<u8>>),
     Tile(usize, usize, Vec<u8>),
     StripDone(usize),
-    Draw(usize, usize, bool, Result<Preview>),
+    Draw(usize, usize, bool, bool, Result<Preview>),
     Progress(usize),
     Done(Result<PathBuf>),
 }
 struct Request {
     hq: bool,
+    proxy: bool,
     generation: usize,
     seq: usize,
     frame: usize,
@@ -60,38 +64,23 @@ fn worker(rx: Receiver<Request>, tx: Sender<Event>) {
         let c = &req.clip;
         let f = req.frame;
         let mut draw = || -> Result<Preview> {
-            if (req.generation, req.hq) != last
-                || decoder.as_ref().is_none_or(|d| {
-                    if req.hq {
-                        d.next != f + 1
-                    } else {
-                        d.next > f + 1 || d.next + 12 < f
-                    }
-                })
+            if (req.generation, req.proxy) != last
+                || decoder.as_ref().is_none_or(|d| !d.can_display(f))
             {
-                decoder = Some(if req.hq {
-                    Decoder::detail(c, f)?
-                } else {
+                drop(decoder.take());
+                decoder = Some(if req.proxy {
                     Decoder::new(c, f, false)?
+                } else {
+                    Decoder::monitor(c, f)?
                 });
-                last = (req.generation, req.hq);
+                last = (req.generation, req.proxy);
             }
-            let d = decoder.as_mut().unwrap();
-            d.advance(f)?;
-            let dims = match (req.edit.format, req.hq) {
-                (0, true) => (1920, 1080),
-                (1, true) => (1080, 1920),
-                (2, true) => (1440, 1440),
-                (_, true) => (2880, 1440),
-                (0, false) => (1280, 720),
-                (1, false) => (720, 1280),
-                (2, false) => (864, 864),
-                (_, false) => (1536, 768),
-            };
-            let flow = d.motion.at(&d.frame, &c.rig, f, req.edit.flow);
-            let data = d
-                .frame
-                .with_flow(&c.rig, f, &req.edit, req.lut.as_deref(), dims, flow);
+            let dims = req.edit.monitor(req.hq, req.proxy);
+            let data =
+                decoder
+                    .as_mut()
+                    .unwrap()
+                    .display(c, f, &req.edit, req.lut.as_deref(), dims)?;
             Ok((dims, data))
         };
         let result = draw();
@@ -99,7 +88,13 @@ fn worker(rx: Receiver<Request>, tx: Sender<Event>) {
             decoder = None
         }
         if tx
-            .send(Event::Draw(req.generation, req.seq, req.hq, result))
+            .send(Event::Draw(
+                req.generation,
+                req.seq,
+                req.hq,
+                req.proxy,
+                result,
+            ))
             .is_err()
         {
             break;
@@ -108,6 +103,12 @@ fn worker(rx: Receiver<Request>, tx: Sender<Event>) {
 }
 
 pub struct State {
+    pub project: Option<PathBuf>,
+    pub projects: bool,
+    pub recent: Vec<library::Recent>,
+    pub project_name: rune::TextEdit,
+    pub project_parent: Option<PathBuf>,
+    pub project_error: String,
     pub items: Vec<Item>,
     pub selected: Option<usize>,
     pub clip: Option<Arc<Clip>>,
@@ -126,12 +127,18 @@ pub struct State {
     pub playing: Option<(Instant, usize)>,
     pub ready: bool,
     pub hq: bool,
+    pub proxy: bool,
+    pub guides: u8,
+    pub focus: bool,
+    pub band: usize,
     pub detail_frame: Option<usize>,
     pub menu: Option<(f32, f32, usize)>,
     pub magnification: f32,
     wheel_at: Option<Instant>,
     detail_due: Option<Instant>,
-    detail: Sender<Request>,
+    proxy_draw: Sender<Request>,
+    scrub_at: Option<Instant>,
+    pub rendered: Option<(usize, usize)>,
     cover_jobs: [Sender<PathBuf>; 2],
     audio: Vec<Process>,
     pub armed: bool,
@@ -161,11 +168,6 @@ pub struct State {
     pub headless: bool,
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-}
 fn config_path(path: &Path) -> PathBuf {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -174,8 +176,11 @@ fn config_path(path: &Path) -> PathBuf {
         .join("edits")
         .join(format!("{:016x}.json", h.finish()))
 }
-fn read_edit(path: &Path, frames: usize) -> Result<Edit> {
-    let dest = config_path(path);
+pub(crate) fn read_edit(root: Option<&Path>, path: &Path, frames: usize) -> Result<Edit> {
+    let dest = root
+        .map(|r| Folder::edit_path(r, path))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| config_path(path));
     let e: Edit = if dest.exists() {
         serde_json::from_slice(&fs::read(dest)?)?
     } else {
@@ -185,7 +190,7 @@ fn read_edit(path: &Path, frames: usize) -> Result<Edit> {
     Ok(e)
 }
 pub fn saved(path: &Path, frames: usize) -> Result<History> {
-    let e = read_edit(path, frames)?;
+    let e = read_edit(path.parent(), path, frames)?;
     let lut = e
         .lut
         .as_deref()
@@ -194,8 +199,13 @@ pub fn saved(path: &Path, frames: usize) -> Result<History> {
         .context("Could not load saved LUT")?;
     Ok((e, lut))
 }
-fn save(path: &Path, e: &Edit) -> Result<()> {
-    let dest = config_path(path);
+fn save(root: Option<&Path>, path: &Path, e: &Edit) -> Result<()> {
+    let dest = if let Some(r) = root {
+        anyhow::ensure!(r.is_dir(), "Project folder unavailable");
+        Folder::edit_path(r, path)
+    } else {
+        config_path(path)
+    };
     let dir = dest.parent().unwrap();
     fs::create_dir_all(dir)?;
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -219,9 +229,9 @@ impl State {
         let (draw, requests) = mpsc::channel();
         let events = tx.clone();
         thread::spawn(move || worker(requests, events));
-        let (detail, rx_detail) = mpsc::channel();
+        let (proxy_draw, rx_proxy) = mpsc::channel();
         let out = tx.clone();
-        thread::spawn(move || worker(rx_detail, out));
+        thread::spawn(move || worker(rx_proxy, out));
         let cover_jobs = std::array::from_fn(|_| {
             let (jobs, rx) = mpsc::channel::<PathBuf>();
             let tx = tx.clone();
@@ -238,6 +248,12 @@ impl State {
         let headless = cfg!(any(debug_assertions, feature = "tooling"))
             && std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script"));
         let mut s = Self {
+            project: None,
+            projects: true,
+            recent: library::recent(),
+            project_name: rune::TextEdit::new(""),
+            project_parent: None,
+            project_error: String::new(),
             items: vec![],
             selected: None,
             clip: None,
@@ -256,12 +272,18 @@ impl State {
             playing: None,
             ready: false,
             hq: true,
+            proxy: false,
+            guides: 1,
+            focus: false,
+            band: 0,
             detail_frame: None,
             menu: None,
             magnification: 1.,
             wheel_at: None,
             detail_due: None,
-            detail,
+            proxy_draw,
+            scrub_at: None,
+            rendered: None,
             cover_jobs,
             audio: vec![],
             armed: false,
@@ -290,22 +312,31 @@ impl State {
             dirty: None,
             headless,
         };
-        let mut paths: Vec<_> = rune::extra_args()
+        let paths: Vec<_> = rune::extra_args()
             .iter()
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .collect();
-        if paths.is_empty() && !cfg!(test) {
-            for folder in ["Movies/DJI OSMO 360", "Videos/DJI OSMO 360"] {
-                let p = home().join(folder);
-                if p.is_dir() {
-                    paths.push(p);
-                    break;
-                }
-            }
-        }
         if !paths.is_empty() && !cfg!(test) {
-            s.import(&paths)
+            if paths[0].is_dir() {
+                s.open_folder(&paths[0]);
+            } else if let Some(parent) = paths[0]
+                .canonicalize()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_owned))
+            {
+                // Direct launch keeps the source directory as the destination.
+                s.activate(
+                    Ok(Folder {
+                        root: parent,
+                        videos: paths
+                            .into_iter()
+                            .filter_map(|p| p.canonicalize().ok())
+                            .collect(),
+                    }),
+                    None,
+                );
+            }
         }
         if headless {
             let start = Instant::now();
@@ -317,45 +348,117 @@ impl State {
         }
         s
     }
-    pub fn import(&mut self, paths: &[PathBuf]) {
-        let mut incoming = vec![];
-        for p in paths {
-            if p.is_dir() {
-                if let Ok(entries) = fs::read_dir(p) {
-                    incoming.extend(entries.flatten().map(|e| e.path()))
-                }
+    pub fn manage(&mut self) {
+        self.pause();
+        self.flush();
+        self.menu = None;
+        self.project_error.clear();
+        self.projects = true;
+    }
+    pub fn project_base(&self) -> Result<PathBuf> {
+        self.project_parent
+            .clone()
+            .map_or_else(library::documents, Ok)
+    }
+    pub fn reveal(&mut self) {
+        if let Some(path) = &self.project {
+            let command = if cfg!(target_os = "macos") {
+                "open"
             } else {
-                incoming.push(p.clone())
+                "xdg-open"
+            };
+            let result = std::process::Command::new(command).arg(path).spawn();
+            match result {
+                Ok(mut child) => {
+                    thread::spawn(move || child.wait());
+                }
+                Err(e) => self.status = e.to_string(),
             }
         }
-        incoming.retain(|p| {
-            p.extension().is_some_and(|e| e.eq_ignore_ascii_case("osv")) && p.is_file()
-        });
-        incoming.sort_by(|a, b| b.cmp(a));
-
-        let mut first = None;
-        for p in incoming {
-            let path = p.canonicalize().unwrap_or(p);
-            let i = self
-                .items
-                .iter()
-                .position(|v| v.path == path)
-                .unwrap_or_else(|| {
-                    self.items.push(Item {
-                        path,
-                        cover: Pixels::new(),
-                        bad: false,
-                        requested: false,
-                    });
-                    self.items.len() - 1
-                });
-            first.get_or_insert(i);
+    }
+    pub fn new_project(&mut self) {
+        let folder = self
+            .project_base()
+            .and_then(|base| Folder::create(&base, &self.project_name.text));
+        self.activate(folder, None)
+    }
+    pub fn open_folder(&mut self, path: &Path) {
+        self.activate(Folder::open(path, &[]), None)
+    }
+    pub fn import(&mut self, paths: &[PathBuf]) {
+        let Some(first) = paths.first() else { return };
+        if first.is_dir() {
+            self.open_folder(first);
+            return;
         }
-        if let Some(i) = first {
-            self.select(i)
+        let root = if self.projects {
+            None
         } else {
-            self.status = "Select an Osmo 360 .OSV file or a folder containing one".into()
+            self.project.clone()
+        };
+        let result = (|| {
+            let root = if let Some(root) = root {
+                root
+            } else {
+                let name = if self.project_name.text.trim().is_empty() {
+                    first
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    self.project_name.text.clone()
+                };
+                Folder::create(&self.project_base()?, &name)?.root
+            };
+            Folder::open(&root, paths)
+        })();
+        self.activate(result, first.canonicalize().ok())
+    }
+    fn activate(&mut self, folder: Result<Folder>, preferred: Option<PathBuf>) {
+        let folder = match folder {
+            Ok(f) => f,
+            Err(err) => {
+                self.project_error = format!("{err:#}");
+                self.status = self.project_error.clone();
+                return;
+            }
+        };
+        self.flush();
+        if self.dirty.is_some() {
+            self.project_error = self.status.clone();
+            return;
         }
+        self.status.clear();
+        if !self.headless {
+            match folder.remember() {
+                Ok(rows) => self.recent = rows,
+                Err(e) => self.status = format!("Could not update recent projects · {e}"),
+            }
+        }
+        self.project = Some(folder.root);
+        self.projects = false;
+        self.project_name = rune::TextEdit::new("");
+        self.project_parent = None;
+        self.project_error.clear();
+        self.items = folder
+            .videos
+            .into_iter()
+            .map(|path| Item {
+                path,
+                cover: Pixels::new(),
+                bad: false,
+                requested: false,
+            })
+            .collect();
+        let index = self
+            .items
+            .iter()
+            .position(|item| Some(&item.path) == preferred.as_ref())
+            .unwrap_or(0);
+        self.tab = 0;
+        self.focus = false;
+        self.select(index);
     }
     pub fn request_cover(&mut self, i: usize) {
         let Some(item) = self.items.get_mut(i) else {
@@ -368,6 +471,9 @@ impl State {
     }
     pub fn select(&mut self, i: usize) {
         self.flush();
+        if self.dirty.is_some() {
+            return;
+        }
         self.pause();
         self.stop_strip.store(true, Ordering::Relaxed);
         self.generation += 1;
@@ -380,6 +486,7 @@ impl State {
         self.music_len = 0.;
         self.music_pending = false;
         self.ready = false;
+        self.rendered = None;
         self.menu = None;
         self.detail_frame = None;
         self.detail_due = None;
@@ -387,8 +494,8 @@ impl State {
         self.wheel_at = None;
         self.strip_busy = false;
         self.pending = false;
-        self.loading = true;
-        self.selected = Some(i);
+        self.loading = i < self.items.len();
+        self.selected = self.loading.then_some(i);
         self.request_cover(i);
         self.clip = None;
         self.strip = (0..12).map(|_| Pixels::new()).collect();
@@ -398,6 +505,10 @@ impl State {
         self.before = false;
         self.undo.clear();
         self.redo.clear();
+        if !self.loading {
+            self.strip.clear();
+            return;
+        }
         self.status = "Reading lens calibration and motion data…".into();
         let tx = self.tx.clone();
         let id = self.generation;
@@ -463,7 +574,7 @@ impl State {
                     Ok(c) => {
                         self.status.clear();
                         self.items[self.selected.unwrap()].bad = false;
-                        match read_edit(&c.path, c.frames) {
+                        match read_edit(self.project.as_deref(), &c.path, c.frames) {
                             Ok(e) => {
                                 self.edit = e;
                                 match self.edit.lut.as_deref().map(Lut::read).transpose() {
@@ -515,7 +626,10 @@ impl State {
             Event::Tile(id, i, pix) if id == self.generation => {
                 self.strip[i].set(160, 90, pix);
             }
-            Event::Draw(id, seq, detail, result) if id == self.generation => {
+            Event::Draw(id, seq, detail, proxy, result) if id == self.generation => {
+                if seq != self.seq && proxy != (self.proxy || self.scrub_at.is_some()) {
+                    return;
+                }
                 if detail && (self.playing.is_some() || (seq != self.seq && self.live.is_none())) {
                     return;
                 }
@@ -526,6 +640,7 @@ impl State {
                 }
                 match result {
                     Ok(((w, h), pix)) => {
+                        self.rendered = Some((w, h));
                         self.detail_frame = detail.then_some(self.frame);
                         if self.playing.is_none() || self.tab == 1 {
                             self.histogram.set(240, 64, histogram(&pix));
@@ -561,8 +676,11 @@ impl State {
     }
     pub fn refresh(&mut self) {
         let stationary = self.hq && self.playing.is_none();
-        let detail = stationary && (self.detail_frame == Some(self.frame) || self.headless);
-        self.detail_due = (stationary && !detail && self.live.is_none()).then(Instant::now);
+        let detail = stationary
+            && self.scrub_at.is_none()
+            && (self.detail_frame == Some(self.frame) || self.headless);
+        self.detail_due = (stationary && self.scrub_at.is_none() && !detail && self.live.is_none())
+            .then(Instant::now);
         self.request_frame(detail)
     }
     fn request_frame(&mut self, detail: bool) {
@@ -575,14 +693,19 @@ impl State {
                 edit.keys.clear()
             }
             if self.before {
+                edit.color = Default::default();
                 edit.tone = [0.; 5];
                 edit.grade = [0.; 7];
                 edit.lut = None;
             }
-            let channel = if detail { &self.detail } else { &self.draw };
+            // Switching resolution keeps the original decoder and optical
+            // flow alive. Large timeline jumps use a separate LRF reader.
+            let proxy = (self.proxy || self.scrub_at.is_some()) && !detail;
+            let channel = if proxy { &self.proxy_draw } else { &self.draw };
             self.pending = channel
                 .send(Request {
                     hq: detail,
+                    proxy,
                     generation: self.generation,
                     seq: self.seq,
                     frame: self.frame,
@@ -604,7 +727,8 @@ impl State {
         }
     }
     fn busy(&self) -> bool {
-        self.detail_due.is_some()
+        self.scrub_at.is_some()
+            || self.detail_due.is_some()
             || self.music_pending
             || self.sound_due.is_some()
             || self.pending
@@ -633,9 +757,15 @@ impl State {
             }
         }
         if self
-            .detail_due
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(180))
-            && !self.pending
+            .scrub_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(85))
+        {
+            self.scrub_at = None;
+            self.refresh()
+        }
+        if self.detail_due.is_some_and(|t| {
+            t.elapsed() >= Duration::from_millis(if self.proxy { 180 } else { 65 })
+        }) && !self.pending
         {
             self.detail_due = None;
             if self.hq && self.playing.is_none() && self.live.is_none() {
@@ -672,13 +802,15 @@ impl State {
         if self.dirty.take().is_some()
             && !self.headless
             && let Some(c) = &self.clip
-            && let Err(e) = save(&c.path, &self.edit)
+            && let Err(e) = save(self.project.as_deref(), &c.path, &self.edit)
         {
+            self.dirty = Some(Instant::now());
             self.status = format!("Could not save edit: {e}");
         }
     }
     pub fn pause(&mut self) {
         self.playing = None;
+        self.scrub_at = None;
         self.audio.clear();
         self.sound_due = None
     }
@@ -788,6 +920,7 @@ impl State {
         let tx = self.tx.clone();
         let stop = Arc::<AtomicBool>::default();
         self.job = Some(Job {
+            started: Instant::now(),
             done: 0,
             total: old.end - old.start,
             cancel: stop.clone(),
@@ -843,6 +976,15 @@ impl State {
             }
         }
     }
+    pub fn social(&mut self, guide: u8) {
+        self.guides = guide;
+        self.focus = true;
+        self.armed = false;
+        self.selection = None;
+        self.magnification = 1.;
+        self.change(Edit::portrait);
+        self.status = "9:16 · 1080 × 1920 · H.264 · Guides are preview only".into()
+    }
     pub fn wheel_zoom(&mut self, delta: f32) {
         if self.armed || self.menu.is_some() || self.live.is_some() || delta == 0. {
             return;
@@ -876,6 +1018,13 @@ impl State {
         }
     }
     pub fn scrub(&mut self, f: usize) {
+        if !self.proxy
+            && self.clip.as_ref().is_some_and(|c| c.proxy.is_some())
+            && (self.scrub_at.is_some() || f.abs_diff(self.frame) > 3)
+        {
+            self.scrub_at = Some(Instant::now());
+            self.detail_frame = None;
+        }
         self.frame = f.min(self.frames() - 1);
         if self.playing.is_some() {
             self.playing = Some((Instant::now(), self.frame));
@@ -952,28 +1101,36 @@ impl State {
         Ok(())
     }
     pub fn import_track(&mut self, path: &Path) -> Result<()> {
-        let c = self.clip.clone().context("Select a clip")?;
-        anyhow::ensure!(
-            fs::metadata(path)?.len() < 64_000_000,
-            "Track file too large"
-        );
-        let pack: crate::track::File = serde_json::from_slice(&fs::read(path)?)?;
-        anyhow::ensure!(
-            pack.version == 1
-                && Some(std::ffi::OsStr::new(&pack.source)) == c.path.file_name()
-                && pack.frames == c.frames
-                && pack.track.valid(c.frames)
-                && (pack.track.fps - c.fps as f32).abs() < 0.01,
-            "Track must match the original clip"
-        );
-        self.change(|e| {
-            let mut t = pack.track;
-            if e.level != 2 {
-                t.rebase(&c.rig, 2, e.level)
-            }
-            e.tracking = Some(t);
-        });
+        let c = self.clip.as_deref().context("Select a clip")?;
+        let t = rosmo::project::load_track(path, c, self.edit.level)?;
+        self.change(|e| e.tracking = Some(t));
         self.show_box = true;
+        Ok(())
+    }
+    pub fn load_project(&mut self, path: &Path) -> Result<()> {
+        let c = self.clip.as_deref().context("Select a clip")?;
+        let doc = rosmo::project::Project::open(path)?;
+        anyhow::ensure!(
+            doc.source == c.path && doc.frames == c.frames,
+            "Select the project's source clip first"
+        );
+        let lut = doc.lut()?;
+        self.pause();
+        self.begin();
+        self.edit = doc.edit;
+        self.lut = lut;
+        self.music_len = 0.;
+        if let Some(p) = self.edit.sound.track.clone() {
+            self.probe_music(p, None)
+        }
+        self.armed = false;
+        self.selection = None;
+        self.magnification = 1.;
+        self.frame = self.edit.start;
+        self.left = 0;
+        self.zoom = 1;
+        self.show_box = self.edit.tracking.is_some();
+        self.changed();
         Ok(())
     }
     pub fn load_lut(&mut self, path: Option<PathBuf>) {
@@ -1018,13 +1175,14 @@ impl State {
         let tx = self.tx.clone();
         self.status = "Saving 16-bit PNG…".into();
         self.job = Some(Job {
+            started: Instant::now(),
             still: true,
             done: 0,
             total: 1,
             cancel: Arc::default(),
         });
         thread::spawn(move || {
-            let result = crate::snapshot(&c, &e, lut.as_deref(), frame, &path);
+            let result = media::snapshot(&c, &e, lut.as_deref(), frame, &path);
             let _ = tx.send(Event::Done(result.map(|_| path)));
         });
     }
@@ -1040,6 +1198,7 @@ impl State {
         let cancel = Arc::<AtomicBool>::default();
         let stop = cancel.clone();
         self.job = Some(Job {
+            started: Instant::now(),
             still: false,
             done: 0,
             total: edit.end - edit.start,
@@ -1054,6 +1213,13 @@ impl State {
         });
     }
     pub fn key(&mut self, k: &KeyEvent, _: &mut Tx) -> bool {
+        if self.projects {
+            if k.key == Key::Escape && self.project.is_some() {
+                self.projects = false;
+                return true;
+            }
+            return false;
+        }
         if self.clip.is_none() {
             return false;
         }
@@ -1086,7 +1252,12 @@ impl State {
 
 fn histogram(rgba: &[u8]) -> Vec<u8> {
     let mut bins = [[0u32; 3]; 240];
-    for px in rgba.as_chunks::<4>().0.iter().step_by(4) {
+    for px in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .step_by((rgba.len() / 400_000).max(1) | 1)
+    {
         for i in 0..3 {
             bins[px[i] as usize * 240 / 256][i] += 1
         }
@@ -1157,10 +1328,15 @@ fn preview_pipeline() -> Result<()> {
     let (out, events) = mpsc::channel();
     thread::spawn(move || worker(requests, out));
     let draw = |hq: bool, frame: usize| -> Result<_> {
-        let e = Edit::new(c.frames);
+        let mut e = Edit::new(c.frames);
+        e.color.profile = 1;
+        e.grade[0] = 0.15;
+        e.color.shoulder = 25.;
+        e.color.bands[4][1] = -12.;
         input
             .send(Request {
                 hq,
+                proxy: false,
                 frame,
                 edit: e,
                 clip: c.clone(),
@@ -1169,23 +1345,25 @@ fn preview_pipeline() -> Result<()> {
                 lut: None,
             })
             .unwrap();
-        let Event::Draw(_, _, _, result) = events.recv()? else {
+        let Event::Draw(_, _, _, _, result) = events.recv()? else {
             unreachable!()
         };
         result
     };
-    assert_eq!(draw(false, 0)?.0, (1280, 720));
+    assert_eq!(draw(false, 0)?.0, (2560, 1440));
     let start = Instant::now();
-    for f in 1..=90 {
+    for f in 1..89 {
         draw(false, f)?;
     }
+    let previous = draw(false, 89)?.1;
+    draw(false, 90)?;
     println!(
-        "720p preview worker {:.2} frames/s",
+        "1440p original preview worker {:.2} frames/s",
         90. / start.elapsed().as_secs_f64()
     );
     let start = Instant::now();
     let hq = draw(true, 90)?;
-    assert_eq!(hq.0, (1920, 1080));
+    assert_eq!(hq.0, (3840, 2160));
     let first = start.elapsed();
     let start = Instant::now();
     assert_eq!(hq.1, draw(true, 90)?.1);
@@ -1193,5 +1371,31 @@ fn preview_pipeline() -> Result<()> {
         "Source refresh {first:?}, cached redraw {:?}",
         start.elapsed()
     );
+    let start = Instant::now();
+    let reverse = draw(false, 89)?.1;
+    println!("Backstep {:?}", start.elapsed());
+    if std::env::var_os("ROSMO_REWIND_MB").is_none() && c.side == 3000 {
+        assert!(
+            previous == reverse,
+            "stepping back changed a rendered frame"
+        )
+    }
+    assert!(draw(true, 90)?.1 == hq.1);
+    Ok(())
+}
+
+#[test]
+fn project_local_cuts_are_independent() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("test.osv");
+    let a = Folder::create(tmp.path(), "wide")?;
+    let b = Folder::create(tmp.path(), "short")?;
+    let mut e = Edit::new(55);
+    e.end = 32;
+    save(Some(&a.root), &source, &e)?;
+    e.end = 9;
+    save(Some(&b.root), &source, &e)?;
+    assert_eq!(read_edit(Some(&a.root), &source, 55)?.end, 32);
+    assert_eq!(read_edit(Some(&b.root), &source, 55)?.end, 9);
     Ok(())
 }

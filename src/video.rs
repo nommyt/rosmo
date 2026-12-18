@@ -1,0 +1,265 @@
+//! Lens sampling, projection and GPU/CPU rendering for preview, tracking and delivery.
+use crate::{
+    color::{Grade, Lut},
+    djmd::Rig,
+    edit::Edit,
+};
+use glam::{Mat3, Quat, Vec2, Vec3};
+use rayon::prelude::*;
+use std::f32::consts::{PI, TAU};
+// Two square fisheyes packed horizontally. The decoded input depth is
+// independent of the requested RGBA8 monitor or RGB48 master output.
+#[derive(Clone)]
+pub struct Frame {
+    pub(crate) id: u64,
+    pub(crate) p010: bool,
+    pub(crate) data: Vec<u8>,
+    pub side: usize,
+    pub deep: bool,
+}
+impl Frame {
+    pub(crate) fn fresh(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.id = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    fn word(&self, i: usize) -> f32 {
+        (u16::from_le_bytes([self.data[i * 2], self.data[i * 2 + 1]]) >> 6) as f32
+    }
+    fn plane(&self, p: Vec2, lens: usize, channel: Option<usize>) -> f32 {
+        let n = self.side;
+        let (pt, offset, step) = if let Some(k) = channel {
+            // Left-sited 4:2:0 samples share a column with every other luma
+            // sample and lie between two rows. Never sample the other lens.
+            let q = ((p - Vec2::new(0., 0.5)) * 0.5)
+                .clamp(Vec2::ZERO, Vec2::splat(n as f32 * 0.5 - 1.001));
+            (q, 2 * n * n + k, 2)
+        } else {
+            (p, 0, 1)
+        };
+        let base = offset + step * pt.x as usize + n * (lens + 2 * pt.y as usize);
+        let f = pt.fract();
+        let row = |i| self.word(i) * (1. - f.x) + self.word(i + step) * f.x;
+        row(base) * (1. - f.y) + row(base + 2 * n) * f.y
+    }
+    pub(crate) fn luma<const DEEP: bool>(&self, uv: Vec2, lens: usize) -> f32 {
+        if self.p010 {
+            let n = self.side as f32;
+            let pt = (uv * n - 0.5).clamp(Vec2::ZERO, Vec2::splat(n - 1.001));
+            (self.plane(pt, lens, None) - 64.) / 876.
+        } else {
+            self.sample::<DEEP>(uv, lens)
+                .dot(Vec3::new(0.213, 0.715, 0.072))
+        }
+    }
+
+    pub fn sample<const DEEP: bool>(&self, uv: Vec2, lens: usize) -> Vec3 {
+        let n = self.side;
+        let p = (uv * n as f32 - 0.5).clamp(Vec2::ZERO, Vec2::splat(n as f32 - 1.001));
+        if self.p010 {
+            let y = (self.plane(p, lens, None) - 64.) / 876.;
+            let cb = (self.plane(p, lens, Some(0)) - 512.) / 896.;
+            let cr = (self.plane(p, lens, Some(1)) - 512.) / 896.;
+            return Vec3::new(
+                y + 1.5748 * cr,
+                y - 0.187324 * cb - 0.468124 * cr,
+                y + 1.8556 * cb,
+            );
+        }
+        let base = p.x as usize + n * (lens + 2 * p.y as usize);
+        let f = p.fract();
+        let read = |j: usize| {
+            if DEEP {
+                let v = |i: usize| u16::from_le_bytes([self.data[i], self.data[i + 1]]) as f32;
+                Vec3::new(v(6 * j), v(6 * j + 2), v(6 * j + 4)) / 65535.
+            } else {
+                Vec3::new(
+                    self.data[3 * j] as f32,
+                    self.data[3 * j + 1] as f32,
+                    self.data[3 * j + 2] as f32,
+                ) / 255.
+            }
+        };
+        let row = |i| read(i).lerp(read(i + 1), f.x);
+        row(base).lerp(row(base + n * 2), f.y)
+    }
+    pub(crate) fn projected<const DEEP: bool>(&self, ray: Vec3, projection: f32) -> Vec3 {
+        let uv = if projection < 0. {
+            Vec2::new(ray.x.atan2(ray.y) / TAU, -ray.z.clamp(-1., 1.).asin() / PI) + 0.5
+        } else {
+            if ray.y <= 0. {
+                return Vec3::ZERO;
+            }
+            let pt = Vec2::new(ray.x, -ray.z * projection) / (ray.y * 2.3835073) + 0.5;
+            if pt.min_element() < 0. || pt.max_element() > 1. {
+                return Vec3::ZERO;
+            }
+            pt
+        };
+        let lens = usize::from(uv.x >= 0.5);
+        self.sample::<DEEP>(Vec2::new(2. * uv.x - lens as f32, uv.y), lens)
+    }
+    pub fn render(
+        &self,
+        rig: &Rig,
+        f: usize,
+        edit: &Edit,
+        lut: Option<&Lut>,
+        dims: (usize, usize),
+    ) -> Vec<u8> {
+        let flow = crate::flow::Flow::new(self, rig, edit.flow && dims.0 > 200);
+        self.with_flow(rig, f, edit, lut, dims, &flow)
+    }
+    pub fn with_flow(
+        &self,
+        rig: &Rig,
+        f: usize,
+        edit: &Edit,
+        lut: Option<&Lut>,
+        dims: (usize, usize),
+        flow: &crate::flow::Flow,
+    ) -> Vec<u8> {
+        let request = Render {
+            frame: self,
+            rig,
+            f,
+            e: edit,
+            lut,
+            dims,
+            flow,
+        };
+        if dims.0 > 200
+            && let Some(out) = crate::gpu::try_render(&request)
+        {
+            return out;
+        }
+        request.cpu()
+    }
+}
+pub struct Render<'a> {
+    pub frame: &'a Frame,
+    pub rig: &'a Rig,
+    pub f: usize,
+    pub e: &'a Edit,
+    pub lut: Option<&'a Lut>,
+    pub dims: (usize, usize),
+    pub flow: &'a crate::flow::Flow,
+}
+impl Render<'_> {
+    pub fn cpu(&self) -> Vec<u8> {
+        if self.frame.deep {
+            self.draw::<true>()
+        } else {
+            self.draw::<false>()
+        }
+    }
+    pub fn rotation(&self) -> Quat {
+        let (rig, f, e) = (self.rig, self.f, self.e);
+        rig.pose(f, e.level) * crate::track::orientation(e.at(f))
+    }
+    fn draw<const DEEP: bool>(&self) -> Vec<u8> {
+        let (rig, f, e, lut, (w, h)) = (self.rig, self.f, self.e, self.lut, self.dims);
+        let fov = e.at(f)[3].to_radians();
+        let rot = Mat3::from_quat(self.rotation());
+        let mats = rig.lenses.each_ref().map(|l| Mat3::from_quat(l.rotation));
+        let grade = Grade::new(e, lut);
+        let table = crate::color::compiled(e, lut);
+        let zoom = 2. * (fov / 2.).tan() / w as f32;
+        let stride = if DEEP { 6 } else { 4 };
+        let mut buf = vec![0; w * h * stride];
+        let pano = e.format == 3;
+        let meridians: Vec<_> = if pano {
+            (0..w)
+                .map(|x| (((x as f32 + 0.5) / w as f32 - 0.5) * TAU).sin_cos())
+                .collect()
+        } else {
+            vec![]
+        };
+        buf.par_chunks_mut(w * stride)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let v = h as f32 * 0.5 - y as f32 - 0.5;
+                let (z, r) = (v * PI / h as f32).sin_cos();
+                for (x, dst) in row.chunks_exact_mut(stride).enumerate() {
+                    let ray = if pano {
+                        let (s, c) = meridians[x];
+                        Vec3::new(s * r, c * r, z)
+                    } else {
+                        Vec3::new((x as f32 + 0.5 - w as f32 * 0.5) * zoom, 1., v * zoom)
+                    };
+                    let mut pixel = Vec3::ZERO;
+                    let mut weight = 0.;
+                    let body = (rot * ray).normalize();
+                    let color = if rig.projection != 0. {
+                        self.frame.projected::<DEEP>(body, rig.projection)
+                    } else {
+                        let (shift, seam) = self.flow.warp(body);
+                        let off = Vec3::Y * shift;
+                        let rays = [body - off, body + off];
+                        for (j, m) in mats.iter().enumerate() {
+                            let dir = *m * rays[j];
+                            let (uv, a) = rig.lenses[j].project(dir.normalize());
+                            let a = if !self.flow.0.is_empty() && body.y.abs() < 0.05 {
+                                let t = (0.5 + (body.y - seam) * if j == 0 { -80. } else { 80. })
+                                    .clamp(0., 1.);
+                                t * t * (3. - 2. * t)
+                            } else {
+                                a
+                            };
+                            if a > 0. {
+                                pixel += self.frame.sample::<DEEP>(uv, j) * a;
+                                weight += a
+                            }
+                        }
+                        pixel / weight.max(1e-6)
+                    };
+                    let rgb = table
+                        .as_ref()
+                        .map_or_else(|| grade.apply(color), |l| l.apply(color));
+                    if DEEP {
+                        for (out, c) in dst.as_chunks_mut::<2>().0.iter_mut().zip(rgb.to_array()) {
+                            out.copy_from_slice(&((c * 65535. + 0.5) as u16).to_le_bytes());
+                        }
+                    } else {
+                        dst.copy_from_slice(&[
+                            (rgb.x * 255. + 0.5) as u8,
+                            (rgb.y * 255. + 0.5) as u8,
+                            (rgb.z * 255. + 0.5) as u8,
+                            255,
+                        ])
+                    }
+                }
+            });
+        buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn left_sited_yuv_preserves_levels_and_lens_edges() {
+        let mut data = vec![];
+        for row in 0..6 {
+            for x in 0..8 {
+                let code: u16 = if row < 4 {
+                    if x < 4 { 64 } else { 940 }
+                } else {
+                    512
+                };
+                data.extend_from_slice(&(code << 6).to_le_bytes());
+            }
+        }
+        let f = Frame {
+            data,
+            side: 4,
+            p010: true,
+            deep: false,
+            id: 1,
+        };
+        for p in [Vec2::ZERO, Vec2::splat(0.5), Vec2::ONE] {
+            assert!(f.sample::<false>(p, 0).length() < 1e-5);
+            assert!((f.sample::<false>(p, 1) - Vec3::ONE).length() < 1e-5);
+        }
+    }
+}

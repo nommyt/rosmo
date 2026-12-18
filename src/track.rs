@@ -3,8 +3,9 @@
 //! and a short-lived template tolerates appearance changes.
 use crate::extensions::{Embedding, Model};
 use crate::{
-    edit::{Edit, Frame, wrap},
+    edit::{Edit, wrap},
     media::{Clip, Decoder},
+    video::Frame,
 };
 use anyhow::{Result, ensure};
 use glam::{Quat, Vec2, Vec3};
@@ -357,10 +358,14 @@ impl Grid {
             let dx = pose * right * step.x;
             for x in 0..width {
                 let ray = (base + dx * (x as f32 - (width / 2) as f32)).normalize();
-                let j = usize::from(ray.y > 0.);
-                let lens = &c.rig.lenses[j];
-                let (uv, _) = lens.project(lens.rotation * ray);
-                let rgb = frame.sample::<false>(uv, j);
+                let rgb = if c.rig.projection != 0. {
+                    frame.projected::<false>(ray, c.rig.projection)
+                } else {
+                    let j = usize::from(ray.y > 0.);
+                    let lens = &c.rig.lenses[j];
+                    let (uv, _) = lens.project(lens.rotation * ray);
+                    frame.sample::<false>(uv, j)
+                };
                 data.push(Vec3::new(
                     rgb.dot(Vec3::new(0.213, 0.715, 0.072)),
                     rgb.x - rgb.y,
@@ -487,8 +492,11 @@ impl Tracker {
         };
         let mut best = find(self.scale);
         if best.score < 0.86 {
-            for ratio in [0.91, 1.1] {
-                let alt = find((self.scale * ratio).clamp(0.45, 2.5));
+            let (small, big) = rayon::join(
+                || find((self.scale * 0.91).clamp(0.45, 2.5)),
+                || find((self.scale * 1.1).clamp(0.45, 2.5)),
+            );
+            for alt in [small, big] {
                 if alt.score > best.score + 0.022 {
                     best = alt
                 }
@@ -678,11 +686,7 @@ pub fn follow(
         let mut batch = Vec::new();
         for f in begin..end {
             decoder.advance(f)?;
-            batch.push(Frame {
-                data: decoder.frame.data.clone(),
-                side: decoder.frame.side,
-                deep: false,
-            });
+            batch.push(decoder.frame.clone());
         }
         for (f, image) in (begin..end).zip(batch).rev() {
             if !run(&mut reverse, f, &image, &mut first)? {

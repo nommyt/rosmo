@@ -1,5 +1,6 @@
 use crate::{
-    edit::{DJI_LUT, Edit, wrap},
+    color::DJI_LUT,
+    edit::{Edit, wrap},
     state::State,
 };
 use rune::{
@@ -122,12 +123,20 @@ fn choose(s: &mut State, tx: &mut Tx) {
     tx.open_files(
         FileDialogOptions {
             title: "Import Osmo 360 footage".into(),
-            filters: vec![("Osmo 360".into(), vec!["osv".into(), "OSV".into()])],
+            filters: vec![(
+                "Osmo 360".into(),
+                ["osv", "OSV", "mp4", "MP4", "mov", "MOV"]
+                    .map(String::from)
+                    .to_vec(),
+            )],
             ..Default::default()
         },
         |s: &mut State, result, _| match result {
             Ok(Some(files)) => s.import(&files),
-            Err(e) => s.status = e.to_string(),
+            Err(e) => {
+                s.project_error = e.to_string();
+                s.status = e.to_string()
+            }
             _ => {}
         },
     );
@@ -136,42 +145,324 @@ fn folder(s: &mut State, tx: &mut Tx) {
     s.pause();
     tx.open_folder(
         FileDialogOptions {
-            title: "Import folder".into(),
+            title: "Open project folder".into(),
             ..Default::default()
         },
         |s: &mut State, result, _| match result {
-            Ok(Some(p)) => s.import(&[p]),
-            Err(e) => s.status = e.to_string(),
+            Ok(Some(p)) => s.open_folder(&p),
+            Err(e) => {
+                s.project_error = e.to_string();
+                s.status = e.to_string()
+            }
             _ => {}
         },
     );
 }
-fn export_dialog(s: &mut State, tx: &mut Tx, still: bool) {
-    s.pause();
-    let Some(clip) = s.clip.as_ref() else { return };
-    let ext = if still { "png" } else { "mp4" };
-    let stem = clip.path.file_stem().unwrap().to_string_lossy();
-    let name = if still {
-        format!("{stem}-{}.png", s.frame)
+fn abbreviated(value: &str, n: usize) -> String {
+    if value.chars().count() <= n {
+        value.to_owned()
     } else {
-        format!("{stem}-rosmo.mp4")
-    };
-    tx.save_file(
+        let suffix: String = value
+            .chars()
+            .rev()
+            .take(n - 1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{suffix}")
+    }
+}
+fn project_title(path: &Path, n: usize) -> String {
+    abbreviated(&path.file_name().unwrap_or_default().to_string_lossy(), n)
+}
+fn choose_parent(s: &mut State, tx: &mut Tx) {
+    if s.project_parent.is_some() {
+        s.project_parent = None;
+        return;
+    }
+    tx.open_folder(
         FileDialogOptions {
-            title: "Export".into(),
-            file_name: Some(name),
-            filters: vec![(ext.to_uppercase(), vec![ext.into()])],
+            title: "Choose a parent folder for the new project".into(),
             ..Default::default()
         },
-        move |s: &mut State, result, _| match result {
-            Ok(Some(mut p)) => {
-                p.set_extension(ext);
-                if still { s.still(p) } else { s.export(p) }
-            }
-            Err(e) => s.status = e.to_string(),
+        |s: &mut State, result, _| match result {
+            Ok(Some(p)) => s.project_parent = Some(p),
+            Err(e) => s.project_error = e.to_string(),
             _ => {}
         },
     );
+}
+fn projects(s: &State, w: f32, h: f32) -> El {
+    let width = (w - 148.).min(940.);
+    let half = (width - 18.) / 2.;
+    let mut bar = row()
+        .h(64.)
+        .w_full()
+        .px(26.)
+        .center_y()
+        .gap(10.)
+        .fill(c(PANEL))
+        .child(icon(&LOGO, 29.).color(c(MINT)))
+        .child(label("rosmo", 22., 650., LIGHT))
+        .child(spacer());
+    if let Some(p) = &s.project {
+        bar = bar.child(btn(
+            "resume",
+            &format!("Return to {}", project_title(p, 32)),
+            |s| s.projects = false,
+        ));
+    }
+    let card = || {
+        col()
+            .size(half, 196.)
+            .px(22.)
+            .py(20.)
+            .gap(12.)
+            .radius(12.)
+            .fill(c(PANEL))
+            .border(1., c(LINE))
+    };
+    let new = card()
+        .child(
+            row()
+                .gap(10.)
+                .center_y()
+                .child(icon(&ADD, 21.).color(c(MINT)))
+                .child(label("New project", 18., 600., LIGHT)),
+        )
+        .child(label(
+            "Add clips from anywhere. Originals stay in place.",
+            13.,
+            450.,
+            DIM,
+        ))
+        .child(
+            rune::text_input(&s.project_name, TextStyle::new(14., 450.))
+                .single_line()
+                .key("project-name")
+                .w_full()
+                .h(38.)
+                .px(12.)
+                .align_y(rune::Align::Center)
+                .radius(6.)
+                .fill(c(BG))
+                .border(1., c(LINE))
+                .placeholder("Project name", c(DIM))
+                .color(c(LIGHT))
+                .on_edit(|s: &mut State| &mut s.project_name),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.)
+                .child(
+                    base("project-parent", "Change project location")
+                        .child(icon(&FOLDER, 15.).color(c(DIM)))
+                        .child(label(
+                            s.project_parent
+                                .as_deref()
+                                .map(|p| project_title(p, 16))
+                                .unwrap_or_else(|| "Documents / Rosmo".into()),
+                            12.,
+                            500.,
+                            LIGHT,
+                        ))
+                        .child(label(
+                            if s.project_parent.is_some() {
+                                "Reset"
+                            } else {
+                                "Change"
+                            },
+                            11.,
+                            500.,
+                            BLUE,
+                        ))
+                        .on_press(choose_parent),
+                )
+                .child(spacer())
+                .child(
+                    base("new-project", "Create project")
+                        .h(35.)
+                        .px(15.)
+                        .fill(c(MINT))
+                        .hover(c(0xa2ffe6))
+                        .child(label("Create project", 13., 650., INK))
+                        .on_press(State::new_project),
+                ),
+        );
+    let open = card()
+        .child(
+            row()
+                .gap(10.)
+                .center_y()
+                .child(icon(&FOLDER, 21.).color(c(BLUE)))
+                .child(label("Use a folder", 18., 600., LIGHT)),
+        )
+        .child(label(
+            "Open a project or start with a folder of footage.",
+            13.,
+            450.,
+            DIM,
+        ))
+        .child(row().w_full().h(38.).gap(9.).center_y().child(mono(
+            "OSV   /   MP4   /   MOV",
+            12.,
+            BLUE,
+        )))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(label("Or drop a folder here", 12., 500., DIM))
+                .child(spacer())
+                .child(
+                    base("folder", "Open folder")
+                        .h(35.)
+                        .px(15.)
+                        .fill(c(LINE))
+                        .child(icon(&FOLDER, 16.).color(c(LIGHT)))
+                        .child(label("Open folder", 13., 600., LIGHT))
+                        .on_press(folder),
+                ),
+        );
+    let mut rows = col()
+        .w_full()
+        .h(h - 475.)
+        .gap(6.)
+        .key("recent")
+        .scroll(ScrollSpec::default());
+    if s.recent.is_empty() {
+        rows = rows.child(
+            col()
+                .w_full()
+                .h(120.)
+                .gap(10.)
+                .center()
+                .fill(c(PANEL))
+                .radius(10.)
+                .child(icon(&FOLDER, 26.).color(c(DIM)))
+                .child(label("Projects you open will appear here.", 14., 450., DIM)),
+        );
+    }
+    for (i, r) in s.recent.iter().enumerate() {
+        let path = r.root.clone();
+        let remove = path.clone();
+        let name = project_title(&path, 58);
+        let count = format!("{} clip{}", r.count, if r.count == 1 { "" } else { "s" });
+        rows = rows.child(
+            row()
+                .w_full()
+                .h(70.)
+                .px(12.)
+                .gap(14.)
+                .radius(9.)
+                .center_y()
+                .fill(c(PANEL))
+                .child(
+                    base(&format!("recent{i}"), &name)
+                        .grow(1.)
+                        .h(60.)
+                        .px(10.)
+                        .gap(16.)
+                        .child(
+                            icon(&FOLDER, 23.).color(c(if s.project.as_ref() == Some(&path) {
+                                MINT
+                            } else {
+                                BLUE
+                            })),
+                        )
+                        .child(
+                            col()
+                                .gap(5.)
+                                .child(label(name, 15., 600., LIGHT))
+                                .child(label(
+                                    abbreviated(
+                                        &path
+                                            .strip_prefix(
+                                                std::env::var_os("HOME").unwrap_or_default(),
+                                            )
+                                            .map(|p| format!("~/{}", p.display()))
+                                            .unwrap_or_else(|_| path.display().to_string()),
+                                        78,
+                                    ),
+                                    12.,
+                                    450.,
+                                    DIM,
+                                )),
+                        )
+                        .child(spacer())
+                        .child(mono(count, 12., DIM))
+                        .child(label("Open  ›", 14., 550., MINT))
+                        .on_press(move |s: &mut State| s.open_folder(&path)),
+                )
+                .child(btn(
+                    &format!("forget{i}"),
+                    "Hide",
+                    move |s| match rosmo::library::forget(&remove) {
+                        Ok(()) => s.recent.retain(|r| r.root != remove),
+                        Err(e) => s.project_error = e.to_string(),
+                    },
+                )),
+        );
+    }
+    let message = if s.project_error.is_empty() {
+        label(
+            "Each project keeps its edits and exports in its own folder.",
+            14.,
+            450.,
+            DIM,
+        )
+    } else {
+        label(abbreviated(&s.project_error, 107), 14., 500., 0xffb99f)
+    };
+    col()
+        .size(w, h)
+        .fill(c(BG))
+        .child(bar)
+        .child(line())
+        .child(
+            row()
+                .w_full()
+                .child(spacer())
+                .child(
+                    col()
+                        .w(width)
+                        .py(32.)
+                        .gap(16.)
+                        .child(label("Projects", 32., 650., LIGHT))
+                        .child(message)
+                        .child(row().gap(18.).child(new).child(open))
+                        .child(
+                            row()
+                                .h(34.)
+                                .center_y()
+                                .child(label("Recent projects", 17., 600., LIGHT))
+                                .child(spacer())
+                                .child(label("Hide removes a shortcut only", 12., 450., DIM)),
+                        )
+                        .child(rows),
+                )
+                .child(spacer()),
+        )
+        .on_drop_files(|s: &mut State, files, _| s.import(files))
+}
+fn export_dialog(s: &mut State, _: &mut Tx, still: bool) {
+    s.pause();
+    let (Some(clip), Some(root)) = (&s.clip, &s.project) else {
+        return;
+    };
+    match rosmo::library::Folder::output(root, &clip.path, still.then_some(s.frame)) {
+        Ok(path) => {
+            if still {
+                s.still(path)
+            } else {
+                s.export(path)
+            }
+        }
+        Err(e) => s.status = e.to_string(),
+    }
 }
 fn header(s: &State) -> El {
     let mut bar = row()
@@ -192,42 +483,32 @@ fn header(s: &State) -> El {
                 .on_press(choose),
         )
         .child(
-            base("folder", "Open folder")
-                .w(32.)
+            base("projects", "Projects")
+                .px(8.)
                 .child(icon(&FOLDER, 17.).color(c(DIM)))
-                .on_press(folder),
+                .child(label("Projects", 13., 500., LIGHT))
+                .on_press(State::manage),
         )
         .child(spacer());
     if let Some(clip) = &s.clip {
-        bar = bar
-            .child(label(
-                clip.path.file_name().unwrap().to_string_lossy(),
-                13.,
-                550.,
-                LIGHT,
-            ))
-            .child(spacer())
-            .child(
-                tool("undo", "Undo", &UNDO, |s| s.restore(false)).opacity(if s.undo.is_empty() {
-                    0.35
-                } else {
-                    1.
-                }),
-            )
-            .child(
-                tool("redo", "Redo", &REDO, |s| s.restore(true)).opacity(if s.redo.is_empty() {
-                    0.35
-                } else {
-                    1.
-                }),
-            )
-            .child(el().w(1.).h(20.).mx(5.).fill(c(LINE)))
-            .child(
-                base("photo", "Save current frame")
-                    .w(34.)
-                    .child(icon(&CAM, 17.).color(c(LIGHT)))
-                    .on_press(|s: &mut State, tx: &mut Tx| export_dialog(s, tx, true)),
-            );
+        bar =
+            bar.child(label(project_title(&clip.path, 32), 13., 550., LIGHT))
+                .child(spacer())
+                .child(
+                    tool("undo", "Undo", &UNDO, |s| s.restore(false))
+                        .opacity(if s.undo.is_empty() { 0.35 } else { 1. }),
+                )
+                .child(
+                    tool("redo", "Redo", &REDO, |s| s.restore(true))
+                        .opacity(if s.redo.is_empty() { 0.35 } else { 1. }),
+                )
+                .child(el().w(1.).h(20.).mx(5.).fill(c(LINE)))
+                .child(
+                    base("photo", "Save current frame")
+                        .w(34.)
+                        .child(icon(&CAM, 17.).color(c(LIGHT)))
+                        .on_press(|s: &mut State, tx: &mut Tx| export_dialog(s, tx, true)),
+                );
     }
     if let Some(job) = &s.job {
         if job.still {
@@ -235,7 +516,19 @@ fn header(s: &State) -> El {
         }
         bar = bar
             .child(mono(
-                format!("{:.0}%", job.done as f64 * 100. / job.total as f64),
+                {
+                    let percent = 100. * job.done as f64 / job.total as f64;
+                    let secs = job.started.elapsed().as_secs_f64();
+                    if secs > 1. && job.done > 0 {
+                        let fps = job.done as f64 / secs;
+                        format!(
+                            "{percent:.0}% · {fps:.1} fps · {:.0}s left",
+                            job.total.saturating_sub(job.done) as f64 / fps
+                        )
+                    } else {
+                        format!("{percent:.0}%")
+                    }
+                },
                 13.,
                 MINT,
             ))
@@ -257,7 +550,7 @@ fn library(s: &State, h: f32) -> El {
     let mut list = col()
         .key("library")
         .w(LEFT)
-        .h(h - 50.)
+        .h(h - 85.)
         .px(10.)
         .gap(5.)
         .scroll(ScrollSpec::default());
@@ -272,7 +565,14 @@ fn library(s: &State, h: f32) -> El {
                 format!("{}/{}  {}:{}", &d[4..6], &d[6..8], &d[8..10], &d[10..12]),
             )
         } else {
-            (stem.chars().take(12).collect(), "OSV".into())
+            (
+                stem.chars().take(12).collect(),
+                item.path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_uppercase(),
+            )
         };
         list = list.child(
             row()
@@ -319,6 +619,35 @@ fn library(s: &State, h: f32) -> El {
     col()
         .size(LEFT, h)
         .fill(c(PANEL))
+        .child(
+            row()
+                .w_full()
+                .px(14.)
+                .h(35.)
+                .gap(6.)
+                .center_y()
+                .child(tool(
+                    "reveal",
+                    "Show project folder",
+                    &FOLDER,
+                    State::reveal,
+                ))
+                .child(label(
+                    s.project
+                        .as_deref()
+                        .map(|p| project_title(p, 16))
+                        .unwrap_or_default(),
+                    13.,
+                    600.,
+                    MINT,
+                ))
+                .child(spacer())
+                .child(tool("rescan", "Rescan folder", &RESET, |s| {
+                    if let Some(root) = s.project.clone() {
+                        s.open_folder(&root)
+                    }
+                })),
+        )
         .child(
             row()
                 .h(50.)
@@ -379,16 +708,21 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
         21 => m.duration,
         22 => m.fade_in,
         23 => m.fade_out,
+        25 => s.edit.color.mix,
+        26 => s.edit.color.shoulder,
+        27 => s.edit.color.low,
+        28 => s.edit.color.high,
+        29..=31 => s.edit.color.bands[s.band][i - 29],
         24 => s.edit.tracking.as_ref().map_or(65., |t| t.smooth),
         _ => unreachable!(),
     };
     let x = ((v - lo) / (hi - lo)).clamp(0., 1.) * TRACK;
     let origin = if lo < 0. { -lo / (hi - lo) * TRACK } else { 0. };
     let value = match i {
-        0..=3 | 15 => format!("{v:.1}°"),
+        0..=3 | 15 | 29 => format!("{v:.1}°"),
         4 => format!("{v:+.2} EV"),
-        16..=18 | 24 => format!("{v:.0}%"),
-        19.. => format!("{v:.2} s"),
+        16..=18 | 24..=26 => format!("{v:.0}%"),
+        19..=23 => format!("{v:.2} s"),
         _ => format!("{v:+.0}"),
     };
     let tint = match i {
@@ -396,7 +730,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
         7 => 0xffb862,
         8 if v > 0. => 0xff92d7,
         24 => BLUE,
-        17.. => 0xb19aff,
+        17..=23 => 0xb19aff,
         _ => MINT,
     };
     let update = move |s: &mut State, v: f32, done: bool| {
@@ -420,6 +754,11 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
             21 => m.duration = v,
             22 => m.fade_in = v,
             23 => m.fade_out = v,
+            25 => s.edit.color.mix = v,
+            26 => s.edit.color.shoulder = v,
+            27 => s.edit.color.low = v,
+            28 => s.edit.color.high = v,
+            29..=31 => s.edit.color.bands[s.band][i - 29] = v,
             24 => {
                 if let Some(t) = &mut s.edit.tracking {
                     t.smooth = v;
@@ -429,7 +768,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
             }
             _ => unreachable!(),
         }
-        if i >= 17 {
+        if (17..=23).contains(&i) {
             m.fade_in = m.fade_in.min(m.duration);
             m.fade_out = m.fade_out.min(m.duration);
             s.audio_changed()
@@ -481,7 +820,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
                     let mut val = lo + (hi - lo) * (d.x / d.w).clamp(0., 1.);
                     if d.clicks == 2 {
                         val = match i {
-                            3 | 16 | 17 => 100.,
+                            3 | 16 | 17 | 25 => 100.,
                             18 | 24 => 65.,
                             21 => hi,
                             _ => 0.,
@@ -544,34 +883,73 @@ fn reframe(s: &State) -> El {
                 s.armed = false;
                 s.selection = None;
                 s.magnification = 1.;
-                s.change(|e| e.format = i)
+                if i == 1 && s.edit.format != 1 {
+                    s.social(1)
+                } else {
+                    s.change(|e| e.format = i)
+                }
             },
         ))
         .child(line())
-        .child(heading("Stitching"))
-        .child(segment(
-            "stitch",
-            ["Fixed", "Optical flow"],
-            s.edit.flow as u8,
-            |s, i| s.change(|e| e.flow = i == 1),
-        ))
-        .child(heading("Stabilization"))
-        .child(segment(
-            "stab",
-            ["Off", "Horizon", "Lock"],
-            s.edit.level,
-            |s, i| {
-                let Some(c) = s.clip.clone() else { return };
-                s.change(|e| {
-                    if e.level != i
-                        && let Some(t) = &mut e.tracking
-                    {
-                        t.rebase(&c.rig, e.level, i)
-                    }
-                    e.level = i;
-                })
+        .child(
+            row()
+                .center_y()
+                .gap(5.)
+                .child(heading("Vertical"))
+                .child(spacer())
+                .child(btn("tiktok", "TikTok", |s| s.social(1)))
+                .child(btn("reels", "Reels", |s| s.social(2))),
+        );
+    if s.edit.format == 1 {
+        p = p
+            .child(heading("Safe area guides"))
+            .child(segment(
+                "guide",
+                ["Off", "TikTok", "Reels"],
+                s.guides,
+                |s, i| s.guides = i,
+            ))
+            .child(label("Approximate · Preview only", 11., 450., DIM));
+    }
+    if s.clip.as_ref().is_some_and(|c| c.rig.projection == 0.) {
+        p = p
+            .child(line())
+            .child(heading("Stitching"))
+            .child(segment(
+                "stitch",
+                ["Fixed", "Optical flow"],
+                s.edit.flow as u8,
+                |s, i| s.change(|e| e.flow = i == 1),
+            ))
+            .child(heading("Stabilization"))
+            .child(segment(
+                "stab",
+                ["Off", "Horizon", "Lock"],
+                s.edit.level,
+                |s, i| {
+                    let Some(c) = s.clip.clone() else { return };
+                    s.change(|e| {
+                        if e.level != i
+                            && let Some(t) = &mut e.tracking
+                        {
+                            t.rebase(&c.rig, e.level, i)
+                        }
+                        e.level = i;
+                    })
+                },
+            ));
+    } else {
+        p = p.child(label(
+            if s.clip.as_ref().is_some_and(|c| c.rig.projection < 0.) {
+                "Stitched 360° source"
+            } else {
+                "Flat video · 100° source view"
             },
+            12.,
+            500.,
+            DIM,
         ));
+    }
     p = p.child(line()).child(
         row()
             .center_y()
@@ -785,6 +1163,48 @@ fn reframe(s: &State) -> El {
                     }
                 })),
         )
+        .child(line())
+        .child(heading("Project file"))
+        .child(
+            row()
+                .gap(8.)
+                .child(load_file(
+                    "open-project",
+                    "Load edit",
+                    "rosmo",
+                    State::load_project,
+                ))
+                .child(
+                    base("save-project", "Save a copy for CLI editing")
+                        .px(9.)
+                        .fill(c(FAINT))
+                        .child(label("Save copy…", 12., 550., MINT))
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let Some(c) = &s.clip else { return };
+                            let result = rosmo::project::Project::from_clip(c, s.edit.clone());
+                            tx.save_file(
+                                FileDialogOptions {
+                                    title: "Save project copy".into(),
+                                    file_name: Some("Project.rosmo".into()),
+                                    ..Default::default()
+                                },
+                                move |s: &mut State, file, _| match file {
+                                    Ok(Some(mut path)) => {
+                                        path.set_extension("rosmo");
+                                        s.status = match result.and_then(|doc| {
+                                            rosmo::project::write(&path, &doc, false)
+                                        }) {
+                                            Ok(()) => "Project copy saved".into(),
+                                            Err(err) => err.to_string(),
+                                        }
+                                    }
+                                    Err(err) => s.status = err.to_string(),
+                                    _ => {}
+                                },
+                            )
+                        }),
+                ),
+        )
 }
 
 fn color(s: &State) -> El {
@@ -835,6 +1255,21 @@ fn color(s: &State) -> El {
                 ),
         )
         .child(line())
+        .child(heading("Color profile"))
+        .child(segment(
+            "profile",
+            ["Neutral", "Alpine", "Film", "Mono"],
+            s.edit.color.profile,
+            |s, i| {
+                s.change(|e| {
+                    e.color.profile = i;
+                    if e.color.mix == 0. {
+                        e.color.mix = 100.
+                    }
+                })
+            },
+        ))
+        .child(slider(s, "Profile amount", 25, 0., 100.))
         .child(heading("RGB histogram"))
         .child(el().size(TRACK, 62.).pixels(&s.histogram).radius(4.))
         .child(
@@ -894,6 +1329,12 @@ fn color(s: &State) -> El {
     if s.edit.lut.is_some() {
         p = p.child(slider(s, "LUT strength", 16, 0., 100.))
     }
+    p = p.child(heading("Transfer after LUT")).child(segment(
+        "transfer",
+        ["Legacy", "Rec.709", "sRGB"],
+        s.edit.color.input,
+        |s, i| s.change(|e| e.color.input = i),
+    ));
     p = p.child(line()).child(
         row()
             .center_y()
@@ -903,6 +1344,7 @@ fn color(s: &State) -> El {
                 s.change(|e| {
                     e.grade = [0.; 7];
                     e.tone = [0.; 5];
+                    e.color = rosmo::color::Color::neutral(e.color.input);
                     e.lut_strength = 100.
                 })
             })),
@@ -931,7 +1373,28 @@ fn color(s: &State) -> El {
         };
         p = p.child(slider(s, name, i + 4, -max, max))
     }
-    p
+    p.child(line())
+        .child(heading("Tonal balance"))
+        .child(slider(s, "Highlight roll-off", 26, 0., 100.))
+        .child(slider(s, "Shadow warmth", 27, -100., 100.))
+        .child(slider(s, "Highlight warmth", 28, -100., 100.))
+        .child(line())
+        .child(heading("Color mixer"))
+        .child(segment(
+            "band",
+            ["R", "Y", "G", "C", "B", "M"],
+            s.band as u8,
+            |s, i| s.band = i as usize,
+        ))
+        .child(label(
+            ["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta"][s.band],
+            12.,
+            550.,
+            [0xff8080, 0xffdf80, 0x80ec96, 0x80eeee, 0x80adff, 0xff92d7][s.band],
+        ))
+        .child(slider(s, "Hue shift", 29, -60., 60.))
+        .child(slider(s, "Saturation", 30, -100., 100.))
+        .child(slider(s, "Luminance", 31, -100., 100.))
 }
 
 fn audio(s: &State) -> El {
@@ -1031,10 +1494,11 @@ fn delivery(s: &State) -> El {
     let (w, h) = e.dimensions(false);
     let clip = s.clip.as_ref().unwrap();
     let mut sizes = vec![];
-    for size in 0..3 {
+    for size in [0, 1, 3, 2] {
         let mut edit = e.clone();
         edit.size = size;
-        sizes.push(format!("{}p", edit.dimensions(false).1))
+        let (w, h) = edit.dimensions(false);
+        sizes.push(format!("{}p", w.min(h)))
     }
     col()
         .gap(11.)
@@ -1042,9 +1506,16 @@ fn delivery(s: &State) -> El {
         .child(label("Resolution", 12., 500., DIM))
         .child(segment(
             "res",
-            [&sizes[0], &sizes[1], &sizes[2]],
-            e.size,
-            |s, i| s.change(|e| e.size = i),
+            [&sizes[0], &sizes[1], &sizes[2], &sizes[3]],
+            [0, 1, 3, 2][e.size as usize],
+            |s, i| s.change(|e| e.size = [0, 1, 3, 2][i as usize]),
+        ))
+        .child(label("Quality", 12., 500., DIM))
+        .child(segment(
+            "quality",
+            ["Draft", "Balanced", "Master"],
+            e.quality,
+            |s, i| s.change(|e| e.quality = i),
         ))
         .child(label("Video codec", 12., 500., DIM))
         .child(segment(
@@ -1095,8 +1566,20 @@ fn delivery(s: &State) -> El {
             12.,
             DIM,
         ))
+        .child(label(
+            format!(
+                "Save in {}",
+                s.project
+                    .as_deref()
+                    .map(|p| project_title(p, 25))
+                    .unwrap_or_default()
+            ),
+            12.,
+            500.,
+            MINT,
+        ))
         .child(if s.job.is_none() {
-            primary("render", "Export MP4…")
+            primary("render", "Export MP4")
                 .on_press(|s: &mut State, tx: &mut Tx| export_dialog(s, tx, false))
         } else {
             label("Processing…", 12., 500., MINT)
@@ -1150,16 +1633,16 @@ fn monitor(s: &State, w: f32, h: f32) -> El {
             .gap(16.)
             .center()
             .child(icon(&LOGO, 48.).color(c(MINT)))
-            .child(heading(if s.selected.is_some() {
+            .child(heading(if s.selected.is_some() || !s.status.is_empty() {
                 &s.status
             } else {
-                "Drop Osmo 360 footage here"
+                "Drop footage here to add it to this project"
             }))
             .child(
                 base("browse", "Browse files")
                     .px(16.)
                     .fill(c(FAINT))
-                    .child(label("Choose .OSV files", 13., 500., MINT))
+                    .child(label("Choose videos", 13., 500., MINT))
                     .on_press(choose),
             );
     };
@@ -1302,48 +1785,75 @@ fn monitor(s: &State, w: f32, h: f32) -> El {
                 viewer = viewer.child(outline)
             }
         }
+        if s.edit.format == 1 && s.guides != 0 {
+            let [l, t, r, b] = if s.guides == 1 {
+                [0.07, 0.105, 0.82, 0.76]
+            } else {
+                [0.07, 0.14, 0.85, 0.79]
+            };
+            let mask = |x, y, w, h| el().absolute(x, y).size(w, h).fill(c(0x05080d).alpha(0.25));
+            viewer = viewer
+                .child(mask(0., 0., vw, t * vh))
+                .child(mask(0., vh * b, vw, vh * (1. - b)))
+                .child(mask(0., t * vh, l * vw, (b - t) * vh))
+                .child(mask(r * vw, t * vh, (1. - r) * vw, (b - t) * vh))
+                .child(
+                    el().absolute(l * vw, t * vh)
+                        .size((r - l) * vw, (b - t) * vh)
+                        .border(1., c(LIGHT).alpha(0.67))
+                        .radius(4.),
+                );
+        }
         viewer
     } else {
         label("Decoding preview…", 13., 450., DIM)
     };
-    let top = row()
+    let (mw, mh) = s.rendered.unwrap_or_else(|| s.edit.monitor(false, s.proxy));
+    let mut top = row()
         .h(44.)
         .center_y()
-        .px(16.)
-        .gap(8.)
-        .child(el().size(6., 6.).radius(3.).fill(c(MINT)))
-        .child(label(
-            if s.detail_frame == Some(s.frame) {
-                "Full source"
-            } else if clip.proxy.is_some() {
-                "Proxy preview"
-            } else {
-                "Original preview"
+        .px(14.)
+        .gap(6.)
+        .child(mono(format!("{mw} × {mh}"), 11., MINT))
+        .child(btn(
+            "source",
+            if s.proxy { "Proxy" } else { "Source" },
+            |s| {
+                s.proxy = !s.proxy;
+                s.detail_frame = None;
+                s.refresh()
             },
-            12.,
-            500.,
-            DIM,
         ))
         .child(
-            base(
-                "hq",
-                "Automatically refine paused frames from both original lenses",
-            )
-            .h(23.)
-            .px(8.)
-            .fill(c(if s.hq { MINT } else { FAINT }))
-            .child(label("Auto HQ", 11., 650., if s.hq { INK } else { DIM }))
-            .on_press(|s: &mut State| {
-                s.hq = !s.hq;
-                s.refresh()
-            }),
-        )
-        .child(spacer())
-        .child(mono(
+            base("hq", "Refine paused pictures at 4K")
+                .h(24.)
+                .px(8.)
+                .fill(c(if s.hq { MINT } else { FAINT }))
+                .child(label("Auto 4K", 11., 650., if s.hq { INK } else { DIM }))
+                .on_press(|s: &mut State| {
+                    s.hq = !s.hq;
+                    s.refresh()
+                }),
+        );
+    if s.edit.format == 1 {
+        top = top.child(btn(
+            "focus",
+            if s.focus {
+                "Full timeline"
+            } else {
+                "Tall view"
+            },
+            |s| s.focus = !s.focus,
+        ))
+    }
+    top = top.child(spacer());
+    if w > 620. {
+        top = top.child(mono(
             format!("{}   /   {:.2} fps", crate::gpu::label(), clip.fps),
             11.,
             DIM,
-        ));
+        ))
+    }
     let top = if mag > 1. {
         top.child(label(format!("{mag:.1}×"), 11., 550., MINT))
     } else {
@@ -1476,6 +1986,49 @@ fn timeline(s: &State, w: f32) -> El {
     let left = s.left;
     let right = left + span;
     let at = |f: usize| (f as f32 - left as f32) * width / span as f32;
+    if e.format == 1 && s.focus {
+        let start = at(e.start).clamp(0., width);
+        let end = at(e.end).clamp(0., width);
+        let mut strip = el()
+            .size(width, 27.)
+            .key("compact-scrub")
+            .cursor(Cursor::Pointer)
+            .on_drag(move |s: &mut State, d: &mut Drag, _| {
+                s.scrub(left + (d.x / d.w * span as f32).max(0.) as usize)
+            })
+            .child(
+                el().size(width, 6.)
+                    .absolute(0., 9.)
+                    .fill(c(LINE))
+                    .radius(3.),
+            )
+            .child(
+                el().size((end - start).max(0.), 6.)
+                    .absolute(start, 9.)
+                    .fill(c(MINT).alpha(0.65))
+                    .radius(3.),
+            );
+        for (f, _) in &e.keys {
+            if (left..right).contains(f) {
+                strip = strip.child(
+                    el().absolute(at(*f) - 3., 8.)
+                        .size(7., 8.)
+                        .radius(2.)
+                        .fill(c(LIGHT)),
+                )
+            }
+        }
+        strip = strip.child(
+            el().size(3., 22.)
+                .absolute(at(s.frame).clamp(0., width), 1.)
+                .fill(c(LIGHT)),
+        );
+        return col()
+            .size(w, 84.)
+            .fill(c(PANEL))
+            .child(controls)
+            .child(el().px(20.).child(strip));
+    }
     let mut track = el()
         .key("timeline")
         .size(width, 136. + extra)
@@ -1804,7 +2357,14 @@ fn timeline(s: &State, w: f32) -> El {
 }
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
-    let panel = h - 284. - track_height(s);
+    if s.projects {
+        return projects(s, w, h);
+    }
+    let panel = if s.clip.is_some() && s.focus && s.edit.format == 1 {
+        h - 146.
+    } else {
+        h - 284. - track_height(s)
+    };
     let main = col()
         .size(w, h)
         .fill(c(BG))

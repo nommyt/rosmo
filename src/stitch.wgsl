@@ -20,13 +20,39 @@ fn load_rgb(j:u32)->vec3f{
     if shift>8u {v|=src[k+1u]<<(32u-shift);}
     return unpack4x8unorm(v).xyz;
 }
+fn y10(j:u32)->f32 {
+    return f32((src[j>>1u]>>((j&1u)*16u+6u))&1023u);
+}
+fn uv10(j:u32)->vec2f {
+    let a=src[j];
+    return vec2f(vec2u((a>>6u)&1023u,a>>22u));
+}
+// Limited-range BT.709, 10-bit, left-sited 4:2:0. Sample luma and
+// interleaved chroma independently before converting to RGB.
+fn p010(pt:vec2f,j:u32,n:u32)->vec3f {
+    let i=u32(pt.x)+n*(j+2u*u32(pt.y));
+    let k=i+2u*n;
+    let f=fract(pt);
+    let y=(mix(mix(y10(i),y10(i+1u),f.x),mix(y10(k),y10(k+1u),f.x),f.y)-64.)/876.;
+    let cp=clamp((pt-vec2f(0.,0.5))*0.5,vec2f(0.),vec2f(f32(n)*0.5-1.001));
+    let a=n*n+u32(cp.x)+(n/2u)*j+n*u32(cp.y);
+    let b=a+n;
+    let t=fract(cp);
+    let uv=(mix(mix(uv10(a),uv10(a+1u),t.x),mix(uv10(b),uv10(b+1u),t.x),t.y)-512.)/896.;
+    return vec3f(y+1.5748*uv.y,y-0.187324*uv.x-0.468124*uv.y,y+1.8556*uv.x);
+}
 fn sample_lens(j:u32,d:vec3f,angle:f32)->vec3f{
     let n=p[0].z;
     let i=11u+j*3u;
     let a=p[i];let k=p[i+1u];let x=angle*angle;
     let r=angle*(1.+x*(k.x+x*(k.y+x*(k.z+x*(k.w+x*p[i+2u].x)))));
     let uv=a.zw+a.xy*d.xy*r/max(length(d.xy),1e-8);
+    return sample_at(j,uv);
+}
+fn sample_at(j:u32,uv:vec2f)->vec3f{
+    let n=p[0].z;
     let pt=clamp(uv*n-0.5,vec2f(0.),vec2f(n-1.001));
+    if p[23].x>0. {return p010(pt,j,u32(n));}
     let start=u32(pt.x)+u32(n)*(j+2u*u32(pt.y));
     let end=start+2u*u32(n);
     let f=fract(pt);
@@ -43,7 +69,9 @@ fn grade(rgb:vec3f)->vec3f{
         let grid=min(vec3u(v),vec3u(n-2u));
         let f=v-vec3f(grid);
         let i=grid.x+n*(grid.y+n*grid.z);
-        color=mix(color,mix(lut_plane(i,n,f),lut_plane(i+n*n,n,f),f.z),p[1].w);
+        let result=mix(lut_plane(i,n,f),lut_plane(i+n*n,n,f),f.z);
+        if p[23].y>0. {return result;}
+        color=mix(color,result,p[1].w);
     }
     color=(color*p[17].xyz-0.45)*p[17].w+0.45;
     let l=saturate(dot(color,vec3f(0.2126,0.7152,0.0722)));
@@ -54,7 +82,9 @@ fn grade(rgb:vec3f)->vec3f{
     let axis=vec3f(0.57735026);
     let v=color-l;
     let chroma=v*p[20].y+cross(axis,v)*p[20].x+axis*dot(axis,v)*(1.-p[20].y);
-    return pow(saturate(chroma*sat+lum),vec3f(p[19].z));
+    let result=saturate(chroma*sat+lum);
+    if p[19].z==1. {return result;}
+    return pow(result,vec3f(p[19].z));
 }
 fn pixel(x:u32,y:u32)->vec3f{
     let wh=p[0].xy;
@@ -66,6 +96,19 @@ fn pixel(x:u32,y:u32)->vec3f{
         ray=vec3f(sin(a)*cos(b),cos(a)*cos(b),sin(b));
     }
     let body=normalize(matrix(2u)*ray);
+    let projection=p[23].w;
+    if projection!=0. {
+        var uv=vec2f(0.);
+        if projection<0.{
+            uv=vec2f(atan2(body.x,body.y)/6.283185307,-asin(clamp(body.z,-1.,1.))/3.141592654)+0.5;
+        }else{
+            if body.y<=0. {return grade(vec3f(0.));}
+            uv=vec2f(body.x,-body.z*projection)/(body.y*2.3835073)+0.5;
+            if any(uv<vec2f(0.)) || any(uv>vec2f(1.)) {return grade(vec3f(0.));}
+        }
+        let j=select(0u,1u,uv.x>=0.5);
+        return grade(sample_at(j,vec2f(2.*uv.x-f32(j),uv.y)));
+    }
     var shift=0.;var seam=0.;
     if p[1].z>0. && abs(body.y)<0.19 {
         let pos=(atan2(body.z,body.x)/6.283185307+1.)*p[1].z;
@@ -98,5 +141,47 @@ fn render(@builtin(global_invocation_id) id:vec3u){
         dst[j]=pack2x16unorm(a.xy);dst[j+1u]=pack2x16unorm(vec2f(a.z,b.x));dst[j+2u]=pack2x16unorm(b.yz);
     }else{
         dst[i]=pack4x8unorm(vec4f(a,1.));dst[i+1u]=pack4x8unorm(vec4f(b,1.));
+    }
+}
+
+// Left-sited 4:2:0. A halo column supplies the left neighbor for a
+// horizontal [1 2 1] prefilter. Average the two rows vertically.
+var<workgroup> yuv:array<vec3f,136>;
+fn horizontal(i:u32)->vec2f{
+    return yuv[i-1u].yz+2.*yuv[i].yz+yuv[i+1u].yz;
+}
+fn chroma(i:u32)->vec2f{
+    return (horizontal(i)+horizontal(i+17u))*0.125;
+}
+fn pack10(v:vec2f)->u32{
+    let q=vec2u(round(v*4.));
+    return (q.x<<6u)|(q.y<<22u);
+}
+fn pack8(v:vec4f)->u32{
+    return pack4x8unorm(v/255.);
+}
+@compute @workgroup_size(17,8)
+fn video(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local:vec3u,@builtin(local_invocation_index) k:u32){
+    let id=vec2u(max(group.x*16u+local.x,1u)-1u,group.y*8u+local.y);
+    let w=u32(p[0].x);
+    let h=u32(p[0].y);
+    let valid=id.x<w && id.y<h;
+    if valid {
+        let rgb=saturate(pixel(id.x,id.y));
+        let y=dot(rgb,vec3f(0.2126,0.7152,0.0722));
+        yuv[k]=vec3f(16.+219.*y,128.+(rgb.b-y)*(112./0.9278),128.+(rgb.r-y)*(112./0.7874));
+    }
+    workgroupBarrier();
+    if !valid || local.x==0u {return;}
+    let pos=id.y*w+id.x;
+    let uv=w*h+id.y/2u*w+id.x;
+    if p[23].z>0. {
+        if (id.x&1u)!=0u {return;}
+        dst[pos/2u]=pack10(vec2f(yuv[k].x,yuv[k+1u].x));
+        if (id.y&1u)==0u {dst[uv/2u]=pack10(chroma(k));}
+    }else{
+        if (id.x&3u)!=0u {return;}
+        dst[pos/4u]=pack8(vec4f(yuv[k].x,yuv[k+1u].x,yuv[k+2u].x,yuv[k+3u].x));
+        if (id.y&1u)==0u {dst[uv/4u]=pack8(vec4f(chroma(k),chroma(k+2u)));}
     }
 }

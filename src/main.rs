@@ -1,23 +1,44 @@
 #![forbid(unsafe_code)]
-mod audio;
-mod djmd;
-mod edit;
-mod extensions;
-mod flow;
-mod gpu;
-mod guided;
-mod media;
+use rosmo::{audio, color, edit, extensions, flow, gpu, guided, media, track, video};
+mod agent;
 mod state;
-mod track;
 mod ui;
 
 use anyhow::{Result, ensure};
 use rune::AppSpec;
 use state::State;
-use std::{fs::File, path::Path};
+use std::path::Path;
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|s| s == "--version" || s == "-V") {
+        println!("rosmo {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.get(1).is_some_and(|s| s == "--help" || s == "-h") {
+        println!(
+            "rosmo [CLIP.OSV | DIRECTORY]\nrosmo agent schema  # headless commands, JSON edits and examples\nrosmo inspect INPUT.OSV\nrosmo render INPUT.OSV OUTPUT.mp4 [EDIT.json]\nrosmo bench INPUT.OSV"
+        );
+        return Ok(());
+    }
+    if args.get(1).is_some_and(|s| s == "agent") {
+        let input: Result<Vec<_>> = args[2..]
+            .iter()
+            .map(|v| {
+                v.clone()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Expected UTF-8 arguments"))
+            })
+            .collect();
+        match input.and_then(|a| agent::run(&a)) {
+            Ok(value) => println!("{value}"),
+            Err(err) => {
+                println!("{}", serde_json::json!({"error":format!("{err:#}")}));
+                std::process::exit(1)
+            }
+        }
+        return Ok(());
+    }
     if args.get(1).is_some_and(|s| s == "install") {
         ensure!(args.len() == 3, "rosmo install MODEL.rosmoext");
         let m = extensions::Model::install(Path::new(&args[2]))?;
@@ -125,7 +146,7 @@ fn main() -> Result<()> {
         let (mut edit, lut) = if args[1] != "inspect" && args.len() == 5 {
             let e: edit::Edit = serde_json::from_slice(&std::fs::read(&args[4])?)?;
             e.validate(clip.frames)?;
-            let lut = e.lut.as_deref().map(edit::Lut::read).transpose()?;
+            let lut = e.lut.as_deref().map(color::Lut::read).transpose()?;
             (e, lut)
         } else {
             state::saved(&clip.path.canonicalize()?, clip.frames)?
@@ -172,35 +193,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn snapshot(
-    c: &media::Clip,
-    e: &edit::Edit,
-    lut: Option<&edit::Lut>,
-    frame: usize,
-    path: &Path,
-) -> Result<()> {
-    let mut d = media::Decoder::new(c, frame, true)?;
-    d.advance(frame)?;
-    let (w, h) = e.dimensions(false);
-    let mut data = d.frame.render(&c.rig, frame, e, lut, (w, h));
-    for ch in data.as_chunks_mut::<2>().0 {
-        ch.swap(0, 1)
-    }
-    let mut encoder = png::Encoder::new(File::create_new(path)?, w as u32, h as u32);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Sixteen);
-    encoder.write_header()?.write_image_data(&data)?;
-    Ok(())
-}
-
 fn bench(path: &Path) -> Result<()> {
     use std::time::Instant;
     let c = media::Clip::load(path)?;
     let mut e = edit::Edit::new(c.frames);
     e.format = 3;
     let dims = e.dimensions(false);
-    let lut = if Path::new(edit::DJI_LUT).exists() {
-        Some(edit::Lut::read(Path::new(edit::DJI_LUT))?)
+    let lut = if Path::new(color::DJI_LUT).exists() {
+        Some(color::Lut::read(Path::new(color::DJI_LUT))?)
     } else {
         None
     };
@@ -213,7 +213,7 @@ fn bench(path: &Path) -> Result<()> {
         let flow = flow::Flow::new(&d.frame, &c.rig, true);
         let fms = t.elapsed().as_secs_f64() * 1e3;
         let (before, after) = flow::metrics(&d.frame, &c.rig, &flow);
-        let r = edit::Render {
+        let r = video::Render {
             frame: &d.frame,
             rig: &c.rig,
             f,

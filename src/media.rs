@@ -1,7 +1,4 @@
-use crate::{
-    djmd::Rig,
-    edit::{Edit, Frame, Lut},
-};
+use crate::{color::Lut, djmd::Rig, edit::Edit, video::Frame};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -9,7 +6,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, mpsc},
 };
 
 pub fn tool(name: &str) -> Command {
@@ -37,7 +34,7 @@ fn probe(path: &Path) -> Result<Vec<Value>> {
             "-select_streams",
             "V",
             "-show_entries",
-            "stream=width,height,duration,r_frame_rate",
+            "stream=width,height,duration,r_frame_rate,color_range,color_space,chroma_location",
             "-of",
             "json",
         ])
@@ -63,57 +60,102 @@ pub struct Clip {
     pub fps: f64,
     pub side: usize,
     rate: String,
+    native_709: bool,
+    pub has_audio: bool,
     pub rig: Rig,
 }
 impl Clip {
     pub fn load(path: &Path) -> Result<Arc<Self>> {
-        let streams = probe(path)?;
-        ensure!(streams.len() == 2, "Expected two video tracks in the OSV");
-        let first = &streams[0];
-        let side = first["width"].as_u64().unwrap_or(0) as usize;
+        let single = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov"));
+        let candidate = ["LRF", "lrf"]
+            .map(|ext| path.with_extension(ext))
+            .into_iter()
+            .find(|p| !single && p.is_file());
+        let (streams, preview, calibration, has_audio) = std::thread::scope(|scope| {
+            let lens =
+                scope.spawn(|| (!single).then(|| read_rig(candidate.as_deref().unwrap_or(path))));
+            let audio = scope.spawn(|| !single || crate::audio::duration(path).is_ok());
+            let low = scope.spawn(|| candidate.as_deref().and_then(|p| probe(p).ok()));
+            (
+                probe(path),
+                low.join().unwrap(),
+                lens.join().unwrap(),
+                audio.join().unwrap(),
+            )
+        });
+        let streams = streams?;
         ensure!(
-            (500..=8192).contains(&side)
-                && streams
-                    .iter()
-                    .all(|v| v["width"] == side && v["height"] == side),
-            "Unsupported fisheye dimensions"
+            streams.len() == if single { 1 } else { 2 },
+            "Expected one video stream in MP4/MOV or two in OSV"
         );
+        let first = &streams[0];
+        let width = first["width"].as_u64().unwrap_or(0) as usize;
+        let height = first["height"].as_u64().unwrap_or(0) as usize;
+        ensure!(
+            (16..=16384).contains(&width) && (16..=8192).contains(&height),
+            "Unsupported video dimensions"
+        );
+        let side = if single {
+            height.max(width / 2).min(4096).next_multiple_of(4)
+        } else {
+            ensure!(
+                (500..=8192).contains(&width)
+                    && streams
+                        .iter()
+                        .all(|v| v["width"] == width && v["height"] == width),
+                "Unsupported fisheye dimensions"
+            );
+            width
+        };
         let rate = first["r_frame_rate"]
             .as_str()
             .context("Missing frame rate")?
             .to_string();
         let (n, d) = rate.split_once('/').context("Invalid rate")?;
         let fps = n.parse::<f64>()? / d.parse::<f64>()?;
-        let secs = duration(first).min(duration(&streams[1]));
+        let secs = duration(first).min(duration(streams.last().unwrap()));
         ensure!(
             (1.0..=240.).contains(&fps) && secs.is_finite() && secs * fps >= 1.,
             "Invalid timing"
         );
         let frames = (fps * secs).round() as usize;
-        let proxy = ["LRF", "lrf"]
-            .map(|ext| path.with_extension(ext))
-            .into_iter()
-            .find(|p| {
-                probe(p).is_ok_and(|s| {
+        let proxy = candidate
+            .as_ref()
+            .filter(|_| {
+                preview.as_ref().is_some_and(|s| {
                     s.len() == 1
                         && s[0]["width"] == 2048
                         && s[0]["height"] == 1024
                         && (duration(&s[0]) - secs).abs() < 0.5 / fps
                 })
-            });
-        let mut rig = read_rig(proxy.as_deref().unwrap_or(path)).or_else(|err| {
-            if proxy.is_some() {
-                read_rig(path)
+            })
+            .cloned();
+        let rig = if let Some(calibration) = calibration {
+            let mut rig = if candidate.is_some() && (proxy.is_none() || calibration.is_err()) {
+                read_rig(path)?
             } else {
-                Err(err)
-            }
-        })?;
-        rig.stabilize(fps as f32);
+                calibration?
+            };
+            rig.stabilize(fps as f32);
+            rig
+        } else {
+            Rig::single(width as f32 / height as f32)
+        };
         Ok(Arc::new(Self {
             path: path.into(),
             proxy,
             frames,
             fps,
+            has_audio,
+            native_709: (!single || (width == 2 * side && height == side))
+                && side.is_multiple_of(4)
+                && streams.iter().all(|v| {
+                    v["color_range"] == "tv"
+                        && v["color_space"] == "bt709"
+                        && v["chroma_location"] == "left"
+                }),
             rate,
             side,
             rig,
@@ -143,7 +185,37 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+// Two reusable frame slots. A blocked writer exits when its receiver
+// goes away. Dropping Process interrupts a pending read on a seek.
+struct Prefetch {
+    ready: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    spare: mpsc::SyncSender<Vec<u8>>,
+}
+impl Prefetch {
+    fn start(mut pipe: std::process::ChildStdout, bytes: usize) -> Self {
+        let (send, ready) = mpsc::sync_channel(1);
+        let (spare, slots) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut data = vec![0; bytes];
+            loop {
+                if let Err(err) = pipe.read_exact(&mut data) {
+                    let _ = send.send(Err(err));
+                    break;
+                }
+                if send.send(Ok(data)).is_err() {
+                    break;
+                }
+                let Ok(next) = slots.recv() else { break };
+                data = next;
+            }
+        });
+        Self { ready, spare }
+    }
+}
 pub struct Decoder {
+    history: std::collections::VecDeque<(Frame, crate::flow::History)>,
+    retain: usize,
+    prefetch: Option<Prefetch>,
     child: Process,
     pub next: usize,
     pub frame: Frame,
@@ -151,12 +223,49 @@ pub struct Decoder {
 }
 impl Decoder {
     pub fn new(c: &Clip, start: usize, deep: bool) -> Result<Self> {
-        Self::open(c, start, deep, deep)
+        Self::open(c, start, deep, deep, false)
     }
-    pub fn detail(c: &Clip, start: usize) -> Result<Self> {
-        Self::open(c, start, true, false)
+    /// Keep recent frames only for the interactive source monitor. The
+    /// streaming exporter and tracker never allocate this rewind window.
+    pub fn monitor(c: &Clip, start: usize) -> Result<Self> {
+        let mut d = Self::playback(c, start)?;
+        let mb = std::env::var("ROSMO_REWIND_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(160)
+            .min(1024);
+        d.retain = (mb * 1024 * 1024 / d.frame.data.len()).min(12);
+        Ok(d)
     }
-    fn open(c: &Clip, start: usize, original: bool, deep: bool) -> Result<Self> {
+    pub fn can_display(&self, f: usize) -> bool {
+        f + 1 + self.history.len() >= self.next && f <= self.next + 12
+    }
+    pub fn display(
+        &mut self,
+        c: &Clip,
+        f: usize,
+        e: &Edit,
+        lut: Option<&Lut>,
+        dims: (usize, usize),
+    ) -> Result<Vec<u8>> {
+        let (frame, motion) = if f + 1 < self.next {
+            let index = self.next - 2 - f;
+            let (frame, motion) = self
+                .history
+                .get_mut(index)
+                .context("Frame outside rewind window")?;
+            (&*frame, motion)
+        } else {
+            self.advance(f)?;
+            (&self.frame, &mut self.motion)
+        };
+        let flow = motion.at(frame, &c.rig, f, e.flow);
+        Ok(frame.with_flow(&c.rig, f, e, lut, dims, flow))
+    }
+    pub fn playback(c: &Clip, start: usize) -> Result<Self> {
+        Self::open(c, start, true, false, false)
+    }
+    fn open(c: &Clip, start: usize, original: bool, deep: bool, still: bool) -> Result<Self> {
         let proxy = !original && c.proxy.is_some();
         let path = if proxy { c.preview_path() } else { &c.path };
         let side = if original { c.side } else { 1024 };
@@ -174,24 +283,29 @@ impl Decoder {
             "-i",
         ])
         .arg(path);
-        let mut filter = if proxy {
+        let mut filter = if proxy || c.rig.projection != 0. {
             "[0:v:0]".to_string()
         } else {
             "[0:v:0][0:v:1]hstack=inputs=2:shortest=1,".into()
         };
+        let p010 = original && c.native_709 && std::env::var_os("ROSMO_RGB").is_none();
         let pix = if deep { "rgb48le" } else { "rgb24" };
-        filter += &format!(
-            "fps={},scale={}:{}:in_color_matrix=bt709:flags=bicubic,format={pix}[out]",
-            c.rate,
-            side * 2,
-            side
-        );
+        if p010 {
+            filter += &format!("fps={},format=p010le[out]", c.rate);
+        } else {
+            filter += &format!(
+                "fps={},scale={}:{}:in_color_matrix=bt709:flags=bicubic,format={pix}[out]",
+                c.rate,
+                side * 2,
+                side
+            );
+        }
         // An idle high-resolution seek only needs one frame. Do not buffer
         // two more full fisheyes behind a stopped playhead.
-        if original && !deep {
+        if still {
             cmd.args(["-frames:v", "1"]);
         }
-        let child = cmd
+        let mut child = cmd
             .args([
                 "-filter_complex",
                 &filter,
@@ -205,13 +319,21 @@ impl Decoder {
             ])
             .stdout(Stdio::piped())
             .spawn()?;
+        let bytes = side * side * if p010 || !deep { 6 } else { 12 };
+        let prefetch =
+            (original && !still).then(|| Prefetch::start(child.stdout.take().unwrap(), bytes));
         Ok(Self {
+            history: Default::default(),
+            retain: 0,
+            prefetch,
             child: Process(child),
             next: start,
             motion: Default::default(),
             frame: Frame {
                 side,
-                data: vec![0; side * side * if deep { 12 } else { 6 }],
+                id: 0,
+                p010,
+                data: vec![0; bytes],
                 deep,
             },
         })
@@ -219,13 +341,41 @@ impl Decoder {
     pub fn advance(&mut self, f: usize) -> Result<()> {
         ensure!(f + 1 >= self.next, "Decoder needs a seek");
         while self.next <= f {
-            self.child
-                .0
-                .stdout
-                .as_mut()
-                .unwrap()
-                .read_exact(&mut self.frame.data)
-                .with_context(|| format!("Cannot decode frame {}", self.next))?;
+            let result = if let Some(p) = &self.prefetch {
+                p.ready
+                    .recv()
+                    .context("Frame reader disconnected")?
+                    .map(|mut data| {
+                        std::mem::swap(&mut self.frame.data, &mut data);
+                        // Hand the reader the oldest allocation instead of copying 54 MB.
+                        if self.retain > 0 && self.frame.id != 0 {
+                            let recycled = if self.history.len() == self.retain {
+                                self.history.pop_back().unwrap().0.data
+                            } else {
+                                vec![0; data.len()]
+                            };
+                            let old = Frame {
+                                data,
+                                id: self.frame.id,
+                                side: self.frame.side,
+                                deep: self.frame.deep,
+                                p010: self.frame.p010,
+                            };
+                            self.history.push_front((old, self.motion.clone()));
+                            data = recycled;
+                        }
+                        let _ = p.spare.send(data);
+                    })
+            } else {
+                self.child
+                    .0
+                    .stdout
+                    .as_mut()
+                    .unwrap()
+                    .read_exact(&mut self.frame.data)
+            };
+            result.with_context(|| format!("Cannot decode frame {}", self.next))?;
+            self.frame.fresh();
             self.next += 1;
         }
         Ok(())
@@ -238,7 +388,14 @@ pub fn cover(path: &Path) -> Result<Vec<u8>> {
         .arg(path)
         .args([
             "-map",
-            "0:v:2",
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("osv"))
+            {
+                "0:v:2"
+            } else {
+                "0:v:0"
+            },
             "-frames:v",
             "1",
             "-vf",
@@ -253,23 +410,134 @@ pub fn cover(path: &Path) -> Result<Vec<u8>> {
     ensure!(out.stdout.len() == 160 * 80 * 4, "No embedded cover");
     Ok(out.stdout)
 }
-pub fn filmstrip(c: &Clip, mut send: impl FnMut(usize, Vec<u8>) -> bool) {
-    for i in 0..12 {
-        let f = c.frames * (2 * i + 1) / 24;
-        let Ok(mut d) = Decoder::new(c, f, false) else {
-            break;
-        };
-        if d.advance(f).is_err() {
-            continue;
+// Sparse decodes can seek independently. Bound both outstanding FFmpeg
+// processes and decoded memory. Render on the caller to share GPU resources.
+fn samples(c: &Clip, frames: &[usize], mut visit: impl FnMut(usize, &Frame) -> bool) -> Result<()> {
+    let dense = frames.windows(2).all(|f| f[1] - f[0] <= 11);
+    if dense || c.proxy.is_none() {
+        let mut d = Decoder::new(c, frames[0], false)?;
+        for (i, &f) in frames.iter().enumerate() {
+            if f > d.next + 10 {
+                d = Decoder::new(c, f, false)?;
+            }
+            d.advance(f)?;
+            if !visit(i, &d.frame) {
+                break;
+            }
         }
-        let tile = d
-            .frame
-            .render(&c.rig, f, &Edit::new(c.frames), None, (160, 90));
-        if !send(i, tile) {
-            break;
-        }
+        return Ok(());
     }
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let workers = frames.len().min(3);
+        for lane in 0..workers {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                for i in (lane..frames.len()).step_by(workers) {
+                    let f = frames[i];
+                    let frame = Decoder::open(c, f, false, false, true).and_then(|mut d| {
+                        d.advance(f)?;
+                        Ok(d.frame)
+                    });
+                    if tx.send((i, frame)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (i, frame) in rx {
+            if !visit(i, &frame?) {
+                break;
+            }
+        }
+        Ok(())
+    })
 }
+pub fn filmstrip(c: &Clip, mut send: impl FnMut(usize, Vec<u8>) -> bool) {
+    let frames: Vec<_> = (0..12).map(|i| c.frames * (2 * i + 1) / 24).collect();
+    let e = Edit::new(c.frames);
+    let _ = samples(c, &frames, |i, frame| {
+        send(i, frame.render(&c.rig, frames[i], &e, None, (160, 90)))
+    });
+}
+#[derive(serde::Serialize)]
+pub struct Sheet {
+    columns: usize,
+    tile: [usize; 2],
+    frames: Vec<usize>,
+    proxy: bool,
+}
+/// Small, row-major visual index for automation. Sample bin centers so
+/// brief trims and nonzero in points remain inside the edit.
+pub fn sheet(c: &Clip, e: &Edit, lut: Option<&Lut>, count: usize, path: &Path) -> Result<Sheet> {
+    e.validate(c.frames)?;
+    ensure!(
+        (1..=36).contains(&count) && !path.exists(),
+        "Choose 1–36 tiles and a new PNG path"
+    );
+    let count = count.min(e.end - e.start);
+    let (w, h) = match e.format {
+        0 => (480, 270),
+        1 => (216, 384),
+        2 => (320, 320),
+        _ => (512, 256),
+    };
+    let cols = count.min(if e.format == 1 { 6 } else { 4 });
+    let width = cols * w;
+    let height = count.div_ceil(cols) * h;
+    let mut data = vec![0u8; width * height * 4];
+    let frames: Vec<_> = (0..count)
+        .map(|k| e.start + (e.end - e.start) * (2 * k + 1) / (2 * count))
+        .collect();
+    samples(c, &frames, |k, frame| {
+        let bytes = frame.render(&c.rig, frames[k], e, lut, (w, h));
+        for (y, row) in bytes.chunks_exact(w * 4).enumerate() {
+            let start = ((k / cols * h + y) * width + k % cols * w) * 4;
+            data[start..start + w * 4].copy_from_slice(row);
+        }
+        true
+    })?;
+    write_png(path, width, height, &data, false)?;
+    Ok(Sheet {
+        columns: cols,
+        tile: [w, h],
+        frames,
+        proxy: c.proxy.is_some(),
+    })
+}
+fn write_png(path: &Path, w: usize, h: usize, data: &[u8], deep: bool) -> Result<()> {
+    let tmp = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    let mut encoder = png::Encoder::new(tmp.as_file(), w as u32, h as u32);
+    if deep {
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Sixteen);
+    } else {
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+    }
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(data)?;
+    writer.finish()?;
+    tmp.persist_noclobber(path)?;
+    Ok(())
+}
+pub fn snapshot(c: &Clip, e: &Edit, lut: Option<&Lut>, frame: usize, path: &Path) -> Result<()> {
+    let mut d = Decoder::open(c, frame, true, true, true)?;
+    d.advance(frame)?;
+    let (w, h) = e.dimensions(false);
+    let mut data = d.frame.render(&c.rig, frame, e, lut, (w, h));
+    for ch in data.as_chunks_mut::<2>().0 {
+        ch.swap(0, 1)
+    }
+    write_png(path, w, h, &data, true)
+}
+
 pub fn export(
     c: &Clip,
     edit: &Edit,
@@ -294,8 +562,23 @@ pub fn encode(
         .suffix(".mp4")
         .tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
     let (w, h) = edit.dimensions(preview);
-    let mut dec = Decoder::new(c, edit.start, !preview)?;
+    let mut dec = if preview {
+        Decoder::playback(c, edit.start)?
+    } else {
+        Decoder::new(c, edit.start, true)?
+    };
+    let packed = crate::gpu::can_encode(&dec.frame, (w, h), edit.hevc, lut);
     let mut enc = ffmpeg();
+    if packed {
+        enc.args([
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-chroma_sample_location",
+            "left",
+        ]);
+    }
     enc.args([
         "-y",
         "-filter_threads",
@@ -303,7 +586,13 @@ pub fn encode(
         "-f",
         "rawvideo",
         "-pixel_format",
-        if preview { "rgba" } else { "rgb48le" },
+        if packed {
+            if edit.hevc { "p010le" } else { "nv12" }
+        } else if preview {
+            "rgba"
+        } else {
+            "rgb48le"
+        },
         "-video_size",
         &format!("{w}x{h}"),
         "-framerate",
@@ -320,7 +609,7 @@ pub fn encode(
         "-map_metadata",
         "-1",
         "-vf",
-        "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+        if packed {"setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"}else{"scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"},
         "-colorspace",
         "bt709",
         "-color_trc",
@@ -328,6 +617,9 @@ pub fn encode(
         "-color_primaries",
         "bt709",
     ]);
+    let quality = edit.quality as usize;
+    let speed = ["veryfast", "fast", "medium"][quality];
+    let crf = ["23", "17", "14"][quality];
     if edit.hardware {
         let name = match (cfg!(target_os = "macos"), edit.hevc) {
             (true, true) => "hevc_videotoolbox",
@@ -335,7 +627,8 @@ pub fn encode(
             (false, true) => "hevc_nvenc",
             (false, false) => "h264_nvenc",
         };
-        let bitrate = (w as f64 * h as f64 * c.fps * 0.33).clamp(6e6, 240e6) as u64;
+        let bitrate =
+            (w as f64 * h as f64 * c.fps * [0.16, 0.33, 0.55][quality]).clamp(6e6, 240e6) as u64;
         enc.args([
             "-c:v",
             name,
@@ -356,33 +649,90 @@ pub fn encode(
             "-tag:v",
             "hvc1",
             "-preset",
-            "fast",
+            speed,
             "-crf",
-            "17",
+            crf,
             "-x265-params",
             "log-level=error",
         ]);
     } else {
         enc.args([
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "17",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", speed, "-crf", crf,
         ]);
+    }
+    enc.args(["-color_range", "tv"]);
+    if packed {
+        enc.args(["-chroma_sample_location", "left"]);
     }
     if edit.format != 3 {
         enc.args(["-movflags", "+faststart"]);
     }
     let mut proc = Process(enc.arg(temp.path()).stdin(Stdio::piped()).spawn()?);
     let mut pipe = proc.0.stdin.take().unwrap();
-    for f in edit.start..edit.end {
-        if !progress(f - edit.start) {
-            bail!("Export canceled")
+    // At most one rendered frame waits behind the writer. Preserve order
+    // and propagate broken pipes before publishing the temporary file.
+    std::thread::scope(|scope| -> Result<()> {
+        use crate::gpu::{Packet, VideoSlot};
+        enum Output {
+            Gpu(Box<Packet>),
+            Rgb(Vec<u8>),
         }
-        dec.advance(f)?;
-        let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
-        let frame = dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow);
-        pipe.write_all(&frame)
-            .context("Encoder stopped. Check disk space and FFmpeg codecs")?;
-    }
-    drop(pipe);
+        let (frames, queue) = mpsc::sync_channel::<Output>(1);
+        let (recycle, available) = mpsc::channel();
+        let writer = scope.spawn(move || -> Result<()> {
+            for frame in queue {
+                match frame {
+                    Output::Gpu(job) => {
+                        let slot = job.write(&mut pipe).context("Writing GPU frame")?;
+                        let _ = recycle.send(slot);
+                    }
+                    Output::Rgb(bytes) => pipe
+                        .write_all(&bytes)
+                        .context("Encoder stopped. Check disk space and FFmpeg codecs")?,
+                }
+            }
+            Ok(())
+        });
+        let mut count = 0;
+        for f in edit.start..edit.end {
+            if !progress(f - edit.start) {
+                bail!("Export canceled")
+            }
+            dec.advance(f)?;
+            let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
+            let frame = if packed {
+                let slot = if count < 2 {
+                    VideoSlot::empty()
+                } else if let Ok(slot) = available.recv() {
+                    slot
+                } else {
+                    break;
+                };
+                let r = crate::video::Render {
+                    frame: &dec.frame,
+                    rig: &c.rig,
+                    f,
+                    e: edit,
+                    lut,
+                    dims: (w, h),
+                    flow,
+                };
+                Output::Gpu(Box::new(slot.submit(&r)?))
+            } else {
+                Output::Rgb(dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow))
+            };
+            if frames.send(frame).is_err() {
+                break;
+            }
+            count += 1;
+        }
+        drop(frames);
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("Encoder thread failed"))??;
+        ensure!(count == edit.end - edit.start, "Incomplete video");
+        Ok(())
+    })?;
     ensure!(proc.0.wait()?.success(), "FFmpeg encode failed");
     if !progress(edit.end - edit.start) {
         bail!("Export canceled")
@@ -495,14 +845,41 @@ mod tests {
         export(&c, &e, None, &eq, |_| true)?;
         let out = tool("ffprobe")
             .args(["-v", "error", "-of", "json", "-show_streams"])
-            .arg(eq)
+            .arg(&eq)
             .output()?;
         let tags = String::from_utf8(out.stdout)?;
         for tag in ["equirectangular", "yuv420p10le", "aac"] {
             assert!(tags.contains(tag), "{tags}")
         }
+        for (file, projection) in [(&path, 16. / 9.), (&eq, -1.)] {
+            let video = Clip::load(file)?;
+            assert_eq!(video.rig.projection, projection);
+            let mut d = Decoder::new(&video, 0, false)?;
+            d.advance(0)?;
+            let view = Edit::new(video.frames);
+            let flow = crate::flow::Flow::new(&d.frame, &video.rig, true);
+            assert!(flow.0.is_empty());
+            let r = crate::video::Render {
+                frame: &d.frame,
+                rig: &video.rig,
+                f: 0,
+                e: &view,
+                lut: None,
+                dims: (320, 180),
+                flow: &flow,
+            };
+            let cpu = r.cpu();
+            let gpu = d.frame.render(&video.rig, 0, &view, None, r.dims);
+            let mean = cpu
+                .iter()
+                .zip(&gpu)
+                .map(|(a, b)| a.abs_diff(*b) as usize)
+                .sum::<usize>() as f32
+                / cpu.len() as f32;
+            assert!(mean < 1.5, "projection discrepancy {mean}");
+        }
         let png = dir.path().join("still.png");
-        crate::snapshot(&c, &e, None, 0, &png)?;
+        snapshot(&c, &e, None, 0, &png)?;
         assert_eq!(&fs::read(png)?[..8], b"\x89PNG\r\n\x1a\n");
         Ok(())
     }

@@ -92,11 +92,28 @@ impl Lens {
 
 #[derive(Debug)]
 pub struct Rig {
-    pub lenses: [Lens; 2],
+    /// Zero for dual fisheyes, -1 for equirectangular, aspect for perspective.
+    pub projection: f32,
+    pub(crate) lenses: [Lens; 2],
+    pub(crate) strip: std::sync::OnceLock<crate::flow::Strip>,
     poses: Vec<Quat>,
     headings: Vec<f32>,
 }
 impl Rig {
+    pub fn single(aspect: f32) -> Self {
+        Self {
+            projection: if aspect == 2. { -1. } else { aspect },
+            poses: vec![Quat::IDENTITY],
+            headings: vec![0.],
+            strip: Default::default(),
+            lenses: std::array::from_fn(|_| Lens {
+                rotation: Quat::IDENTITY,
+                center: Vec2::ZERO,
+                focal: Vec2::ONE,
+                k: [0.; 5],
+            }),
+        }
+    }
     pub fn parse(data: &[u8]) -> Result<Self> {
         let lens = |i| {
             get(data, &[2, 6, i])
@@ -114,7 +131,9 @@ impl Rig {
         }
         ensure!(!poses.is_empty(), "No DJI motion samples");
         Ok(Self {
+            projection: 0.,
             lenses,
+            strip: Default::default(),
             poses,
             headings: vec![],
         })

@@ -1,6 +1,6 @@
 //! Data-only extension packs. Each capability has one versioned, bounded
 //! decoder. No downloaded code, paths, or network requests during inference.
-use crate::edit::{Edit, Lut};
+use crate::{color::Lut, edit::Edit};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -68,6 +68,8 @@ fn unpack<'a>(raw: &'a [u8], kind: &str) -> Result<(String, &'a [u8])> {
 const LOOK: &str = "color.look.v1";
 #[derive(Serialize, Deserialize)]
 struct Look {
+    #[serde(default)]
+    color: crate::color::Color,
     grade: [f32; 7],
     tone: [f32; 5],
     strength: f32,
@@ -83,6 +85,7 @@ pub fn save_look(path: &Path, e: &Edit) -> Result<()> {
         None
     };
     let data = serde_json::to_vec(&Look {
+        color: e.color,
         grade: e.grade,
         tone: e.tone,
         strength: e.lut_strength,
@@ -117,6 +120,7 @@ pub fn apply_look(path: &Path, e: &mut Edit, dir: &Path) -> Result<Option<Arc<Lu
         )
     }
     ensure!((0.0..=100.).contains(&l.strength), "Invalid LUT strength");
+    l.color.validate()?;
     let (lut, file) = if let Some(text) = l.cube {
         ensure!(text.len() < 80_000_000, "LUT too large");
         let table = Arc::new(Lut::parse(&text)?);
@@ -135,6 +139,7 @@ pub fn apply_look(path: &Path, e: &mut Edit, dir: &Path) -> Result<Option<Arc<Lu
     } else {
         (None, None)
     };
+    e.color = l.color;
     e.grade = l.grade;
     e.tone = l.tone;
     e.lut_strength = l.strength;
@@ -242,6 +247,8 @@ mod tests {
         fs::write(&cube, format!("LUT_3D_SIZE 2\n{}", "0 0 0\n".repeat(8)))?;
         let mut e = Edit::new(120);
         e.lut = Some(cube.clone());
+        e.color.profile = 2;
+        e.color.bands[4][2] = 29.;
         e.grade[2] = 31.;
         e.tone[3] = 11.;
         e.lut_strength = 48.;
@@ -253,6 +260,7 @@ mod tests {
             (target.end, target.grade, target.tone, target.lut_strength),
             (30, e.grade, e.tone, 48.)
         );
+        assert_eq!(target.color, e.color);
         Lut::read(target.lut.as_ref().unwrap())?;
         let before = target.clone();
         let mut bad = fs::read(&path)?;

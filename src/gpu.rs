@@ -1,6 +1,6 @@
 //! Compute backend shared by Metal and Vulkan. Each worker keeps its own
 //! reusable upload/readback buffers. The UI never waits on a GPU fence.
-use crate::edit::{Grade, Render};
+use crate::{color::Grade, video::Render};
 use anyhow::{Context, Result, bail, ensure};
 use glam::Mat3;
 use pollster::block_on;
@@ -12,6 +12,8 @@ struct Engine {
     device: Device,
     queue: Queue,
     pipeline: ComputePipeline,
+    video: ComputePipeline,
+    shared: bool,
     name: String,
     limit: u64,
 }
@@ -24,6 +26,8 @@ struct Buffers {
     read: Buffer,
     bind: BindGroup,
     sizes: [usize; 3],
+    frame_id: u64,
+    lut_id: u64,
 }
 fn device() -> Option<&'static Engine> {
     DEVICE
@@ -47,14 +51,81 @@ pub fn label() -> String {
         None => "Initializing".into(),
     }
 }
+// Ownership moves to the writer until the GPU has finished and FFmpeg
+// has consumed the frame. No CPU-sized RGB copy is made for video.
+struct Pending {
+    read: Buffer,
+    size: u64,
+    index: Option<SubmissionIndex>,
+    ready: std::sync::mpsc::Receiver<Result<(), BufferAsyncError>>,
+}
+impl Pending {
+    fn consume<T>(self, use_bytes: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        device().context("No GPU")?.device.poll(PollType::Wait {
+            submission_index: self.index,
+            timeout: None,
+        })?;
+        self.ready.recv()??;
+        let value = use_bytes(&self.read.slice(..self.size).get_mapped_range()?);
+        self.read.unmap();
+        value
+    }
+}
+pub(crate) struct VideoSlot(Option<Buffers>);
+pub(crate) struct Packet(VideoSlot, Pending);
+impl Packet {
+    pub fn write(self, pipe: &mut impl std::io::Write) -> Result<VideoSlot> {
+        self.1.consume(|buf| Ok(pipe.write_all(buf)?))?;
+        Ok(self.0)
+    }
+}
+impl VideoSlot {
+    pub fn empty() -> Self {
+        Self(None)
+    }
+    pub fn submit(mut self, r: &Render) -> Result<Packet> {
+        let job = device().context("No GPU")?.submit(r, &mut self.0, true)?;
+        Ok(Packet(self, job))
+    }
+}
+pub(crate) fn can_encode(
+    frame: &crate::video::Frame,
+    dims: (usize, usize),
+    hevc: bool,
+    lut: Option<&crate::color::Lut>,
+) -> bool {
+    let (w, h) = dims;
+    if !w.is_multiple_of(4)
+        || !h.is_multiple_of(2)
+        || std::env::var_os("ROSMO_RGB_OUTPUT").is_some()
+    {
+        return false;
+    }
+    let bytes = w * h * 3 / if hevc { 1 } else { 2 };
+    device().is_some_and(|g| {
+        [
+            frame.data.len(),
+            bytes,
+            lut.map_or(0, |l| l.table.len() * 16),
+            65usize.pow(3) * 16,
+        ]
+        .iter()
+        .all(|&n| n as u64 <= g.limit && n.is_multiple_of(4))
+    })
+}
 pub fn try_render(r: &Render) -> Option<Vec<u8>> {
     let engine = device()?;
-    SCRATCH.with_borrow_mut(|cache| match engine.render(r, cache) {
-        Ok(buf) => Some(buf),
-        Err(e) => {
-            eprintln!("rosmo: CPU fallback: {e:#}");
-            *cache = None;
-            None
+    SCRATCH.with_borrow_mut(|cache| {
+        match engine
+            .submit(r, cache, false)
+            .and_then(|p| p.consume(|v| Ok(v.to_vec())))
+        {
+            Ok(buf) => Some(buf),
+            Err(e) => {
+                eprintln!("rosmo: CPU fallback: {e:#}");
+                *cache = None;
+                None
+            }
         }
     })
 }
@@ -82,7 +153,16 @@ impl Engine {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size)
             .min(256 << 20);
+        let shared = info.device_type == DeviceType::IntegratedGpu
+            && adapter
+                .features()
+                .contains(Features::MAPPABLE_PRIMARY_BUFFERS);
         let (device, queue) = block_on(adapter.request_device(&DeviceDescriptor {
+            required_features: if shared {
+                Features::MAPPABLE_PRIMARY_BUFFERS
+            } else {
+                Features::empty()
+            },
             required_limits: Limits {
                 max_storage_buffer_binding_size: limit,
                 ..Limits::default()
@@ -94,14 +174,18 @@ impl Engine {
             label: Some("Rosmo stitch"),
             source: ShaderSource::Wgsl(include_str!("stitch.wgsl").into()),
         });
-        let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-            module: &module,
-            layout: None,
-            entry_point: Some("render"),
-            label: None,
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let make = |entry| {
+            device.create_compute_pipeline(&ComputePipelineDescriptor {
+                module: &module,
+                layout: None,
+                entry_point: Some(entry),
+                label: None,
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipeline = make("render");
+        let video = make("video");
         if let Some(error) = block_on(errors.pop()) {
             bail!("{error}")
         }
@@ -109,11 +193,13 @@ impl Engine {
             device,
             queue,
             pipeline,
+            video,
+            shared,
             name: format!("{:?} · {}", info.backend, info.name),
             limit,
         })
     }
-    fn buffers(&self, sizes: [usize; 3]) -> Buffers {
+    fn buffers(&self, sizes: [usize; 3], pipeline: &ComputePipeline) -> Buffers {
         let make = |n, usage| {
             self.device.create_buffer(&BufferDescriptor {
                 label: None,
@@ -124,8 +210,15 @@ impl Engine {
         };
         let upload = BufferUsages::STORAGE | BufferUsages::COPY_DST;
         let src = make(sizes[0], upload);
-        let out = make(sizes[1], BufferUsages::STORAGE | BufferUsages::COPY_SRC);
-        let read = make(sizes[1], BufferUsages::MAP_READ | BufferUsages::COPY_DST);
+        let (out, read) = if self.shared {
+            let out = make(sizes[1], BufferUsages::STORAGE | BufferUsages::MAP_READ);
+            (out.clone(), out)
+        } else {
+            (
+                make(sizes[1], BufferUsages::STORAGE | BufferUsages::COPY_SRC),
+                make(sizes[1], BufferUsages::MAP_READ | BufferUsages::COPY_DST),
+            )
+        };
         let lut = make(sizes[2], upload);
         let params = make(16 * 24, upload);
         let flow = make(8192, upload);
@@ -139,7 +232,7 @@ impl Engine {
             .collect();
         let bind = self.device.create_bind_group(&BindGroupDescriptor {
             label: None,
-            layout: &self.pipeline.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
         Buffers {
@@ -151,17 +244,30 @@ impl Engine {
             params,
             bind,
             sizes,
+            frame_id: 0,
+            lut_id: 0,
         }
     }
-    fn render(&self, r: &Render, cache: &mut Option<Buffers>) -> Result<Vec<u8>> {
+    fn submit(&self, r: &Render, cache: &mut Option<Buffers>, video: bool) -> Result<Pending> {
+        let pipeline = if video { &self.video } else { &self.pipeline };
         let (w, h) = r.dims;
         let deep = r.frame.deep;
-        let bytes = w * h * if deep { 6 } else { 4 };
-        let table: Vec<[f32; 4]> = r
-            .lut
-            .map(|l| l.table.iter().map(|p| p.extend(0.).to_array()).collect())
-            .unwrap_or_default();
-        let sizes = [r.frame.data.len(), bytes, table.len().max(1) * 16];
+        let bytes = if video {
+            w * h * 3 / if r.e.hevc { 1 } else { 2 }
+        } else {
+            w * h * if deep { 6 } else { 4 }
+        };
+        let compiled = crate::color::compiled(r.e, r.lut);
+        let lut = compiled.as_deref().or(r.lut);
+        let sizes = [
+            r.frame.data.len(),
+            if !video && !deep && bytes >= 2560 * 1440 * 4 && self.limit >= 3840 * 2160 * 4 {
+                bytes.max(3840 * 2160 * 4)
+            } else {
+                bytes
+            },
+            lut.map_or(1, |l| l.table.len()) * 16,
+        ];
         ensure!(
             w.is_multiple_of(2)
                 && sizes
@@ -169,10 +275,15 @@ impl Engine {
                     .all(|n| (*n as u64) <= self.limit && n.is_multiple_of(4)),
             "Unsupported GPU buffer size"
         );
-        if cache.as_ref().is_none_or(|c| c.sizes != sizes) {
-            *cache = Some(self.buffers(sizes))
+        if cache.as_ref().is_none_or(|c| {
+            c.sizes
+                .iter()
+                .zip(sizes)
+                .any(|(&current, want)| current < want)
+        }) {
+            *cache = Some(self.buffers(sizes, pipeline))
         }
-        let b = cache.as_ref().context("GPU scratch")?;
+        let b = cache.as_mut().context("GPU scratch")?;
         let mut p = [[0f32; 4]; 24];
         let e = r.e;
         p[0] = [w as f32, h as f32, r.frame.side as f32, deep as u8 as f32];
@@ -217,11 +328,15 @@ impl Engine {
         ];
         let (s, c) = e.tone[4].to_radians().sin_cos();
         p[20] = [s, c, 0., 0.];
-        if let Some(l) = r.lut {
+        if let Some(l) = lut {
             p[21] = l.min.extend(l.size as f32).to_array();
             p[22] = l.scale.extend(0.).to_array();
-            self.queue
-                .write_buffer(&b.lut, 0, bytemuck::cast_slice(&table));
+            if b.lut_id != l.id {
+                let table: Vec<_> = l.table.iter().map(|p| p.extend(0.).to_array()).collect();
+                self.queue
+                    .write_buffer(&b.lut, 0, bytemuck::cast_slice(&table));
+                b.lut_id = l.id;
+            }
         }
         if !r.flow.0.is_empty() {
             self.queue
@@ -229,27 +344,38 @@ impl Engine {
             self.queue
                 .write_buffer(&b.flow, 4096, bytemuck::cast_slice(&r.flow.1))
         }
-        self.queue.write_buffer(&b.src, 0, &r.frame.data);
+        p[23][3] = r.rig.projection;
+        p[23][2] = e.hevc as u8 as f32;
+        p[23][1] = compiled.is_some() as u8 as f32;
+        p[23][0] = r.frame.p010 as u8 as f32;
+        if b.frame_id != r.frame.id || r.frame.id == 0 {
+            self.queue.write_buffer(&b.src, 0, &r.frame.data);
+            b.frame_id = r.frame.id;
+        }
         self.queue
             .write_buffer(&b.params, 0, bytemuck::cast_slice(&p));
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &b.bind, &[]);
             pass.dispatch_workgroups((w as u32).div_ceil(16), (h as u32).div_ceil(8), 1);
         }
-        encoder.copy_buffer_to_buffer(&b.out, 0, &b.read, 0, bytes as u64);
-        self.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let slice = b.read.slice(..);
-        slice.map_async(MapMode::Read, move |v| {
-            let _ = tx.send(v);
-        });
-        self.device.poll(PollType::wait_indefinitely())?;
-        rx.recv()??;
-        let out = slice.get_mapped_range()?.to_vec();
-        b.read.unmap();
-        Ok(out)
+        if !self.shared {
+            encoder.copy_buffer_to_buffer(&b.out, 0, &b.read, 0, bytes as u64);
+        }
+        let index = self.queue.submit([encoder.finish()]);
+        let (tx, ready) = std::sync::mpsc::channel();
+        b.read
+            .slice(..bytes as u64)
+            .map_async(MapMode::Read, move |v| {
+                let _ = tx.send(v);
+            });
+        Ok(Pending {
+            index,
+            ready,
+            size: bytes as u64,
+            read: b.read.clone(),
+        })
     }
 }

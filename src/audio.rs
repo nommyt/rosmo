@@ -43,7 +43,7 @@ pub fn mix(cmd: &mut Command, c: &Clip, e: &Edit, f: usize, preview: bool) -> Re
     let len = c.seconds(e.end - f);
     let mut chains = vec![];
     let mut sources = String::new();
-    if e.audio && sound.original > 0. {
+    if e.audio && c.has_audio && sound.original > 0. {
         cmd.args(["-ss", &from.to_string(), "-t", &len.to_string(), "-i"])
             .arg(if preview { c.preview_path() } else { &c.path });
         chains.push(format!(

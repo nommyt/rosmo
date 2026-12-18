@@ -1,7 +1,7 @@
 //! Local optical flow along the circular seam. The lenses lie on the Y axis,
 //! so epipolar lines become rows in this XZ-ring parameterization. Estimate
 //! the displacement at the midpoint, rather than privileging either lens.
-use crate::{djmd::Rig, edit::Frame};
+use crate::{djmd::Rig, video::Frame};
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::f32::consts::TAU;
@@ -15,46 +15,53 @@ const D: usize = 37;
 const SEARCH: usize = 7;
 type Row = [[f32; W]; 2];
 
-fn row<const DEEP: bool>(frame: &Frame, rig: &Rig, i: usize) -> Row {
+// The overlap ring depends only on lens calibration. Store normalized
+// coordinates once so the same map serves proxy, monitor and original frames.
+type Coordinates = [[Vec2; W]; 2];
+pub(crate) type Strip = Vec<Coordinates>;
+fn coordinates(rig: &Rig, i: usize) -> Coordinates {
     let (s, c) = (i as f32 * TAU / N as f32).sin_cos();
-    let mut data = [[0.; W]; 2];
-    for (j, lens) in rig.lenses.iter().enumerate() {
+    std::array::from_fn(|j| {
+        let lens = &rig.lenses[j];
         let base = lens.rotation * Vec3::new(c, 0., s);
         let tangent = lens.rotation * Vec3::Y;
-        for (x, out) in data[j].iter_mut().enumerate() {
+        std::array::from_fn(|x| {
             let b = (x as f32 - HALF as f32) * STEP;
-            let (uv, _) = lens.project((base + b * tangent).normalize());
-            *out = frame
-                .sample::<DEEP>(uv, j)
-                .dot(Vec3::new(0.213, 0.715, 0.072));
-        }
-    }
-    data
+            lens.project((base + b * tangent).normalize()).0
+        })
+    })
+}
+fn row<const DEEP: bool>(frame: &Frame, points: &Coordinates) -> Row {
+    std::array::from_fn(|j| std::array::from_fn(|x| frame.luma::<DEEP>(points[j][x], j)))
 }
 type Costs = [f32; D];
-
-fn matching_costs(strip: &[Row], i: usize) -> Costs {
+// Each row contributes to five overlapping supports. Evaluate its patch
+// errors once, then gather the five partial sums around the seam.
+fn partial([a, b]: &Row) -> (Costs, Costs) {
     let mut errors = [0.; D];
+    let mut texture = [0.; D];
+    for (k, score) in errors.iter_mut().enumerate() {
+        for x in HALF - 6..=HALF + 6 {
+            let (u, v) = (x + ZERO - k, x + k - ZERO);
+            let da = a[u + 1] - a[u - 1];
+            let db = b[v + 1] - b[v - 1];
+            texture[k] += da.abs().min(db.abs()).min(0.1);
+            *score += (a[u] - b[v]).abs().min(0.16) + 0.35 * (da - db).abs().min(0.12);
+        }
+    }
+    (errors, texture)
+}
+fn matching_costs(rows: &[(Costs, Costs)], i: usize) -> Costs {
+    let mut errors = [0f32; D];
     let mut texture = [0f32; D];
-    // Larger disparity range for nearby subjects. Keep the untruncated
-    // patch support varied enough to distinguish branches against sky.
     for j in 0..5 {
-        let [a, b] = &strip[(i + N + j - 2) % N];
-        for (k, score) in errors.iter_mut().enumerate() {
-            for x in HALF - 6..=HALF + 6 {
-                let (u, v) = (x + ZERO - k, x + k - ZERO);
-                let gradient = ((a[u + 1] - a[u - 1]) - (b[v + 1] - b[v - 1])).abs();
-                texture[k] += (a[u + 1] - a[u - 1])
-                    .abs()
-                    .min((b[v + 1] - b[v - 1]).abs())
-                    .min(0.1);
-                *score += (a[u] - b[v]).abs().min(0.16) + 0.35 * gradient.min(0.12)
-            }
+        let (e, t) = &rows[(i + N + j - 2) % N];
+        for k in 0..D {
+            errors[k] += e[k];
+            texture[k] += t[k];
         }
     }
     for (k, score) in errors.iter_mut().enumerate() {
-        // Reject spurious large disparities that match featureless background
-        // instead of the thin edge or foreground that crosses the seam.
         let d = k.abs_diff(ZERO) as f32;
         *score = score.min(5.) + 0.012 * d + 0.004 * d * d / (1. + texture[k] * 3.);
     }
@@ -80,8 +87,7 @@ fn aggregate(costs: &[Costs], reverse: bool) -> Vec<Costs> {
     out
 }
 fn field(costs: &[Costs]) -> Vec<f32> {
-    let a = aggregate(costs, false);
-    let b = aggregate(costs, true);
+    let (a, b) = rayon::join(|| aggregate(costs, false), || aggregate(costs, true));
     let mut raw = vec![0.; N];
     for i in 0..N {
         let scores: Costs = std::array::from_fn(|k| a[i][k] + b[i][k] + costs[i][k]);
@@ -146,7 +152,7 @@ fn refine(strip: &[Row], offsets: &[f32]) -> Vec<f32> {
 fn cut(strip: &[Row], offsets: &[f32], prev: Option<&Flow>) -> Vec<f32> {
     const K: usize = SEARCH * 2 + 1;
     let mut costs = vec![[0.; K]; N];
-    for (i, items) in costs.iter_mut().enumerate() {
+    costs.par_iter_mut().enumerate().for_each(|(i, items)| {
         let shift = offsets[i] / STEP;
         let sample = |lens: usize, x: f32| {
             let pos = HALF as f32 + x + if lens == 0 { -shift } else { shift };
@@ -154,18 +160,19 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&Flow>) -> Vec<f32> {
             let a = &strip[i][lens];
             a[p] + pos.fract() * (a[p + 1] - a[p])
         };
+        let error: [f32; K + 4] = std::array::from_fn(|k| {
+            let x = k as f32 - (SEARCH + 2) as f32;
+            (sample(0, x) - sample(1, x)).abs().min(0.18)
+        });
         for (k, score) in items.iter_mut().enumerate() {
             let x = k as f32 - SEARCH as f32;
-            for n in -2..=2 {
-                let t = x + n as f32;
-                *score += (sample(0, t) - sample(1, t)).abs().min(0.18)
-            }
+            *score = error[k..k + 5].iter().sum();
             *score += 0.003 * x.abs();
             if let Some(p) = prev {
                 *score += 0.007 * (x - p.1[i] / STEP).abs().min(4.)
             }
         }
-    }
+    });
     // Shortest path with one warmup lap, then backtrack.
     let mut links = vec![[0usize; K]; N];
     let mut last = [0f32; K];
@@ -194,30 +201,37 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&Flow>) -> Vec<f32> {
         .map(|i| (0..7).map(|n| path[(i + N + n - 3) % N]).sum::<f32>() / 7.)
         .collect()
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Flow(pub Vec<f32>, pub Vec<f32>);
 impl Flow {
     pub fn new(frame: &Frame, rig: &Rig, enabled: bool) -> Self {
-        if enabled {
+        if enabled && rig.projection == 0. {
             Self::estimate(frame, rig, None)
         } else {
             Self::default()
         }
     }
     fn estimate(frame: &Frame, rig: &Rig, previous: Option<&Flow>) -> Self {
-        let strip: Vec<_> = (0..N)
-            .into_par_iter()
-            .map(|i| {
-                if frame.deep {
-                    row::<true>(frame, rig, i)
+        let points = rig.strip.get_or_init(|| {
+            (0..N)
+                .into_par_iter()
+                .map(|i| coordinates(rig, i))
+                .collect()
+        });
+        let (strip, rows): (Vec<_>, Vec<_>) = points
+            .par_iter()
+            .map(|coords| {
+                let line = if frame.deep {
+                    row::<true>(frame, coords)
                 } else {
-                    row::<false>(frame, rig, i)
-                }
+                    row::<false>(frame, coords)
+                };
+                (line, partial(&line))
             })
-            .collect();
+            .unzip();
         let costs: Vec<_> = (0..N)
             .into_par_iter()
-            .map(|i| matching_costs(&strip, i))
+            .map(|i| matching_costs(&rows, i))
             .collect();
         let offsets = field(&costs);
         // Recover small residual disparities on thin features after the
@@ -258,10 +272,11 @@ impl Flow {
         [v - off, v + off]
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct History(Option<(usize, Flow)>);
 impl History {
     pub fn at(&mut self, frame: &Frame, rig: &Rig, index: usize, enabled: bool) -> &Flow {
+        let enabled = enabled && rig.projection == 0.;
         if !self
             .0
             .as_ref()
@@ -308,9 +323,17 @@ fn translated_texture() {
             line[1][x] = line[0][x - 6]
         }
     }
-    assert!((field(&vec![matching_costs(&vec![line; N], 0); N])[0] - 3. * STEP).abs() < STEP);
+    assert!(
+        (field(&vec![matching_costs(&vec![partial(&line); N], 0); N])[0] - 3. * STEP).abs() < STEP
+    );
     assert_eq!(
-        field(&vec![matching_costs(&vec![[[0.5; W]; 2]; N], N - 1); N])[0],
+        field(&vec![
+            matching_costs(
+                &vec![partial(&[[0.5; W]; 2]); N],
+                N - 1
+            );
+            N
+        ])[0],
         0.
     );
 }

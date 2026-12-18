@@ -1,6 +1,10 @@
-# rosmo 0.4
+# rosmo 0.6
 
-A local, single-clip editor for dual-lens DJI Osmo 360 OSV recordings. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
+A local editor for projects of DJI Osmo 360 recordings and conventional videos. Each clip has its own timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
+
+## Automation
+
+Run `rosmo agent schema` for the headless JSON interface. See the [agent guide](AGENT_GUIDE.md) for creating projects, reviewing contact sheets, tracking, grading, revision checks and background exports. The GUI and CLI share the same Rust library in src/lib.rs. The video, media and GPU modules handle sampling, decoding and delivery. The track, guided and flow modules analyze motion. The color module builds shared display transforms. The project module manages explicit edit documents.
 
 ## Run
 
@@ -17,7 +21,15 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.4.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.6.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+
+## Folder projects
+
+- **New project** creates `~/Documents/Rosmo/<name>`. Use **Change** first to choose another parent. **Import** or drop files to link them without duplicating footage.
+- **Open folder** or drop a directory to use it directly. Rosmo lists OSV, MP4 and MOV files at its top level. Use **Projects** to switch folders. Recent counts reflect the last open. **Hide** only removes the shortcut.
+- The folder icon beside the project name reveals it in Finder or the Linux file manager. The circular arrow rescans the directory. An unplugged drive can make a linked clip unavailable. Reconnect and rescan.
+- **Export MP4** and the camera button save directly beside the project’s media, including when the source lives elsewhere. Outputs use `clip-rosmo.mp4` and `clip-<frame>.png`. Collisions add `-2`, `-3` and so on. The scanner skips MP4s with that export suffix. Use Import to include one deliberately.
+- OSV uses calibrated stitching and camera motion. Single-stream 2:1 MP4 and MOV are treated as stitched 360° video. All other single-stream shapes use a flat 100° camera view. Zooming out or turning past a flat image exposes black borders. These clips have no OSV lens or IMU correction. Keep flat originals in their intended orientation and check the framing before export.
 
 ## Preview controls
 
@@ -30,11 +42,34 @@ Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.4.app`.
 | Left drag | Draw the selection while Track subject is armed. Otherwise turn the camera. |
 | Escape | Dismiss the menu or cancel selection |
 
-**Auto HQ** is on by default. Landscape playback uses a 1280 × 720 render and 360° uses 1536 × 768. Pausing or settling after a seek requests 1920 × 1080 or 2880 × 1440 from the original lenses after a 180 ms delay. The Full source indicator appears when that frame arrives. The decoder caches the frame for camera and color changes. A separate worker handles playback so a pending high-resolution seek can finish in the background. Turn off Auto HQ to reduce original-file reads on slower disks. Media thumbnails are requested for the selected clip and visible rows, with two workers. Keep the LRF files for faster playback.
+The **Source** button switches between original-lens playback and a lighter proxy mode. **Auto 4K** refines the image after about 65 ms at rest in source mode or 180 ms in proxy mode. The pixel readout is the render size. The pane scales to the available screen space. The source and lens field of view limit real detail.
+
+| Format | Original playback | Paused detail | Optional proxy |
+| --- | --- | --- | --- |
+| 16:9 | 2560 × 1440 | 3840 × 2160 | 1280 × 720 |
+| 9:16 | 1440 × 2560 | 2160 × 3840 | 720 × 1280 |
+| 1:1 | 2048 × 2048 | 2880 × 2880 | 864 × 864 |
+| 360° | 3072 × 1536 | 4096 × 2048 | 1536 × 768 |
+
+Large timeline drags temporarily use a matching LRF. Source playback and detail share a decoder, with a bounded window for recent frames. Set `ROSMO_REWIND_MB=0` to disable this window or specify a budget up to 1024 MiB. The default is 160 MiB for frame data, separate from decoder and GPU buffers.
+
+### Vertical edits
+
+Use **Frame → TikTok** or **Reels**. Both choose 9:16, balanced 1080 × 1920 H.264 and a tall monitor. The tinted margins approximate common app overlays. Choose Off to hide them. These guides never enter a render. Tall view has a compact scrubber and camera key markers. Switch to **Full timeline** for music, tracking and trim handles. Converting a landscape shot narrows its horizontal field of view to retain a similar vertical span. Use Undo to recover the original framing and export settings.
+
+### Color management
+
+For log footage, load the camera conversion cube first. Select the transfer function of its output, typically Rec.709. Use sRGB only for sRGB-encoded values. New edits default to Rec.709. Projects from 0.4 open in Legacy to retain their previous control response. The managed path applies exposure and white balance in linear light, adds an adjustable highlight shoulder, then returns to Rec.709 for creative adjustments. See the [ICC BT.709 encoding description](https://registry.color.org/rgb-registry/bt709) and [sRGB transfer functions](https://www.w3.org/TR/css-color-4/#color-conversion-code).
+
+Blend Neutral, Alpine, Film or Mono with **Profile amount**. Use separate shadow and highlight warmth, then target red, yellow, green, cyan, blue or magenta with the color mixer. Save as a .rosmolook to keep the profile settings with the grade and optional cube. Managed grading uses a cached 65 × 65 × 65 transform shared by CPU and GPU. The monitor is 8-bit. Use a 16-bit still or 10-bit HEVC for a precision check. The editor targets SDR and does not perform display calibration or HDR mastering.
+
+### Export
+
+Draft, Balanced and Master control encoder speed and compression. For landscape these resolution options are 720p, 1080p, 1440p and 2160p. The header shows progress, throughput and estimated remaining seconds. Original BT.709 limited-range clips with left-sited chroma use 10-bit P010 input. The decoder prefetches into reusable frame slots. A bounded writer queue overlaps rendering with FFmpeg encoding. GPU export packs left-sited Rec.709 NV12 or P010 directly and uses two reusable frame slots. CPU fallback uses RGB. Set `ROSMO_RGB_OUTPUT=1` to use FFmpeg for the RGB conversion, or `ROSMO_RGB=1` to compare RGB input decoding. Different chroma resampling can produce small pixel differences.
 
 ## Edit a clip
 
-1. Open a folder with the folder icon, import one or more OSV files, or drag them into the window. With no arguments, rosmo looks for DJI OSMO 360 in Movies and Videos. Keep matching LRF files beside their originals. A proxy is used when its dimensions and duration match. If those checks fail, rosmo decodes the original. The filmstrip shows ungraded views of the source.
+1. Choose a project, then select a clip. Keep matching LRF files beside their originals. Tracking, contact sheets and optional proxy playback use a proxy when its dimensions and duration match. If those checks fail, rosmo decodes the original. The filmstrip shows ungraded views of the source.
 2. Choose **Frame** and an aspect ratio. Drag the picture to look around while playing or paused. **Optical flow** adjusts for lens disparity at the seam. Switch to **Fixed** to compare, especially near the camera. **Horizon** levels the camera, holds the heading steady during small swings and follows sustained turns. Lock uses the initial heading. Off leaves the camera orientation unchanged. In 360° mode, an active track follows longitude only. Keep Horizon or Lock on to hold the horizon level. Choose a flat view to follow both horizontal and vertical movement.
 3. Scrub, then press **I** and **O** to set the first and last included frames. Press **K** to anchor a view. With a keyframe present, moving the camera at a different frame adds a key automatically. Pan takes the shorter path across the 180° boundary. The arrows next to Add keyframe jump between keys. Removing all keys keeps the last selected framing. A playing drag previews the camera continuously and commits one edit when released. Drag diamonds in the keyframe lane to retime between neighboring keys. Drag the mint trim handles, zoom with + and − and pan with the small bar below the music lane.
 4. In a flat view or 360°, find a frame where the subject is clear. Choose **Track subject** to hold that frame, then drag a rectangle tightly around a distinctive part of the subject, such as a helmet and goggles. Release to analyze in both directions, up to the clip’s in and out points. Press Escape to cancel selection. For a long recording, set I and O first to limit analysis. Leave the clip untrimmed to track the entire recording.
@@ -45,7 +80,7 @@ Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.4.app`.
    - **Remove** reveals the underlying camera animation. **To keys** or K inside the track converts the follow into editable camera keys, replacing keys within that interval. To follow a subject across separate shots, convert the first section to keys before tracking the next one.
 5. Choose **Color**. Apply the DJI conversion only to matching D-Log M footage, or load a 3D .cube LUT. Adjust LUT strength, exposure, contrast, saturation, temperature, tint, shadows, highlights, blacks, whites, gamma, vibrance and hue. Scroll down for the lower controls. These apply to the whole clip. Double-click a slider to reset it. Compare toggles an ungraded preview. The histogram samples the preview. Export always uses the edited grade. Choose **Presets → Save as…** to write a fresh .rosmolook file with the 12 adjustments, LUT strength and optional embedded cube. **Load** applies it to the current clip and caches the cube locally. Undo restores the previous grade. Only share presets containing LUTs you may redistribute.
 6. Open **Audio**. Load a song or a video with an audio stream at the playhead. Drag the purple block to move it. Adjust music start, source trim, duration, fades and volume. Turn off the camera track to replace it, or mix the two with independent levels. Press **M** to hear the monitor mix. Music timing stays relative to the original clip when the in point changes. Keep the music file available for preview and export.
-7. Click the camera icon for a 16-bit PNG, or open **Export** and choose the resolution, codec and audio. The video encoder reads the original OSV. H.264 produces 8-bit 4:2:0 and HEVC produces 10-bit 4:2:0. The mix is embedded as stereo AAC when an active track overlaps the export. Software encoding is the default. Select VideoToolbox on macOS or NVENC on supported NVIDIA Linux systems for hardware encoding. If your FFmpeg or GPU lacks that codec, select Software. Choose 360° in Frame for a 2:1 equirectangular MP4 with spherical video metadata. Larger output sizes can upscale the source. Choose a fresh filename. Existing files are never replaced. Keep the window open until rendering completes.
+7. Click the camera icon for a 16-bit PNG, or open **Export** and choose the resolution, codec and audio. The video encoder reads the original file. H.264 produces 8-bit 4:2:0 and HEVC produces 10-bit 4:2:0. The mix is embedded as stereo AAC when an active track overlaps the export. Software encoding is the default. Select VideoToolbox on macOS or NVENC on supported NVIDIA Linux systems for hardware encoding. If your FFmpeg or GPU lacks that codec, select Software. Choose 360° in Frame for a 2:1 equirectangular MP4 with spherical video metadata. Larger output sizes can upscale the source. Existing files are never replaced. Keep the window open until rendering completes.
 
 | Shortcut | Action |
 | --- | --- |
@@ -57,9 +92,9 @@ Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.4.app`.
 | B | Compare with original color |
 | Cmd or Ctrl + Z | Undo, with Shift to redo |
 
-Edits are saved automatically per canonical source path under `$XDG_DATA_HOME/rosmo/edits` or `~/.local/share/rosmo/edits`. Source clips are opened read-only. Moving a clip changes its identifier. Save an explicit JSON copy before moving it. LUT paths are local and must exist on the target machine.
+Each folder keeps clip edits in `.rosmo/edits` and external file references in `.rosmo/links.json`. A local clip is identified by relative path. Linked files use absolute paths. Move the hidden directory with the project. When no local cut exists, Rosmo reads the older per-source autosave under `$XDG_DATA_HOME/rosmo/edits` or `~/.local/share/rosmo/edits`. Each project then saves independently. Source files are read-only. LUT paths are local and must exist on the target machine.
 
-**Upgrading from 0.2 or 0.3** — Review framing before export. The new Horizon behavior can change which way an existing edit looks. Previous camera keys remain editable. Select a new box to use the adjustable tracker.
+**Upgrading from 0.2, 0.3 or 0.4** — Review framing before export. The new Horizon behavior can change which way an existing edit looks. Previous camera keys remain editable. Select a new box to use the adjustable tracker.
 
 ## Optional offline matching
 
@@ -86,9 +121,9 @@ rosmo render camera.OSV segment.mp4 4.5 9
 
 The track command takes a zero-based seed frame inside the trim followed by two opposite box corners (x1 y1 x2 y2), normalized from 0 to 1 starting at the top left of the unmagnified preview. With just x and y it uses a default box around that point. It prints updated edit JSON. The bench command samples ten 3840 × 1920 panorama frames. It reports average absolute RGB disagreement at the physical seam on a 0–255 scale, optical flow time, CPU and GPU render times excluding codecs, and CPU/GPU image differences. On a Mac it uses the DJI LUT when installed. It requires a working GPU. Set ROSMO_CPU=1 for CPU rendering and software decoding. Set ROSMO_SOFTWARE_GPU=1 to test the shader on a software adapter.
 
-Set ROSMO_MODEL explicitly for CLI tracking. The guide command takes an array of at least two objects with increasing frame numbers. For example, use `[{"frame":0,"pan":-30,"tilt":2,"height":18,"visible":true},{"frame":60,"pan":-25,"tilt":3,"height":17,"visible":true}]`. Angles and box height are in degrees relative to the leveled initial heading. Guides separated by up to four seconds with both endpoints visible use local AI matching. Longer gaps and hidden sections use interpolated framing. Mark uncertain guides visible=false. The preview command creates a lightweight review MP4, 864 × 486 for landscape.
+Set ROSMO_MODEL explicitly for CLI tracking. The guide command takes an array of at least two objects with increasing frame numbers. For example, use `[{"frame":0,"pan":-30,"tilt":2,"height":18,"visible":true},{"frame":60,"pan":-25,"tilt":3,"height":17,"visible":true}]`. Angles and box height are in degrees relative to the leveled initial heading. Guides separated by up to four seconds with both endpoints visible use local AI matching. Longer gaps and hidden sections use interpolated framing. Mark uncertain guides visible=false. The preview command renders at the original-playback dimensions above.
 
-With no override, render uses the same saved edit as the UI. The last example overrides the saved trim with seconds from the beginning of the source, ending just before the last timestamp. JSON stores frame indexes with an exclusive end, [pan, tilt, roll, horizontal FOV] in degrees and [exposure, contrast, saturation, warmth, tint, shadows, highlights]. Format indexes 0–3 correspond to landscape, portrait, square and spherical. Level indexes 0–2 correspond to off, horizon and lock. Size is 0–2 from smallest to largest.
+With no override, render uses the edit saved in the source directory or the legacy autosave. Use `agent cut` for a linked clip in another project. The last example overrides the saved trim with seconds from the beginning of the source, ending just before the last timestamp. JSON stores frame indexes with an exclusive end, [pan, tilt, roll, horizontal FOV] in degrees and [exposure, contrast, saturation, warmth, tint, shadows, highlights]. Format indexes 0–3 correspond to landscape, portrait, square and spherical. Level indexes 0–2 correspond to off, horizon and lock. For compatibility, landscape size indexes 0, 1, 3 and 2 select 720p, 1080p, 1440p and 2160p respectively.
 
 ## Build and test
 

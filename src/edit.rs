@@ -1,89 +1,19 @@
-use crate::djmd::Rig;
-use anyhow::{Context, Result, ensure};
-use glam::{Mat3, Quat, Vec2, Vec3};
-use rayon::prelude::*;
+//! Serializable edits, camera automation and timeline geometry.
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    f32::consts::{PI, TAU},
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
-
-pub const DJI_LUT: &str = "/Applications/DJI Studio.app/Contents/Resources/filter/LUT/LOG_Osmo360_DLogM/DJI Osmo 360 D-Log M to Rec.709 V1.cube";
-
-#[derive(Debug)]
-pub struct Lut {
-    pub size: usize,
-    pub table: Vec<Vec3>,
-    pub min: Vec3,
-    pub scale: Vec3,
-}
-impl Lut {
-    pub fn read(path: &Path) -> Result<Arc<Self>> {
-        ensure!(fs::metadata(path)?.len() < 80_000_000, "LUT too large");
-        Self::parse(&fs::read_to_string(path)?).map(Arc::new)
-    }
-    pub(crate) fn parse(data: &str) -> Result<Self> {
-        let (mut size, mut table, mut min, mut max) = (0usize, vec![], Vec3::ZERO, Vec3::ONE);
-        for line in data.lines() {
-            let mut it = line.split('#').next().unwrap().split_whitespace();
-            let Some(key) = it.next() else { continue };
-            match key {
-                "TITLE" => continue,
-                "LUT_3D_SIZE" => {
-                    size = it.next().context("Missing size")?.parse()?;
-                    continue;
-                }
-                _ => {}
-            }
-            let row = if key == "DOMAIN_MIN" || key == "DOMAIN_MAX" {
-                it.collect::<Vec<_>>()
-            } else {
-                std::iter::once(key).chain(it).collect()
-            };
-            ensure!(row.len() == 3, "Expected a 3D .cube LUT");
-            let value = Vec3::new(row[0].parse()?, row[1].parse()?, row[2].parse()?);
-            ensure!(value.is_finite(), "Invalid LUT value");
-            match key {
-                "DOMAIN_MIN" => min = value,
-                "DOMAIN_MAX" => max = value,
-                _ => table.push(value),
-            }
-        }
-        ensure!(
-            (2..=129).contains(&size)
-                && table.len() == size.pow(3)
-                && (max - min).min_element() > 0.,
-            "Invalid 3D LUT dimensions"
-        );
-        Ok(Self {
-            table,
-            size,
-            min,
-            scale: (size - 1) as f32 / (max - min),
-        })
-    }
-    fn apply(&self, rgb: Vec3) -> Vec3 {
-        let n = self.size;
-        let xyz = ((rgb - self.min) * self.scale).clamp(Vec3::ZERO, Vec3::splat((n - 1) as f32));
-        let i = xyz.floor().min(Vec3::splat((n - 2) as f32));
-        let f = xyz - i;
-        let start = i.x as usize + n * (i.y as usize + n * i.z as usize);
-        let row = |j: usize| self.table[j].lerp(self.table[j + 1], f.x);
-        let plane = |j| row(j).lerp(row(j + n), f.y);
-        plane(start).lerp(plane(start + n * n), f.z)
-    }
-}
-
+use std::path::PathBuf;
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Edit {
+    #[serde(default)]
+    pub color: crate::color::Color,
     #[serde(default = "yes")]
     pub flow: bool,
     #[serde(default)]
     pub tracking: Option<crate::track::Track>,
     #[serde(default)]
     pub hardware: bool,
+    #[serde(default = "balanced")]
+    pub quality: u8,
     #[serde(default)]
     pub tone: [f32; 5], // blacks, whites, gamma, vibrance, hue
     #[serde(default = "full")]
@@ -101,6 +31,9 @@ pub struct Edit {
     pub size: u8,
     pub hevc: bool,
     pub audio: bool,
+}
+fn balanced() -> u8 {
+    1
 }
 fn yes() -> bool {
     true
@@ -137,8 +70,10 @@ impl Edit {
     pub fn new(frames: usize) -> Self {
         Self {
             flow: true,
+            color: crate::color::Color::neutral(1),
             tracking: None,
             hardware: false,
+            quality: 1,
             tone: [0.; 5],
             lut_strength: 100.,
             sound: Sound::default(),
@@ -161,7 +96,8 @@ impl Edit {
                 && self.end <= frames
                 && self.level <= 2
                 && self.format <= 3
-                && self.size <= 2,
+                && self.size <= 3
+                && self.quality <= 2,
             "Invalid project range or format"
         );
         ensure!(
@@ -171,6 +107,29 @@ impl Edit {
         ensure!(
             self.tracking.as_ref().is_none_or(|t| t.valid(frames)),
             "Invalid subject track"
+        );
+        self.color.validate()?;
+        ensure!(
+            self.grade
+                .iter()
+                .chain(&self.tone)
+                .enumerate()
+                .all(|(i, v)| v.abs()
+                    <= match i {
+                        0 => 3.,
+                        11 => 180.,
+                        _ => 100.,
+                    })
+                && (0.0..=100.).contains(&self.lut_strength),
+            "Color control out of range"
+        );
+        ensure!(
+            self.keys
+                .iter()
+                .map(|k| &k.1)
+                .chain([&self.camera])
+                .all(|a| a.iter().all(|v| v.is_finite()) && (1.0..179.).contains(&a[3])),
+            "Invalid camera field of view"
         );
         let m = &self.sound;
         ensure!(
@@ -276,231 +235,67 @@ impl Edit {
         }
     }
     pub fn dimensions(&self, preview: bool) -> (usize, usize) {
-        let n = if preview {
-            54
-        } else {
-            [80, 120, 240][self.size as usize]
-        };
+        if preview {
+            return self.monitor(false, false);
+        }
+        // Preserve v0.4's 4K index in existing projects.
+        let n = [80, 120, 240, 160][self.size as usize];
         match self.format {
             0 => (16 * n, 9 * n),
             1 => (9 * n, 16 * n),
+            2 if self.size == 3 => (2048, 2048),
             2 => (10 * n, 10 * n),
-            _ if preview => (1080, 540),
             _ => (32 * n, 16 * n),
         }
+    }
+    pub fn monitor(&self, detail: bool, proxy: bool) -> (usize, usize) {
+        let (w, h, square, panorama) = if detail {
+            (3840, 2160, 2880, 4096)
+        } else if proxy {
+            (1280, 720, 864, 1536)
+        } else {
+            (2560, 1440, 2048, 3072)
+        };
+        match self.format {
+            0 => (w, h),
+            1 => (h, w),
+            2 => (square, square),
+            _ => (panorama, panorama / 2),
+        }
+    }
+    pub fn portrait(&mut self) {
+        if self.format != 1 {
+            // Keep the vertical span of a landscape shot when cropping its sides.
+            let ratio = if self.format == 0 {
+                (9f32 / 16.).powi(2)
+            } else {
+                9. / 16.
+            };
+            let convert = |cam: &mut [f32; 4]| {
+                cam[3] = (2. * ((cam[3].to_radians() * 0.5).tan() * ratio).atan())
+                    .to_degrees()
+                    .clamp(35., 145.);
+            };
+            convert(&mut self.camera);
+            for (_, cam) in &mut self.keys {
+                convert(cam)
+            }
+        }
+        self.format = 1;
+        self.size = 1;
+        self.hevc = false;
+        self.quality = 1;
     }
 }
 pub fn wrap(a: f32) -> f32 {
     (a + 180.).rem_euclid(360.) - 180.
 }
 
-pub struct Grade<'a> {
-    pub gain: Vec3,
-    tone: [f32; 5],
-    strength: f32,
-    hue: Vec2,
-    contrast: f32,
-    sat: f32,
-    shadows: f32,
-    highlights: f32,
-    lut: Option<&'a Lut>,
-}
-impl<'a> Grade<'a> {
-    pub fn new(e: &Edit, lut: Option<&'a Lut>) -> Self {
-        let [ev, c, s, w, t, sh, hi] = e.grade;
-        Self {
-            tone: e.tone,
-            strength: e.lut_strength / 100.,
-            hue: Vec2::from_angle(e.tone[4].to_radians()),
-            gain: Vec3::new(1. + w * 0.003, 1. - t * 0.003, 1. - w * 0.003) * 2f32.powf(ev / 2.2),
-            contrast: 1. + c / 100.,
-            sat: 1. + s / 100.,
-            shadows: sh / 100.,
-            highlights: hi / 100.,
-            lut,
-        }
-    }
-    fn apply(&self, p: Vec3) -> Vec3 {
-        let p = self.lut.map_or(p, |l| p.lerp(l.apply(p), self.strength)) * self.gain;
-        let p = (p - 0.45) * self.contrast + 0.45;
-        let l = p.dot(Vec3::new(0.2126, 0.7152, 0.0722)).clamp(0., 1.);
-        let change = l * (1. - l) * ((1. - l) * self.shadows + l * self.highlights);
-        let [black, white, gamma, vibrance, _] = self.tone;
-        let lum = l + change + black * 0.0025 * (1. - l).powi(3) + white * 0.0025 * l.powi(3);
-        let sat = self.sat
-            * (1. + vibrance * 0.01 * (1. - (p.max_element() - p.min_element()).clamp(0., 1.)));
-        let mut chroma = p - l;
-        if self.tone[4] != 0. {
-            let axis = Vec3::splat(0.57735026);
-            chroma = chroma * self.hue.x
-                + axis.cross(chroma) * self.hue.y
-                + axis * axis.dot(chroma) * (1. - self.hue.x);
-        }
-        let result = (chroma * sat + lum).clamp(Vec3::ZERO, Vec3::ONE);
-        if gamma == 0. {
-            result
-        } else {
-            result.powf(2f32.powf(-gamma / 100.))
-        }
-    }
-}
-
-// Two square fisheyes, packed left-to-right in RGB24 (proxy) or RGB48LE (master).
-pub struct Frame {
-    pub data: Vec<u8>,
-    pub side: usize,
-    pub deep: bool,
-}
-impl Frame {
-    pub fn sample<const DEEP: bool>(&self, uv: Vec2, lens: usize) -> Vec3 {
-        let n = self.side;
-        let p = (uv * n as f32 - 0.5).clamp(Vec2::ZERO, Vec2::splat(n as f32 - 1.001));
-        let base = p.x as usize + n * (lens + 2 * p.y as usize);
-        let f = p.fract();
-        let read = |j: usize| {
-            if DEEP {
-                let v = |i: usize| u16::from_le_bytes([self.data[i], self.data[i + 1]]) as f32;
-                Vec3::new(v(6 * j), v(6 * j + 2), v(6 * j + 4)) / 65535.
-            } else {
-                Vec3::new(
-                    self.data[3 * j] as f32,
-                    self.data[3 * j + 1] as f32,
-                    self.data[3 * j + 2] as f32,
-                ) / 255.
-            }
-        };
-        let row = |i| read(i).lerp(read(i + 1), f.x);
-        row(base).lerp(row(base + n * 2), f.y)
-    }
-    pub fn render(
-        &self,
-        rig: &Rig,
-        f: usize,
-        edit: &Edit,
-        lut: Option<&Lut>,
-        dims: (usize, usize),
-    ) -> Vec<u8> {
-        let flow = crate::flow::Flow::new(self, rig, edit.flow && dims.0 > 200);
-        self.with_flow(rig, f, edit, lut, dims, &flow)
-    }
-    pub fn with_flow(
-        &self,
-        rig: &Rig,
-        f: usize,
-        edit: &Edit,
-        lut: Option<&Lut>,
-        dims: (usize, usize),
-        flow: &crate::flow::Flow,
-    ) -> Vec<u8> {
-        let request = Render {
-            frame: self,
-            rig,
-            f,
-            e: edit,
-            lut,
-            dims,
-            flow,
-        };
-        if dims.0 > 200
-            && let Some(out) = crate::gpu::try_render(&request)
-        {
-            return out;
-        }
-        request.cpu()
-    }
-}
-pub struct Render<'a> {
-    pub frame: &'a Frame,
-    pub rig: &'a Rig,
-    pub f: usize,
-    pub e: &'a Edit,
-    pub lut: Option<&'a Lut>,
-    pub dims: (usize, usize),
-    pub flow: &'a crate::flow::Flow,
-}
-impl Render<'_> {
-    pub fn cpu(&self) -> Vec<u8> {
-        if self.frame.deep {
-            self.draw::<true>()
-        } else {
-            self.draw::<false>()
-        }
-    }
-    pub fn rotation(&self) -> Quat {
-        let (rig, f, e) = (self.rig, self.f, self.e);
-        rig.pose(f, e.level) * crate::track::orientation(e.at(f))
-    }
-    fn draw<const DEEP: bool>(&self) -> Vec<u8> {
-        let (rig, f, e, lut, (w, h)) = (self.rig, self.f, self.e, self.lut, self.dims);
-        let fov = e.at(f)[3].to_radians();
-        let rot = Mat3::from_quat(self.rotation());
-        let mats = rig.lenses.each_ref().map(|l| Mat3::from_quat(l.rotation));
-        let grade = Grade::new(e, lut);
-        let zoom = 2. * (fov / 2.).tan() / w as f32;
-        let stride = if DEEP { 6 } else { 4 };
-        let mut buf = vec![0; w * h * stride];
-        let pano = e.format == 3;
-        let meridians: Vec<_> = if pano {
-            (0..w)
-                .map(|x| (((x as f32 + 0.5) / w as f32 - 0.5) * TAU).sin_cos())
-                .collect()
-        } else {
-            vec![]
-        };
-        buf.par_chunks_mut(w * stride)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let v = h as f32 * 0.5 - y as f32 - 0.5;
-                let (z, r) = (v * PI / h as f32).sin_cos();
-                for (x, dst) in row.chunks_exact_mut(stride).enumerate() {
-                    let ray = if pano {
-                        let (s, c) = meridians[x];
-                        Vec3::new(s * r, c * r, z)
-                    } else {
-                        Vec3::new((x as f32 + 0.5 - w as f32 * 0.5) * zoom, 1., v * zoom)
-                    };
-                    let mut pixel = Vec3::ZERO;
-                    let mut weight = 0.;
-                    let body = (rot * ray).normalize();
-                    let (shift, seam) = self.flow.warp(body);
-                    let off = Vec3::Y * shift;
-                    let rays = [body - off, body + off];
-                    for (j, m) in mats.iter().enumerate() {
-                        let dir = *m * rays[j];
-                        let (uv, a) = rig.lenses[j].project(dir.normalize());
-                        let a = if !self.flow.0.is_empty() && body.y.abs() < 0.05 {
-                            let t = (0.5 + (body.y - seam) * if j == 0 { -80. } else { 80. })
-                                .clamp(0., 1.);
-                            t * t * (3. - 2. * t)
-                        } else {
-                            a
-                        };
-                        if a > 0. {
-                            pixel += self.frame.sample::<DEEP>(uv, j) * a;
-                            weight += a
-                        }
-                    }
-                    let rgb = grade.apply(pixel / weight.max(1e-6));
-                    if DEEP {
-                        for (out, c) in dst.as_chunks_mut::<2>().0.iter_mut().zip(rgb.to_array()) {
-                            out.copy_from_slice(&((c * 65535. + 0.5) as u16).to_le_bytes());
-                        }
-                    } else {
-                        dst.copy_from_slice(&[
-                            (rgb.x * 255. + 0.5) as u8,
-                            (rgb.y * 255. + 0.5) as u8,
-                            (rgb.z * 255. + 0.5) as u8,
-                            255,
-                        ])
-                    }
-                }
-            });
-        buf
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::Lut;
+    use glam::Vec3;
     #[test]
     fn shortest_arc_and_hold() {
         let mut e = Edit::new(30);
@@ -532,4 +327,22 @@ fn retime_does_not_overwrite_neighbors() {
     assert_eq!(e.retime(1, 90, 100), 29);
     assert_eq!(e.retime(2, 200, 100), 99);
     e.validate(100).unwrap();
+}
+
+#[test]
+fn portrait_preserves_camera_span_and_legacy_size() {
+    let mut e = Edit::new(240);
+    e.size = 2;
+    assert_eq!(e.dimensions(false), (3840, 2160));
+    assert_eq!(e.monitor(false, false), (2560, 1440));
+    e.toggle_key(12);
+    e.portrait();
+    assert_eq!(e.monitor(false, false), (1440, 2560));
+    assert_eq!(e.dimensions(false), (1080, 1920));
+    assert!((e.at(12)[3] - 41.33).abs() < 0.1);
+    let first = e.clone();
+    e.portrait();
+    assert_eq!(first, e);
+    e.format = 3;
+    assert_eq!(e.monitor(false, false), (3072, 1536));
 }
