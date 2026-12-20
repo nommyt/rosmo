@@ -1,3 +1,4 @@
+mod studio;
 use crate::{
     color::Lut,
     edit::Edit,
@@ -103,6 +104,7 @@ fn worker(rx: Receiver<Request>, tx: Sender<Event>) {
 }
 
 pub struct State {
+    pub studio: studio::Studio,
     pub project: Option<PathBuf>,
     pub projects: bool,
     pub recent: Vec<library::Recent>,
@@ -248,6 +250,7 @@ impl State {
         let headless = cfg!(any(debug_assertions, feature = "tooling"))
             && std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script"));
         let mut s = Self {
+            studio: studio::Studio::new(PathBuf::new(), headless),
             project: None,
             projects: true,
             recent: library::recent(),
@@ -349,6 +352,7 @@ impl State {
         s
     }
     pub fn manage(&mut self) {
+        self.studio.stop();
         self.pause();
         self.flush();
         self.menu = None;
@@ -436,6 +440,11 @@ impl State {
                 Err(e) => self.status = format!("Could not update recent projects · {e}"),
             }
         }
+        let same = self.project.as_ref() == Some(&folder.root);
+        let sequence = same && self.studio.active;
+        if !same {
+            self.studio = studio::Studio::new(folder.root.clone(), self.headless);
+        }
         self.project = Some(folder.root);
         self.projects = false;
         self.project_name = rune::TextEdit::new("");
@@ -458,7 +467,21 @@ impl State {
             .unwrap_or(0);
         self.tab = 0;
         self.focus = false;
-        self.select(index);
+        if self.headless {
+            for i in 0..self.items.len().min(8) {
+                self.request_cover(i);
+            }
+        }
+        if sequence
+            || (!same && rosmo::sequence::Timeline::path(self.project.as_ref().unwrap()).is_file())
+        {
+            // Open the sequence directly. The clip editor starts its own
+            // decoder and filmstrip only when the user switches to it.
+            self.select(self.items.len());
+            self.workspace(true);
+        } else {
+            self.select(index);
+        }
     }
     pub fn request_cover(&mut self, i: usize) {
         let Some(item) = self.items.get_mut(i) else {
@@ -665,6 +688,15 @@ impl State {
                 }
             }
             Event::Done(result) => {
+                if self.studio.active {
+                    self.studio.message = match &result {
+                        Ok(p) => format!(
+                            "Saved {}",
+                            p.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                        Err(e) => format!("{e:#}"),
+                    };
+                }
                 self.job = None;
                 self.status = match result {
                     Ok(path) => format!("Exported {}", path.display()),
@@ -738,7 +770,7 @@ impl State {
             || self.job.is_some()
     }
     pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
-        let mut changed = false;
+        let mut changed = self.studio.poll(tx);
         while let Ok(event) = self.rx.try_recv() {
             self.apply(event);
             changed = true
@@ -1219,6 +1251,17 @@ impl State {
                 return true;
             }
             return false;
+        }
+        if self.studio.active {
+            match &k.key {
+                _ if k.is_command('z') => self.studio.restore(k.mods.shift),
+                Key::Text(t) if t == " " => self.studio.toggle(),
+                Key::Text(t) if t == "s" && !k.mods.cmd => self.studio.split(),
+                Key::Text(t) if t == "m" => self.studio.mute(),
+                Key::Escape => self.workspace(false),
+                _ => return false,
+            }
+            return true;
         }
         if self.clip.is_none() {
             return false;

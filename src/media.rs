@@ -506,7 +506,7 @@ pub fn sheet(c: &Clip, e: &Edit, lut: Option<&Lut>, count: usize, path: &Path) -
         proxy: c.proxy.is_some(),
     })
 }
-fn write_png(path: &Path, w: usize, h: usize, data: &[u8], deep: bool) -> Result<()> {
+pub(crate) fn write_png(path: &Path, w: usize, h: usize, data: &[u8], deep: bool) -> Result<()> {
     let tmp = tempfile::NamedTempFile::new_in(
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -547,27 +547,15 @@ pub fn export(
 ) -> Result<()> {
     encode(c, edit, lut, path, false, progress)
 }
-pub fn encode(
-    c: &Clip,
+pub(crate) fn encoder(
     edit: &Edit,
-    lut: Option<&Lut>,
-    path: &Path,
     preview: bool,
-    mut progress: impl FnMut(usize) -> bool,
-) -> Result<()> {
-    edit.validate(c.frames)?;
-    ensure!(!path.exists(), "Choose a new name. File already exists.");
-    ensure!(edit.lut.is_none() || lut.is_some(), "Selected LUT missing");
-    let temp = tempfile::Builder::new()
-        .suffix(".mp4")
-        .tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+    packed: bool,
+    rate: &str,
+    fps: f64,
+    audio: impl FnOnce(&mut Command) -> Result<bool>,
+) -> Result<Command> {
     let (w, h) = edit.dimensions(preview);
-    let mut dec = if preview {
-        Decoder::playback(c, edit.start)?
-    } else {
-        Decoder::new(c, edit.start, true)?
-    };
-    let packed = crate::gpu::can_encode(&dec.frame, (w, h), edit.hevc, lut);
     let mut enc = ffmpeg();
     if packed {
         enc.args([
@@ -596,11 +584,11 @@ pub fn encode(
         "-video_size",
         &format!("{w}x{h}"),
         "-framerate",
-        &c.rate,
+        rate,
         "-i",
         "pipe:0",
     ]);
-    if crate::audio::mix(&mut enc, c, edit, edit.start, false)? {
+    if audio(&mut enc)? {
         enc.args(["-c:a", "aac", "-b:a", "256k"]);
     }
     enc.args([
@@ -628,7 +616,7 @@ pub fn encode(
             (false, false) => "h264_nvenc",
         };
         let bitrate =
-            (w as f64 * h as f64 * c.fps * [0.16, 0.33, 0.55][quality]).clamp(6e6, 240e6) as u64;
+            (w as f64 * h as f64 * fps * [0.16, 0.33, 0.55][quality]).clamp(6e6, 240e6) as u64;
         enc.args([
             "-c:v",
             name,
@@ -667,6 +655,32 @@ pub fn encode(
     if edit.format != 3 {
         enc.args(["-movflags", "+faststart"]);
     }
+    Ok(enc)
+}
+pub fn encode(
+    c: &Clip,
+    edit: &Edit,
+    lut: Option<&Lut>,
+    path: &Path,
+    preview: bool,
+    mut progress: impl FnMut(usize) -> bool,
+) -> Result<()> {
+    edit.validate(c.frames)?;
+    ensure!(!path.exists(), "Choose a new name. File already exists.");
+    ensure!(edit.lut.is_none() || lut.is_some(), "Selected LUT missing");
+    let temp = tempfile::Builder::new()
+        .suffix(".mp4")
+        .tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+    let (w, h) = edit.dimensions(preview);
+    let mut dec = if preview {
+        Decoder::playback(c, edit.start)?
+    } else {
+        Decoder::new(c, edit.start, true)?
+    };
+    let packed = crate::gpu::can_encode(&dec.frame, (w, h), edit.hevc, lut);
+    let mut enc = encoder(edit, preview, packed, &c.rate, c.fps, |enc| {
+        crate::audio::mix(enc, c, edit, edit.start, false)
+    })?;
     let mut proc = Process(enc.arg(temp.path()).stdin(Stdio::piped()).spawn()?);
     let mut pipe = proc.0.stdin.take().unwrap();
     // At most one rendered frame waits behind the writer. Preserve order
@@ -746,7 +760,7 @@ pub fn encode(
 
 // Add the Spherical Video V2 boxes to FFmpeg's first video sample entry.
 // moov must be last so the media offsets in stco/co64 remain valid.
-fn tag_panorama(mut file: &File) -> Result<()> {
+pub(crate) fn tag_panorama(mut file: &File) -> Result<()> {
     let length = file.metadata()?.len();
     let mut pos = 0u64;
     loop {

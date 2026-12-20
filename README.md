@@ -1,6 +1,6 @@
-# rosmo 0.6
+# rosmo 0.7
 
-A local editor for projects of DJI Osmo 360 recordings and conventional videos. Each clip has its own timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
+A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
 ## Automation
 
@@ -21,7 +21,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.6.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.7.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -30,6 +30,18 @@ Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.6.app`.
 - The folder icon beside the project name reveals it in Finder or the Linux file manager. The circular arrow rescans the directory. An unplugged drive can make a linked clip unavailable. Reconnect and rescan.
 - **Export MP4** and the camera button save directly beside the project’s media, including when the source lives elsewhere. Outputs use `clip-rosmo.mp4` and `clip-<frame>.png`. Collisions add `-2`, `-3` and so on. The scanner skips MP4s with that export suffix. Use Import to include one deliberately.
 - OSV uses calibrated stitching and camera motion. Single-stream 2:1 MP4 and MOV are treated as stitched 360° video. All other single-stream shapes use a flat 100° camera view. Zooming out or turning past a flat image exposes black borders. These clips have no OSV lens or IMU correction. Keep flat originals in their intended orientation and check the framing before export.
+
+## Make a multi-clip sequence
+
+Open a folder, then choose **Sequence** or drag a Media tile down to the timeline. Each project has one sequence saved in `.rosmo/timeline.json`. Opening a project with a sequence restores it.
+
+1. In **Clip editor**, set the framing, tracking, grade and trim. In **Sequence**, click a Media tile to append a snapshot or drag it to an insertion point. You can use the same recording several times. Later source edits stay separate. To replace a snapshot, remove that segment and add it again.
+2. Drag a clip’s center to change its position. Drag either edge to trim. The inspector also moves each source boundary one frame at a time. The out frame is exclusive. Move the playhead on the ruler, then press **S** to split the selected clip. Zoom with + and − and drag the bottom bar to pan. Undo and redo are available during the editing session.
+3. Select the outgoing clip to choose **Cut**, **Fade** (cross-dissolve), **Wipe** or **Dip** (through black). Adjust overlap in frames. The music continues across joins and camera sound crossfades. Each overlap shortens the sequence. Leave at least one frame between a clip’s incoming and outgoing overlaps.
+4. In **Music**, add a track at the playhead. Drag the purple block to move it, trim its ends, and adjust gain and fades. This is one soundtrack for the whole sequence. Per-source external music stays in the clip editor. The **Clip** tab controls camera audio for each segment. **Space** plays or pauses, **M** toggles monitoring.
+5. Pick the canvas, resolution, codec, encoder and quality in **Output**. **Export sequence** creates one numbered MP4 in the project directory. The first clip sets the frame rate. Other source rates are sampled at that rate, with no speed change. The 1440p landscape monitor and full-resolution export use the same frame map. Export renders directly from the originals and encodes the result once. It requires the original videos, LUTs and music to remain accessible.
+
+**Reload** reads changes saved by an agent. Concurrent saves check the timeline revision. An export uses the sequence as it was when the job started. See [the CLI guide](AGENT_GUIDE.md) for batch edits and background jobs.
 
 ## Preview controls
 
@@ -143,6 +155,6 @@ The additional track_lift test uses two specific selections in the original 0055
 
 ## Scope of this build
 
-The reference camera recorded two 3000 × 3000 HEVC streams at 29.97 fps. Other camera models and firmware layouts may differ. The implementation uses factory lens parameters and per-frame attitude. Optical flow matches the two lenses along epipolar lines in the overlap, aggregates costs in both directions around the seam and refines the displacement near the minimum before warping each lens toward the midpoint. A moving seam favors areas where the lenses agree, with a narrow blend to reduce double edges. Consecutive frames share motion-compensated seam history. Seeking resets this history, so an isolated frame may differ slightly from continuous playback. Watch for residual ghosting, shimmer, exposure differences and distorted close objects. Proxy resolution can affect flow, so check HQ or a short export. Playback can skip preview frames and audio monitoring can lag. VideoToolbox decoding is enabled for the original on macOS. Large exports can require substantial RAM. Multi-clip sequences, multiple music lanes, semantic object detection and HDR mastering are outside this build.
+The reference camera recorded two 3000 × 3000 HEVC streams at 29.97 fps. Other camera models and firmware layouts may differ. The implementation uses factory lens parameters and per-frame attitude. Optical flow matches the two lenses along epipolar lines in the overlap, aggregates costs in both directions around the seam and refines the displacement near the minimum before warping each lens toward the midpoint. A moving seam favors areas where the lenses agree, with a narrow blend to reduce double edges. Consecutive frames share motion-compensated seam history. Seeking resets this history, so an isolated frame may differ slightly from continuous playback. Watch for residual ghosting, shimmer, exposure differences and distorted close objects. Proxy resolution can affect flow, so check HQ or a short export. Playback can skip preview frames and audio monitoring can lag. VideoToolbox decoding is enabled for the original on macOS. Large exports can require substantial RAM. Multiple music lanes, semantic object detection and HDR mastering are outside this build.
 
 See THIRD_PARTY.md for the field mapping reference, licenses and credits.

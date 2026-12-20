@@ -1,4 +1,5 @@
-//! Machine interface. One JSON response on stdout, diagnostics on stderr.
+use rosmo::sequence::{Change, Segment, Timeline};
+// Machine interface. One JSON response on stdout, diagnostics on stderr.
 use anyhow::{Context, Result, bail, ensure};
 use rosmo::{
     edit::Edit,
@@ -24,8 +25,10 @@ fn schema() -> Value {
             "init INPUT.OSV PROJECT","inspect PROJECT","summary PROJECT [FRAME]","validate PROJECT","edit PROJECT PATCH.json|-",
             "track PROJECT REVISION SEED LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]",
             "sheet PROJECT OUTPUT.png [COUNT]","still PROJECT FRAME OUTPUT.png","export PROJECT OUTPUT.mp4 [--background JOB_DIRECTORY]",
-            "status JOB_DIRECTORY","cancel JOB_DIRECTORY"
+            "status JOB_DIRECTORY","cancel JOB_DIRECTORY",
+            "timeline DIRECTORY [show|inspect]","timeline DIRECTORY edit PATCH.json|-","timeline DIRECTORY still FRAME OUTPUT.png","timeline DIRECTORY export [OUTPUT.mp4] [--background JOB_DIRECTORY]"
         ],
+        "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","remove index","transition index kind frames","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":["cut","dissolve","wipe","dip"],"units":"Zero-based. Trim and split use source frames. Transition after index uses output frames. Music times in seconds, volume in percent."},
         "patch_example":{"revision":0,"preset":"reels","set":{"start":0,"end":60,"color":{"profile":1,"mix":65},"hardware":true},"keyframe":{"frame":0,"camera":[0,0,0,48]}},
         "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt] on active track","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
         "edit":Edit::new(120),"units":{"start":"inclusive frame","end":"exclusive frame","camera":["yaw degrees","pitch degrees","roll degrees","horizontal field of view degrees"],"track":"normalized XY corners in the uncropped monitor","audio":"seconds","file_paths":"resolved from current working directory"},
@@ -58,22 +61,43 @@ fn mutate(path: &Path, op: impl FnOnce(&mut Project) -> Result<()>) -> Result<Va
     Ok(summary(&p))
 }
 fn render(p: &Project, output: &Path, job: Option<&Path>) -> Result<Value> {
-    let total = p.edit.end - p.edit.start;
+    run_export(
+        p.revision,
+        p.edit.end - p.edit.start,
+        output,
+        job,
+        |progress| {
+            media::export(
+                p.clip()?.as_ref(),
+                &p.edit,
+                p.lut()?.as_deref(),
+                output,
+                progress,
+            )
+        },
+    )
+}
+fn run_export(
+    revision: u64,
+    total: usize,
+    output: &Path,
+    job: Option<&Path>,
+    export: impl FnOnce(&mut dyn FnMut(usize) -> bool) -> Result<()>,
+) -> Result<Value> {
     let started = Instant::now();
     let status = |state: &str, n: usize, err: Option<String>| -> Result<Value> {
-        let v = json!({"state":state,"revision":p.revision,"output":output,"completed":n,"total":total,"elapsed":started.elapsed().as_secs_f64(),"error":err});
+        let v = json!({"state":state,"revision":revision,"output":output,"completed":n,"total":total,"elapsed":started.elapsed().as_secs_f64(),"error":err});
         if let Some(j) = job {
             project::write(&j.join("status.json"), &v, true)?;
         }
         Ok(v)
     };
     let mut n = 0;
-    let mut run = || -> Result<()> {
+    let run = || -> Result<()> {
         status("running", 0, None)?;
-        let c = p.clip()?;
-        let lut = p.lut()?;
+
         let mut last = Instant::now();
-        media::export(&c, &p.edit, lut.as_deref(), output, |i| {
+        export(&mut |i| {
             n = i;
             if let Some(dir) = job {
                 if dir.join("cancel").exists() {
@@ -107,6 +131,23 @@ fn render(p: &Project, output: &Path, job: Option<&Path>) -> Result<Value> {
 }
 fn spawn(path: &Path, out: &Path, job: &Path) -> Result<Value> {
     let p = Project::open(path)?;
+    queue(
+        &p,
+        p.revision,
+        p.edit.end - p.edit.start,
+        out,
+        job,
+        "_worker",
+    )
+}
+fn queue(
+    p: &impl serde::Serialize,
+    revision: u64,
+    total: usize,
+    out: &Path,
+    job: &Path,
+    worker: &str,
+) -> Result<Value> {
     let out = std::path::absolute(out)?;
     ensure!(
         !out.exists() && out.parent().is_some_and(Path::is_dir),
@@ -115,13 +156,13 @@ fn spawn(path: &Path, out: &Path, job: &Path) -> Result<Value> {
     fs::create_dir(job).context("Choose a new job directory")?;
     let dir = job.canonicalize()?;
     project::write(&dir.join("project.json"), &p, false)?;
-    let state = json!({"state":"queued","job":dir,"output":out,"revision":p.revision,"completed":0,"total":p.edit.end-p.edit.start});
+    let state = json!({"state":"queued","job":dir,"output":out,"revision":revision,"completed":0,"total":total});
     project::write(&dir.join("status.json"), &state, false)?;
     let mut cmd = Command::new(std::env::current_exe()?);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let child = cmd
-        .args(["agent", "_worker"])
+        .args(["agent", worker])
         .arg(&dir)
         .arg(&out)
         .stdin(Stdio::null())
@@ -142,6 +183,14 @@ pub fn run(a: &[String]) -> Result<Value> {
     let p = |i: usize| Path::new(&a[i]);
     match (a.first().map(String::as_str), a.len()) {
         (None, _) | (Some("schema" | "--help"), 1) => Ok(schema()),
+        (Some("timeline"), 2..) => timeline(p(1), &a[2..]),
+        (Some("_sequence"), 3) => {
+            let t: Timeline = project::read(&p(1).join("project.json"))?;
+            t.validate()?;
+            run_export(t.revision, t.total(), p(2), Some(p(1)), |progress| {
+                t.export(p(2), progress)
+            })
+        }
         (Some("recent"), 1) => Ok(serde_json::to_value(library::recent())?),
         (Some("new"), 2) | (Some("folder"), 2..) => {
             let folder = if a[0] == "new" {
@@ -280,4 +329,121 @@ pub fn run(a: &[String]) -> Result<Value> {
         }
         _ => bail!("Unknown command or argument count. See rosmo agent schema"),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    revision: u64,
+    ops: Vec<Value>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Add {
+    source: Option<PathBuf>,
+    project: Option<PathBuf>,
+    index: Option<usize>,
+    start: Option<usize>,
+    end: Option<usize>,
+}
+
+pub(crate) fn segment(c: &media::Clip, e: Edit) -> Segment {
+    Segment {
+        source: c.path.clone(),
+        fps: c.fps,
+        frames: c.frames,
+        start: e.start,
+        end: e.end,
+        has_audio: c.has_audio,
+        volume: if c.has_audio && e.audio {
+            e.sound.original.min(200.)
+        } else {
+            0.
+        },
+        edit: e.into(),
+        join: Default::default(),
+    }
+}
+fn timeline(root: &Path, args: &[String]) -> Result<Value> {
+    let root = root.canonicalize()?;
+    let mut t = Timeline::open(&root)?;
+    let parts: Vec<_> = args.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        [] | ["show"] => {}
+        ["inspect"] => return Ok(serde_json::to_value(t)?),
+        ["edit", path] => {
+            let batch: Batch = if *path == "-" {
+                serde_json::from_reader(std::io::stdin().take(8_000_000))?
+            } else {
+                project::read(Path::new(path))?
+            };
+            ensure!(t.revision == batch.revision, "Timeline revision mismatch");
+            ensure!(!batch.ops.is_empty(), "No timeline operations");
+            let folder = Folder::open(&root, &[])?;
+            for mut op in batch.ops {
+                if op["op"] == "add" {
+                    op.as_object_mut().unwrap().remove("op");
+                    let a: Add = serde_json::from_value(op)?;
+                    let (c, e) = match (a.source, a.project) {
+                        (Some(path), None) => {
+                            let source = root.join(path).canonicalize()?;
+                            ensure!(
+                                folder.videos.contains(&source),
+                                "Add the source to the project folder first"
+                            );
+                            let c = media::Clip::load(&source)?;
+                            let e = crate::state::read_edit(Some(&root), &source, c.frames)?;
+                            (c, e)
+                        }
+                        (None, Some(path)) => {
+                            let doc = Project::open(&path)?;
+                            ensure!(
+                                folder.videos.contains(&doc.source),
+                                "Link the project source first"
+                            );
+                            (doc.clip()?, doc.edit)
+                        }
+                        _ => bail!("Provide either source or project"),
+                    };
+                    let mut cut = segment(&c, e);
+                    cut.start = a.start.unwrap_or(cut.start);
+                    cut.end = a.end.unwrap_or(cut.end);
+                    t.insert(a.index.unwrap_or(t.clips.len()), cut)?;
+                } else {
+                    let change: Change = serde_json::from_value(op)?;
+                    t.change(change)?;
+                }
+            }
+            t.save(&root)?;
+        }
+        ["still", frame, out] => {
+            t.still(frame.parse()?, Path::new(out))?;
+            return Ok(json!({"output":out,"revision":t.revision}));
+        }
+        ["export", rest @ ..] => {
+            ensure!(t.total() > 0, "Empty timeline");
+            let (out, job) = match rest {
+                [] => (None, None),
+                [out] if *out != "--background" => (Some(*out), None),
+                ["--background", dir] => (None, Some(*dir)),
+                [out, "--background", dir] => (Some(*out), Some(*dir)),
+                _ => bail!("Expected export [OUTPUT.mp4] [--background JOB_DIRECTORY]"),
+            };
+            let out = match out {
+                Some(p) => PathBuf::from(p),
+                None => Folder::output(&root, Path::new("Timeline"), None)?,
+            };
+            if let Some(j) = job {
+                return queue(&t, t.revision, t.total(), &out, Path::new(j), "_sequence");
+            }
+            return run_export(t.revision, t.total(), &out, None, |progress| {
+                t.export(&out, progress)
+            });
+        }
+        _ => bail!("See rosmo agent schema for timeline operations"),
+    }
+    let clips:Vec<_>=t.clips.iter().zip(t.spans()).enumerate().map(|(index,(c,s))|json!({"index":index,"source":c.source,"fps":c.fps,"trim":[c.start,c.end],"range":[s.start,s.end],"transition":c.join,"has_audio":c.has_audio,"volume":c.volume})).collect();
+    Ok(
+        json!({"revision":t.revision,"frames":t.total(),"fps":t.fps,"duration":t.total() as f64/t.fps,"clips":clips,"music":t.music,"output":t.output,"dimensions":t.output.edit().dimensions(false)}),
+    )
 }

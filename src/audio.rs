@@ -118,6 +118,9 @@ pub fn monitor(c: &Clip, e: &Edit, f: usize) -> Result<Vec<Process>> {
     if !mix(&mut cmd, c, e, f, true)? {
         return Ok(vec![]);
     }
+    play(cmd)
+}
+pub(crate) fn play(mut cmd: Command) -> Result<Vec<Process>> {
     let mut audio = Process(
         cmd.args(["-f", "s16le", "pipe:1"])
             .stdout(Stdio::piped())

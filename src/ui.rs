@@ -1,3 +1,4 @@
+mod sequence;
 use crate::{
     color::DJI_LUT,
     edit::{Edit, wrap},
@@ -489,10 +490,26 @@ fn header(s: &State) -> El {
                 .child(label("Projects", 13., 500., LIGHT))
                 .on_press(State::manage),
         )
+        .child(btn(
+            "workspace",
+            if s.studio.active {
+                "Clip editor"
+            } else {
+                "Sequence"
+            },
+            |s| s.workspace(!s.studio.active),
+        ))
         .child(spacer());
-    if let Some(clip) = &s.clip {
+    if s.studio.active {
+        bar = bar
+            .child(label("Timeline", 14., 600., MINT))
+            .child(spacer())
+            .child(btn("seq-reload", "Reload", |s| s.studio.reload()))
+            .child(tool("seq-undo", "Undo", &UNDO, |s| s.studio.restore(false)))
+            .child(tool("seq-redo", "Redo", &REDO, |s| s.studio.restore(true)));
+    } else if let Some(clip) = &s.clip {
         bar =
-            bar.child(label(project_title(&clip.path, 32), 13., 550., LIGHT))
+            bar.child(label(project_title(&clip.path, 22), 13., 550., LIGHT))
                 .child(spacer())
                 .child(
                     tool("undo", "Undo", &UNDO, |s| s.restore(false))
@@ -537,6 +554,8 @@ fn header(s: &State) -> El {
                     j.cancel.store(true, Ordering::Relaxed)
                 }
             }));
+    } else if s.studio.active {
+        bar = bar.child(primary("seq-export", "Export sequence").on_press(State::sequence_export));
     } else if s.clip.is_some() {
         bar = bar.child(primary("export", "Export").on_press(|s: &mut State| {
             s.pause();
@@ -546,7 +565,7 @@ fn header(s: &State) -> El {
     bar
 }
 
-fn library(s: &State, h: f32) -> El {
+fn library(s: &State, h: f32, w: f32, height: f32) -> El {
     let mut list = col()
         .key("library")
         .w(LEFT)
@@ -555,7 +574,15 @@ fn library(s: &State, h: f32) -> El {
         .gap(5.)
         .scroll(ScrollSpec::default());
     for (i, item) in s.items.iter().enumerate() {
-        let selected = Some(i) == s.selected;
+        let selected = if s.studio.active {
+            s.studio
+                .doc
+                .clips
+                .get(s.studio.index)
+                .is_some_and(|c| c.source == item.path)
+        } else {
+            Some(i) == s.selected
+        };
         let stem = item.path.file_stem().unwrap().to_string_lossy();
         let parts: Vec<_> = stem.split('_').collect();
         let (title, desc) = if parts.len() >= 3 && parts[1].len() == 14 && parts[1].is_ascii() {
@@ -613,7 +640,9 @@ fn library(s: &State, h: f32) -> El {
                             DIM,
                         )),
                 )
-                .on_press(move |s: &mut State| s.select(i)),
+                .on_drag(move |s: &mut State, d: &mut Drag, _| {
+                    sequence::library_drag(s, d, i, w, height)
+                }),
         );
     }
     col()
@@ -1481,7 +1510,13 @@ fn btn_music(replace: bool) -> El {
                 ..Default::default()
             },
             |s: &mut State, result, _| match result {
-                Ok(Some(path)) => s.music(path),
+                Ok(Some(path)) => {
+                    if s.studio.active {
+                        s.studio.music(path)
+                    } else {
+                        s.music(path)
+                    }
+                }
                 Err(e) => s.status = e.to_string(),
                 _ => {}
             },
@@ -2360,12 +2395,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.projects {
         return projects(s, w, h);
     }
-    let panel = if s.clip.is_some() && s.focus && s.edit.format == 1 {
+    let multi = s.studio.active;
+    let panel = if multi {
+        h - 62. - sequence::HEIGHT
+    } else if s.clip.is_some() && s.focus && s.edit.format == 1 {
         h - 146.
     } else {
         h - 284. - track_height(s)
     };
-    let main = col()
+    let mut main = col()
         .size(w, h)
         .fill(c(BG))
         .child(header(s))
@@ -2373,13 +2411,36 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(
             row()
                 .size(w, panel)
-                .child(library(s, panel))
-                .child(monitor(s, w - LEFT - RIGHT, panel))
-                .child(inspector(s, panel)),
+                .child(library(s, panel, w, h))
+                .child(if multi {
+                    sequence::monitor(s, w - LEFT - RIGHT, panel)
+                } else {
+                    monitor(s, w - LEFT - RIGHT, panel)
+                })
+                .child(if multi {
+                    sequence::inspector(s, panel)
+                } else {
+                    inspector(s, panel)
+                }),
         )
         .child(line())
-        .child(timeline(s, w))
+        .child(if multi {
+            sequence::timeline(s, w)
+        } else {
+            timeline(s, w)
+        })
         .on_drop_files(|s: &mut State, files, _| s.import(files));
+    if let Some((x, title)) = &s.studio.ghost {
+        main = main.child(
+            row()
+                .absolute((x - 67.).clamp(2., w - 138.), h - 195.)
+                .size(134., 28.)
+                .radius(6.)
+                .center()
+                .fill(c(MINT))
+                .child(label(title, 12., 650., INK)),
+        );
+    }
     let Some((x, y, f)) = s.menu else { return main };
     let action = |key: &str, title: &str, run: fn(&mut State, usize)| {
         base(key, title)

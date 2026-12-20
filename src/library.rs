@@ -85,6 +85,11 @@ impl Folder {
         let mut seen = HashSet::new();
         for file in fs::read_dir(&root)? {
             let p = file?.path();
+            if p.file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+            {
+                continue;
+            }
             if video(&p) && !exported(&p) && p.is_file() {
                 let p = p.canonicalize()?;
                 if seen.insert(p.clone()) {
@@ -190,6 +195,7 @@ mod tests {
             &local,
             &external,
             &a.root.join("clip.LRF"),
+            &a.root.join(".tmp-encoder.mp4"),
             &a.root.join("a.MOV"),
             &a.root.join("360.mp4"),
         ] {

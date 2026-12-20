@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.6
+# Headless editing with rosmo 0.7
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -15,6 +15,43 @@ rosmo agent export "$dir/review.rosmo" "$dir/camera-rosmo.mp4"
 ```
 
 To start with existing footage, use its directory directly and skip `new`. With no additional paths, `folder` only scans. Each clip has a source path, an edited flag for folder-local edits and a suggested unused output path. Use that returned path for export. Pass one or more extra files to link them. `cut` snapshots the saved GUI edit into a fresh, revisioned document. `init` starts a clean edit. Editing a document leaves the GUI cut alone until you load it. Avoid concurrent changes to a folder’s media links. CLI export still accepts an explicit destination for automation.
+
+## Build a sequence
+
+Each project directory has one saved sequence. Use `rosmo agent timeline DIR` to read its revision, clip indices, source trims, timeline ranges, joins, audio, output dimensions and duration. A new sequence starts at revision 0. Use `inspect` after DIR for full edit snapshots.
+
+This example assumes a fresh project with two linked or local videos of at least 180 and 240 frames and a music file longer than 12 seconds. Replace the paths with yours.
+
+```sh
+dir="$HOME/Documents/Rosmo/Winter edits"
+rosmo agent timeline "$dir" edit - <<'JSON'
+{
+  "revision": 0,
+  "ops": [
+    {"op":"add","source":"first.OSV","start":0,"end":180},
+    {"op":"add","source":"second.OSV","start":60,"end":240},
+    {"op":"split","index":0,"frame":90},
+    {"op":"move","index":2,"to":1},
+    {"op":"trim","index":2,"start":100,"end":172},
+    {"op":"transition","index":0,"kind":"dissolve","frames":12},
+    {"op":"transition","index":1,"kind":"wipe","frames":8},
+    {"op":"volume","index":1,"volume":35},
+    {"op":"music","path":"song.wav","start":0,"offset":1,"duration":10,"volume":55,"fade_in":0.4,"fade_out":1},
+    {"op":"output","format":1,"size":1,"hevc":false,"hardware":false,"quality":1}
+  ]
+}
+JSON
+rosmo agent timeline "$dir" still 84 join.png
+rosmo agent timeline "$dir" export --background winter-job
+rosmo agent status winter-job
+```
+
+- `edit` accepts a JSON file or stdin. Operations run in order on a working copy. An invalid edit or stale revision leaves the saved sequence unchanged. A successful batch advances the revision once. Each index refers to the result of all preceding operations.
+- `add` uses a filename relative to the project directory or the absolute source returned by `agent folder`. Provide `project` instead of `source` to use an explicit .rosmo document. Its video must belong to the folder project. Optionally pass an insertion `index` and source trim. Edit settings, keyframes, LUT references and tracking are snapshotted. The first clip chooses the frame rate. Set output after inserting it.
+- Source `start` is inclusive and `end` exclusive. A split uses an absolute source frame inside the trim. A move uses the final zero-based destination index. `{"op":"remove","index":1}` removes a segment. Transitions stay at their positions during a move.
+- A transition follows the specified index. Use `cut` with zero frames, or `dissolve`, `wipe`, `dip` with positive output frames. Timeline `range` includes overlaps. Stills take a timeline frame. A clip needs at least one non-overlapping frame.
+- Music times are in seconds. Gain is a percentage from 0 through 200. `music` replaces the sequence soundtrack. Omit duration to use the remaining audio, or send `{"op":"clear_music"}` to remove it. `volume` sets camera gain per clip. The output fields follow the single-clip schema. Explicit document, music and destination paths resolve from the current working directory.
+- `export [OUTPUT.mp4] [--background NEW_JOB_DIRECTORY]` defaults to a fresh `Timeline-rosmo.mp4` in the project folder. A detached render uses an immutable snapshot and supports the same status and cancel commands as a single-clip job. Use a new job directory on every run.
 
 ## Make and review a portrait cut
 
