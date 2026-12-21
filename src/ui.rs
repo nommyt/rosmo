@@ -742,6 +742,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
         27 => s.edit.color.low,
         28 => s.edit.color.high,
         29..=31 => s.edit.color.bands[s.band][i - 29],
+        32 => s.edit.curvature * 100.,
         24 => s.edit.tracking.as_ref().map_or(65., |t| t.smooth),
         _ => unreachable!(),
     };
@@ -750,7 +751,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
     let value = match i {
         0..=3 | 15 | 29 => format!("{v:.1}°"),
         4 => format!("{v:+.2} EV"),
-        16..=18 | 24..=26 => format!("{v:.0}%"),
+        16..=18 | 24..=26 | 32 => format!("{v:.0}%"),
         19..=23 => format!("{v:.2} s"),
         _ => format!("{v:+.0}"),
     };
@@ -788,6 +789,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
             27 => s.edit.color.low = v,
             28 => s.edit.color.high = v,
             29..=31 => s.edit.color.bands[s.band][i - 29] = v,
+            32 => s.edit.curvature = v / 100.,
             24 => {
                 if let Some(t) = &mut s.edit.tracking {
                     t.smooth = v;
@@ -939,6 +941,34 @@ fn reframe(s: &State) -> El {
                 |s, i| s.guides = i,
             ))
             .child(label("Approximate · Preview only", 11., 450., DIM));
+    }
+    if s.edit.format != 3 && s.clip.as_ref().is_some_and(|c| c.rig.projection <= 0.) {
+        let mut lens = row()
+            .center_y()
+            .gap(4.)
+            .child(heading("Lens"))
+            .child(spacer());
+        if s.edit.keys.is_empty() && s.edit.tracking.is_none() {
+            lens = lens.child(btn("pov", "Rider POV", |s| {
+                s.apply_pov(rosmo::edit::Edit::pov)
+            }));
+            if s.clip.as_ref().is_some_and(|c| c.rig.projection == 0.) {
+                lens = lens.child(btn("board", "Auto tilt", |s| s.follow_board()));
+            }
+        }
+        p = p.child(line()).child(lens);
+        if s.edit.keys.is_empty()
+            && s.edit.tracking.is_none()
+            && s.clip.as_ref().is_some_and(|c| c.rig.projection == 0.)
+        {
+            p = p.child(label(
+                "16:9 POV · Auto tilt follows a dark board on snow",
+                11.,
+                450.,
+                DIM,
+            ));
+        }
+        p = p.child(slider(s, "Wide-angle curvature", 32, 0., 100.));
     }
     if s.clip.as_ref().is_some_and(|c| c.rig.projection == 0.) {
         p = p
@@ -1144,7 +1174,7 @@ fn reframe(s: &State) -> El {
         ("Pan", -180., 180.),
         ("Tilt", -90., 90.),
         ("Roll", -180., 180.),
-        ("Field of view", 35., 145.),
+        ("Field of view", 35., 175.),
     ]
     .into_iter()
     .enumerate()
@@ -2216,16 +2246,13 @@ fn timeline(s: &State, w: f32) -> El {
         .absolute(0., 26.)
         .fill(c(BG))
         .clip_rounded(5.);
-    let tile = frames as f32 / span as f32 * width / s.strip.len() as f32;
+    let tile = width / s.strip.len().max(1) as f32;
     for (i, pic) in s.strip.iter().enumerate() {
-        let x = at(0) + tile * i as f32;
-        if x + tile > 0. && x < width {
-            film = film.child(
-                el().size(tile, 46.)
-                    .absolute(x, 0.)
-                    .pixels_fit(pic, SurfaceFit::Fill),
-            )
-        }
+        film = film.child(
+            el().size(tile, 46.)
+                .absolute(tile * i as f32, 0.)
+                .pixels_fit(pic, SurfaceFit::Fill),
+        )
     }
     track = track.child(film);
     let (x1, x2) = (at(e.start).max(0.).min(width), at(e.end).max(0.).min(width));
@@ -2262,12 +2289,21 @@ fn timeline(s: &State, w: f32) -> El {
     if e.keys.is_empty() {
         track = track.child(label("K   Add camera keyframe", 11., 500., DIM).absolute(9., 79.))
     }
-    for (f, _) in &e.keys {
+    for (i, (f, _)) in e.keys.iter().enumerate() {
         if (left..right).contains(f) {
             let x = at(*f);
+            let prev = i
+                .checked_sub(1)
+                .map_or(f32::INFINITY, |j| x - at(e.keys[j].0));
+            let next = e.keys.get(i + 1).map_or(f32::INFINITY, |k| at(k.0) - x);
+            let size = if *f == s.frame {
+                18.
+            } else {
+                prev.min(next).clamp(6., 18.)
+            };
             track = track.child(
-                icon(&KEY, 18.)
-                    .absolute(x - 9., 77.)
+                icon(&KEY, size)
+                    .absolute(x - size * 0.5, 86. - size * 0.5)
                     .color(c(if *f == s.frame { LIGHT } else { MINT })),
             )
         }

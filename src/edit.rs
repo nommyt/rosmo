@@ -8,6 +8,9 @@ pub struct Edit {
     pub color: crate::color::Color,
     #[serde(default = "yes")]
     pub flow: bool,
+    /// Unified camera model. Zero is rectilinear, one is stereographic.
+    #[serde(default)]
+    pub curvature: f32,
     #[serde(default)]
     pub easing: u8,
     #[serde(default)]
@@ -74,6 +77,7 @@ impl Edit {
     pub fn new(frames: usize) -> Self {
         Self {
             flow: true,
+            curvature: 0.,
             easing: 0,
             blur: 0,
             color: crate::color::Color::neutral(1),
@@ -100,6 +104,7 @@ impl Edit {
         ensure!(
             self.start < self.end
                 && self.end <= frames
+                && (0.0..=1.).contains(&self.curvature)
                 && self.easing <= 4
                 && self.blur <= 3
                 && self.level <= 2
@@ -277,6 +282,33 @@ impl Edit {
             _ => (panorama, panorama / 2),
         }
     }
+    /// Width from center to edge of the virtual camera plane. Keeping
+    /// the angular field fixed lets a lens change preserve framing.
+    pub(crate) fn radius(&self, fov: f32) -> f32 {
+        let a = fov.to_radians() * 0.5;
+        if self.curvature == 0. {
+            a.tan()
+        } else {
+            a.sin() / (a.cos() + self.curvature)
+        }
+    }
+    pub(crate) fn ray(&self, x: f32, z: f32) -> glam::Vec3 {
+        let k = self.curvature;
+        if k == 0. {
+            return glam::Vec3::new(x, 1., z);
+        }
+        // Intersect the ray from (0,-k,0) through the lens plane with
+        // the unit sphere. Keep in sync with pixel() in stitch.wgsl.
+        let r2 = x * x + z * z;
+        let d = (k + (1. + (1. - k * k) * r2).sqrt()) / (1. + r2);
+        glam::Vec3::new(x * d, d - k, z * d)
+    }
+    pub fn pov(&mut self) {
+        self.format = 0;
+        self.level = 1;
+        self.curvature = 0.92;
+        self.camera = [0., -47., 0., 172.];
+    }
     pub fn portrait(&mut self) {
         if self.format != 1 {
             // Keep the vertical span of a landscape shot when cropping its sides.
@@ -285,10 +317,13 @@ impl Edit {
             } else {
                 9. / 16.
             };
+            let curvature = self.curvature;
             let convert = |cam: &mut [f32; 4]| {
-                cam[3] = (2. * ((cam[3].to_radians() * 0.5).tan() * ratio).atan())
+                let half = cam[3].to_radians() * 0.5;
+                let a = (half.sin() / (half.cos() + curvature) * ratio).atan();
+                cam[3] = (2. * (a + (curvature * a.sin()).asin()))
                     .to_degrees()
-                    .clamp(35., 145.);
+                    .clamp(35., 175.);
             };
             convert(&mut self.camera);
             for (_, cam) in &mut self.keys {
@@ -374,4 +409,30 @@ fn eased_angles_cross_the_seam() {
     }
     e.blur = 4;
     assert!(e.validate(11).is_err());
+}
+
+#[test]
+fn lens_round_trip_and_legacy_documents() {
+    let mut legacy = serde_json::to_value(Edit::new(150)).unwrap();
+    legacy.as_object_mut().unwrap().remove("curvature");
+    let mut e: Edit = serde_json::from_value(legacy).unwrap();
+    assert_eq!(e.curvature, 0.);
+    for k in [0., 0.35, 0.92, 1.] {
+        e.curvature = k;
+        for angle in [35., 100., 172., 175.] {
+            let x = e.radius(angle);
+            let ray = e.ray(x, 0.).normalize();
+            assert!((ray.x.atan2(ray.y).to_degrees() * 2. - angle).abs() < 0.001);
+            let ray = e.ray(x, -0.2).normalize();
+            assert!((ray.x / (ray.y + k) - x).abs() < 0.001);
+        }
+    }
+    e.pov();
+    let half = e.radius(e.camera[3]) * 9. / 16.;
+    e.portrait();
+    assert!((e.radius(e.camera[3]) * 16. / 9. - half).abs() < 0.001);
+    for k in [-0.1, 1.1, f32::NAN] {
+        e.curvature = k;
+        assert!(e.validate(150).is_err());
+    }
 }

@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.8
+# Headless editing with rosmo 0.9
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -15,6 +15,32 @@ rosmo agent export "$dir/review.rosmo" "$dir/camera-rosmo.mp4"
 ```
 
 To start with existing footage, use its directory directly and skip `new`. With no additional paths, `folder` only scans. Each clip has a source path, an edited flag for folder-local edits and a suggested unused output path. Use that returned path for export. Pass one or more extra files to link them. `cut` snapshots the saved GUI edit into a fresh, revisioned document. `init` starts a clean edit. Editing a document leaves the GUI cut alone until you load it. Avoid concurrent changes to a folder’s media links. CLI export still accepts an explicit destination for automation.
+
+## Frame a snowboard run
+
+Choose a trim on a forward-mounted dual-lens recording. These example source frames require at least 8545 frames. Use a fresh folder with the source linked. The preset alone works for a fixed tilt. Skip the board command for that workflow.
+
+```sh
+dir="$HOME/Documents/Rosmo/Winter edits"
+ride="$dir/ride.rosmo"
+rosmo agent init "/path/to/camera.OSV" "$ride"
+rosmo agent edit "$ride" - <<'JSON'
+{"revision":0,"preset":"pov","set":{"start":7912,"end":8545,"size":2,"hevc":true}}
+JSON
+rosmo agent board "$ride" 1 0.71
+rosmo agent summary "$ride" 8000
+rosmo agent sheet "$ride" "$dir/review.png" 16
+rosmo agent apply-cut "$dir" "$ride"
+rosmo agent timeline "$dir" edit - <<JSON
+{"revision":0,"ops":[{"op":"add","project":"$ride"},{"op":"output","size":2,"hevc":true}]}
+JSON
+rosmo agent timeline "$dir" export --background "$dir/job-1"
+rosmo agent status "$dir/job-1"
+```
+
+`board PROJECT REVISION [TARGET_Y]` applies the POV preset, then writes linear pitch keys into the trim. The target is a fraction of image height from the top, 0.60 through 0.80, default 0.71. This is a local contrast detector for dark boards on snow. It needs no model. Review the result, especially through occlusions. Existing keys or tracking prevent either POV action. Errors leave the document unchanged. The forward angle is relative to the stabilized camera, so the mounting direction matters. Use `set.curvature` from 0 (rectilinear) to 1 (stereographic) for custom lenses. The preset sets 0.92, a 172° field of view and −47° pitch.
+
+`apply-cut DIRECTORY PROJECT` copies a reviewed document into the folder’s clip editor. It requires the source to be present or linked there and refuses to overwrite an existing folder edit. Open the folder after applying. The document, clip editor and timeline each keep a separate snapshot. Add the document directly to the timeline if you only need a sequence export.
 
 ## Build a sequence
 
@@ -92,7 +118,7 @@ An edit patch may be a JSON path or stdin with a dash. Use the current revision.
 
 Patch operations apply in this order.
 
-1. **preset** chooses tiktok or reels for 1080 × 1920 H.264, landscape for 2560 × 1440, or panorama for 3840 × 1920. Portrait adapts the field of view when switching from landscape. You can override the camera in the same patch.
+1. **preset** chooses pov for a 16:9 wide rider view, tiktok or reels for 1080 × 1920 H.264, landscape for 2560 × 1440, or panorama for 3840 × 1920. Portrait adapts the field of view when switching from landscape. You can override the camera in the same patch.
 2. **look** loads a .rosmolook preset, including a cube if present.
 3. **set** merges fields of the edit object recursively. Arrays replace entire arrays. Use zero-based frames with an exclusive end. The camera array is pan, tilt, roll and horizontal field of view in degrees. Keys are pairs of frame index and camera. Use set.tracking = null to remove a track. Use set.lut = null to clear the input LUT.
 4. **track_file** imports a compatible .rosmotrack. **follow** changes start, end, smooth from 0 to 100 or offset in degrees within the analyzed track. The editor keeps the underlying manual camera.

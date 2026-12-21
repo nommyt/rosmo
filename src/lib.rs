@@ -11,6 +11,7 @@ pub mod gpu;
 pub mod guided;
 pub mod library;
 pub mod media;
+pub mod pov;
 pub mod project;
 pub mod sequence;
 pub mod track;

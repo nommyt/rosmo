@@ -512,11 +512,23 @@ fn samples(c: &Clip, frames: &[usize], mut visit: impl FnMut(usize, &Frame) -> b
         Ok(())
     })
 }
-pub fn filmstrip(c: &Clip, mut send: impl FnMut(usize, Vec<u8>) -> bool) {
-    let frames: Vec<_> = (0..12).map(|i| c.frames * (2 * i + 1) / 24).collect();
-    let e = Edit::new(c.frames);
+pub fn filmstrip(c: &Clip, send: impl FnMut(usize, Vec<u8>) -> bool) {
+    filmstrip_window(c, &Edit::new(c.frames), 0..c.frames, send)
+}
+pub fn filmstrip_window(
+    c: &Clip,
+    e: &Edit,
+    range: std::ops::Range<usize>,
+    mut send: impl FnMut(usize, Vec<u8>) -> bool,
+) {
+    if range.is_empty() || range.end > c.frames {
+        return;
+    }
+    let frames: Vec<_> = (0..12)
+        .map(|i| range.start + range.len() * (2 * i + 1) / 24)
+        .collect();
     let _ = samples(c, &frames, |i, frame| {
-        send(i, frame.render(&c.rig, frames[i], &e, None, (160, 90)))
+        send(i, frame.render(&c.rig, frames[i], e, None, (160, 90)))
     });
 }
 #[derive(serde::Serialize)]
@@ -999,6 +1011,9 @@ mod tests {
             let mut d = Decoder::new(&video, 0, false)?;
             d.advance(0)?;
             let mut view = Edit::new(video.frames);
+            if projection < 0. {
+                view.curvature = 0.92;
+            }
             view.blur = 2;
             view.keys = vec![(0, [0., 0., 0., 90.]), (1, [5., 0., 0., 95.])];
             let flow = crate::flow::Flow::new(&d.frame, &video.rig, true);

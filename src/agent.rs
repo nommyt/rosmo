@@ -21,8 +21,9 @@ use std::{
 fn schema() -> Value {
     json!({
         "api":1,"prefix":"rosmo agent","commands":[
-            "new NAME","folder DIRECTORY [VIDEO ...]","recent","cut DIRECTORY VIDEO PROJECT.rosmo",
+            "new NAME","folder DIRECTORY [VIDEO ...]","recent","cut DIRECTORY VIDEO PROJECT.rosmo","apply-cut DIRECTORY PROJECT.rosmo",
             "init INPUT.OSV PROJECT","inspect PROJECT","summary PROJECT [FRAME]","validate PROJECT","edit PROJECT PATCH.json|-",
+            "board PROJECT REVISION [TARGET_Y]",
             "track PROJECT REVISION SEED LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]",
             "sheet PROJECT OUTPUT.png [COUNT]","still PROJECT FRAME OUTPUT.png","export PROJECT OUTPUT.mp4 [--background JOB_DIRECTORY]",
             "status JOB_DIRECTORY","cancel JOB_DIRECTORY",
@@ -30,9 +31,9 @@ fn schema() -> Value {
         ],
         "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","remove index","transition index kind frames","speed index speed (0.25 to 8)","motion index [easing,blur]","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":["cut","dissolve","wipe","dip"],"units":"Zero-based. Trim and split use source frames. Transition after index uses output frames. Music times in seconds, volume in percent."},
         "patch_example":{"revision":0,"preset":"reels","set":{"start":0,"end":60,"color":{"profile":1,"mix":65},"hardware":true},"keyframe":{"frame":0,"camera":[0,0,0,48]}},
-        "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt] on active track","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
+        "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama","pov"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt] on active track","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
         "edit":Edit::new(120),"units":{"start":"inclusive frame","end":"exclusive frame","camera":["yaw degrees","pitch degrees","roll degrees","horizontal field of view degrees"],"track":"normalized XY corners in the uncropped monitor","audio":"seconds","file_paths":"resolved from current working directory"},
-        "fields":{"easing":["smooth","linear","ease-in","ease-out","hold"],"blur":["off","90°","180°","360°"],"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
+        "fields":{"curvature":"0 rectilinear to 1 stereographic","easing":["smooth","linear","ease-in","ease-out","hold"],"blur":["off","90°","180°","360°"],"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
         "background":"Use a new job directory. Status contains state, completed and total. Terminal states are done, canceled and failed. Jobs use a snapshot of the edit.",
     })
 }
@@ -204,6 +205,23 @@ pub fn run(a: &[String]) -> Result<Value> {
             let videos:Vec<_>=folder.videos.iter().map(|path|json!({"source":path,"edited":Folder::edit_path(&folder.root,path).is_file(),"output":Folder::output(&folder.root,path,None).ok()})).collect();
             Ok(json!({"directory":folder.root,"clips":videos}))
         }
+        (Some("apply-cut"), 3) => {
+            let folder = Folder::open(p(1), &[])?;
+            let doc = Project::open(p(2))?;
+            ensure!(
+                folder.videos.contains(&doc.source),
+                "Clip is not in this folder project"
+            );
+            doc.clip()?;
+            doc.lut()?;
+            let dest = Folder::edit_path(&folder.root, &doc.source);
+            let parent = dest.parent().unwrap();
+            ensure!(!parent.is_symlink(), "Project edits must be local");
+            fs::create_dir_all(parent)?;
+            project::write(&dest, &doc.edit, false)
+                .context("Could not save a fresh folder cut. Existing edits are protected")?;
+            Ok(json!({"directory":folder.root,"clip":summary(&doc)}))
+        }
         (Some("cut"), 4) => {
             let folder = Folder::open(p(1), &[])?;
             let source = p(2).canonicalize()?;
@@ -239,6 +257,7 @@ pub fn run(a: &[String]) -> Result<Value> {
             v["frame"] = frame.into();
             v["camera"] = json!(e.at(frame));
             v["keys"] = e.keys.len().into();
+            v["curvature"] = e.curvature.into();
             v["color"] = json!(e.color);
             v["tracking"]=e.tracking.as_ref().map_or(Value::Null,|t|{
                 let estimated=(t.start.max(e.start)..t.end.min(e.end)).filter(|&i|t.estimated(i)).count();
@@ -263,6 +282,16 @@ pub fn run(a: &[String]) -> Result<Value> {
             };
             let c = doc.clip()?;
             doc.apply(&c, patch)
+        }),
+        (Some("board"), 3 | 4) => mutate(p(1), |doc| {
+            ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
+            let target = a
+                .get(3)
+                .map(|v| v.parse::<f32>())
+                .transpose()?
+                .unwrap_or(0.71);
+            doc.edit = rosmo::pov::board(doc.clip()?.as_ref(), &doc.edit, target, |_| true)?;
+            Ok(())
         }),
         (Some("track"), 8 | 9) => mutate(p(1), |doc| {
             ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");

@@ -170,7 +170,7 @@ impl Render<'_> {
             return None;
         }
         let pose = self.rig.pose(self.f, e.level);
-        let zoom = |cam: [f32; 4]| (cam[3].to_radians() * 0.5).tan();
+        let zoom = |cam: [f32; 4]| e.radius(cam[3]);
         let base = zoom(e.at(self.f));
         let matrix = |f| {
             let cam = e.at(f);
@@ -188,13 +188,13 @@ impl Render<'_> {
     }
     fn draw<const DEEP: bool>(&self) -> Vec<u8> {
         let (rig, f, e, lut, (w, h)) = (self.rig, self.f, self.e, self.lut, self.dims);
-        let fov = e.at(f)[3].to_radians();
+        let fov = e.at(f)[3];
         let rot = Mat3::from_quat(self.rotation());
         let motion = self.motion();
         let mats = rig.lenses.each_ref().map(|l| Mat3::from_quat(l.rotation));
         let grade = Grade::new(e, lut);
         let table = crate::color::compiled(e, lut);
-        let zoom = 2. * (fov / 2.).tan() / w as f32;
+        let zoom = 2. * e.radius(fov) / w as f32;
         let stride = if DEEP { 6 } else { 4 };
         let mut buf = vec![0; w * h * stride];
         let pano = e.format == 3;
@@ -215,7 +215,7 @@ impl Render<'_> {
                         let (s, c) = meridians[x];
                         Vec3::new(s * r, c * r, z)
                     } else {
-                        Vec3::new((x as f32 + 0.5 - w as f32 * 0.5) * zoom, 1., v * zoom)
+                        e.ray((x as f32 + 0.5 - w as f32 * 0.5) * zoom, v * zoom)
                     };
                     let sample = |body: Vec3| {
                         let mut pixel = Vec3::ZERO;

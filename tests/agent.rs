@@ -52,6 +52,32 @@ fn agent_workflow() {
     };
     let clip = fs::canonicalize(std::env::var_os("ROSMO_TEST_CLIP").unwrap()).unwrap();
     run(&["init", clip.to_str().unwrap(), "a.rosmo"], None, true);
+    let source = clip.to_str().unwrap();
+    run(&["init", source, "ride.rosmo"], None, true);
+    run(
+        &["edit", "ride.rosmo", "-"],
+        Some(json!({"revision":0,"preset":"pov","set":{"end":4}})),
+        true,
+    );
+    let shot = run(&["summary", "ride.rosmo"], None, true);
+    assert_eq!(shot["camera"], json!([0.0, -47.0, 0.0, 172.0]));
+    let original = fs::read(cwd.join("ride.rosmo")).unwrap();
+    for bad in [
+        &["board", "ride.rosmo", "0"][..],
+        &["board", "ride.rosmo", "1", "0.33"][..],
+        &["apply-cut", ".", "ride.rosmo"][..],
+    ] {
+        run(bad, None, false);
+        assert_eq!(original, fs::read(cwd.join("ride.rosmo")).unwrap());
+    }
+    fs::create_dir(cwd.join(".rosmo")).unwrap();
+    fs::write(cwd.join(".rosmo/links.json"), json!([source]).to_string()).unwrap();
+    run(&["apply-cut", ".", "ride.rosmo"], None, true);
+    run(&["apply-cut", ".", "ride.rosmo"], None, false);
+    run(&["cut", ".", source, "copy.rosmo"], None, true);
+    let copy = run(&["summary", "copy.rosmo"], None, true);
+    assert_eq!(shot["curvature"], copy["curvature"]);
+    assert_eq!(shot["camera"], copy["camera"]);
     let change = ["edit", "a.rosmo", "-"];
     let patch = json!({"revision":0,"preset":"reels","set":{"start":1,"end":5,"color":{"profile":2,"shoulder":22}}});
     let saved = run(&change, Some(patch.clone()), true);

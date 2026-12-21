@@ -94,6 +94,11 @@ fn pixel(x:u32,y:u32)->vec3f{
         let a=pt.x*6.283185307/wh.x;
         let b=pt.y*3.141592654/wh.y;
         ray=vec3f(sin(a)*cos(b),cos(a)*cos(b),sin(b));
+    } else if p[18].w>0. {
+        let k=p[18].w;
+        let r2=dot(ray.xz,ray.xz);
+        let d=(k+sqrt(1.+(1.-k*k)*r2))/(1.+r2);
+        ray=vec3f(ray.x*d,d-k,ray.z*d);
     }
     let center=matrix(2u)*ray;
     if p[24].w==0. {return sample_body(normalize(center));}

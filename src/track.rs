@@ -229,12 +229,13 @@ impl Track {
                 );
             return Some(rect(center - half, center + half));
         }
-        if p.y <= 0.01 {
+        let denom = p.y + e.curvature;
+        if denom <= 0.001 {
             return None;
         }
         let scale = viewport(e, cam);
-        let center = Vec2::splat(0.5) + Vec2::new(p.x, -p.z) / (p.y * scale);
-        let half = Vec2::from_array(self.extent) * s * 0.5 / scale;
+        let center = Vec2::splat(0.5) + Vec2::new(p.x, -p.z) / (denom * scale);
+        let half = Vec2::from_array(self.extent) * s * 0.5 / (scale * denom);
         Some(rect(center - half, center + half))
     }
 }
@@ -246,7 +247,7 @@ pub fn rect(a: Vec2, b: Vec2) -> [f32; 4] {
 }
 fn viewport(e: &Edit, cam: [f32; 4]) -> Vec2 {
     let (w, h) = e.dimensions(true);
-    Vec2::new(1., h as f32 / w as f32) * (2. * (cam[3].to_radians() / 2.).tan())
+    Vec2::new(1., h as f32 / w as f32) * (2. * e.radius(cam[3]))
 }
 pub fn orientation(cam: [f32; 4]) -> Quat {
     let [a, b, r, _] = cam.map(f32::to_radians);
@@ -585,8 +586,11 @@ pub fn follow(
             ),
         )
     } else {
-        let ray = Vec3::new(center.x, 1., -center.y);
-        (ray, size * Vec2::new(u - x, v - y) / ray.length())
+        let ray = e.ray(center.x, -center.y);
+        (
+            ray,
+            size * Vec2::new(u - x, v - y) * (ray.normalize().y + e.curvature),
+        )
     };
     // Inertial coordinates decouple subject motion from camera pans.
     let basis = if e.level == 1 { 2 } else { e.level };

@@ -289,7 +289,7 @@ impl Engine {
         p[0] = [w as f32, h as f32, r.frame.side as f32, deep as u8 as f32];
         p[1] = [
             (e.format == 3) as u8 as f32,
-            2. * (e.at(r.f)[3].to_radians() / 2.).tan() / w as f32,
+            2. * e.radius(e.at(r.f)[3]) / w as f32,
             r.flow.0.len() as f32,
             e.lut_strength / 100.,
         ];
@@ -318,7 +318,7 @@ impl Engine {
             1. + e.grade[2] / 100.,
             e.grade[5] / 100.,
             e.grade[6] / 100.,
-            0.,
+            e.curvature,
         ];
         p[19] = [
             e.tone[0] * 0.0025,

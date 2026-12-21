@@ -35,6 +35,7 @@ pub struct Job {
 type Preview = ((usize, usize), Vec<u8>);
 type History = (Edit, Option<Arc<Lut>>);
 enum Event {
+    Board(usize, Box<Edit>, Result<Box<Edit>>),
     Tracking(usize, Box<Edit>, Result<crate::track::Track>),
     Music(usize, PathBuf, Option<f32>, Result<f32>),
     Loaded(usize, Result<Arc<Clip>>),
@@ -165,6 +166,9 @@ pub struct State {
     loading: bool,
     covers: usize,
     strip_busy: bool,
+    strip_id: usize,
+    strip_window: (usize, usize),
+    strip_due: Option<((usize, usize), Instant)>,
     stop_strip: Arc<AtomicBool>,
     dirty: Option<Instant>,
     pub headless: bool,
@@ -311,6 +315,9 @@ impl State {
             loading: false,
             covers: 0,
             strip_busy: false,
+            strip_id: 0,
+            strip_window: (0, 0),
+            strip_due: None,
             stop_strip: Arc::default(),
             dirty: None,
             headless,
@@ -516,6 +523,8 @@ impl State {
         self.magnification = 1.;
         self.wheel_at = None;
         self.strip_busy = false;
+        self.strip_id += 1;
+        self.strip_due = None;
         self.pending = false;
         self.loading = i < self.items.len();
         self.selected = self.loading.then_some(i);
@@ -562,6 +571,30 @@ impl State {
                         }
                     }
                     Err(e) => self.status = format!("Music unavailable: {e}"),
+                }
+            }
+            Event::Board(id, old, result) => {
+                let canceled = self
+                    .job
+                    .take()
+                    .is_some_and(|j| j.cancel.load(Ordering::Relaxed));
+                if id != self.generation {
+                    return;
+                }
+                if canceled {
+                    self.status = "Board analysis canceled".into();
+                    return;
+                }
+                match result {
+                    Ok(edit) if *old == self.edit => {
+                        let n = edit.keys.len();
+                        self.apply_pov(|e| *e = *edit);
+                        self.fit_keys();
+                        self.load_strip();
+                        self.status = format!("Board POV · {n} editable tilt keys");
+                    }
+                    Ok(_) => self.status = "Edit changed during board analysis".into(),
+                    Err(err) => self.status = err.to_string(),
                 }
             }
             Event::Tracking(id, old, result) => {
@@ -618,19 +651,10 @@ impl State {
                             self.probe_music(p, None)
                         }
                         self.frame = self.edit.start;
-                        self.clip = Some(c.clone());
+                        self.clip = Some(c);
+                        self.fit_keys();
                         self.refresh();
-                        self.strip_busy = true;
-                        self.stop_strip = Arc::default();
-                        let stop = self.stop_strip.clone();
-                        let tx = self.tx.clone();
-                        thread::spawn(move || {
-                            media::filmstrip(&c, |i, pix| {
-                                !stop.load(Ordering::Relaxed)
-                                    && tx.send(Event::Tile(id, i, pix)).is_ok()
-                            });
-                            let _ = tx.send(Event::StripDone(id));
-                        });
+                        self.load_strip();
                     }
                     Err(e) => {
                         self.items[self.selected.unwrap()].bad = true;
@@ -645,8 +669,8 @@ impl State {
                     item.cover.set(160, 80, data);
                 }
             }
-            Event::StripDone(id) if id == self.generation => self.strip_busy = false,
-            Event::Tile(id, i, pix) if id == self.generation => {
+            Event::StripDone(id) if id == self.strip_id => self.strip_busy = false,
+            Event::Tile(id, i, pix) if id == self.strip_id => {
                 self.strip[i].set(160, 90, pix);
             }
             Event::Draw(id, seq, detail, proxy, result) if id == self.generation => {
@@ -758,6 +782,49 @@ impl State {
             }
         }
     }
+    fn fit_keys(&mut self) {
+        if self.edit.keys.len() < 12 || !(self.edit.start..self.edit.end).contains(&self.frame) {
+            return;
+        }
+        let len = self.edit.end - self.edit.start;
+        let target = (len + len / 10).max(20);
+        self.zoom = (self.frames() / target).clamp(1, 128);
+        self.left = self
+            .edit
+            .start
+            .saturating_sub((self.span() - len) / 2)
+            .min(self.frames() - self.span());
+    }
+
+    fn load_strip(&mut self) {
+        let Some(c) = self.clip.clone() else { return };
+        self.strip_busy = true;
+        self.strip_due = None;
+        self.strip_window = (self.left, self.span());
+        self.strip_id += 1;
+        let id = self.strip_id;
+        self.stop_strip.store(true, Ordering::Relaxed);
+        self.stop_strip = Arc::default();
+        let stop = self.stop_strip.clone();
+        let tx = self.tx.clone();
+        let (left, span) = self.strip_window;
+        let camera = self.edit.at(self.frame);
+        let curvature = self.edit.curvature;
+        let level = self.edit.level;
+        thread::spawn(move || {
+            // Lightweight, ungraded reference at the current camera angle.
+            let mut view = Edit::new(c.frames);
+            view.camera = camera;
+            view.level = level;
+            view.curvature = curvature;
+            view.flow = false;
+            media::filmstrip_window(&c, &view, left..left + span, |i, pix| {
+                !stop.load(Ordering::Relaxed) && tx.send(Event::Tile(id, i, pix)).is_ok()
+            });
+            let _ = tx.send(Event::StripDone(id));
+        });
+    }
+
     fn busy(&self) -> bool {
         self.scrub_at.is_some()
             || self.detail_due.is_some()
@@ -766,6 +833,7 @@ impl State {
             || self.pending
             || self.loading
             || self.covers > 0
+            || self.strip_due.is_some()
             || self.strip_busy
             || self.job.is_some()
     }
@@ -806,6 +874,22 @@ impl State {
         }
         if self.playing.is_some() && self.frame >= self.left + self.span() {
             self.left = self.frame.min(self.frames() - self.span())
+        }
+        // Coalesce horizontal drags and wheel zooms before opening decoders.
+        if self.clip.is_some() {
+            let window = (self.left, self.span());
+            if self.strip_window == window {
+                self.strip_due = None;
+            } else if let Some((pending, since)) = self.strip_due
+                && pending == window
+            {
+                if since.elapsed() >= Duration::from_millis(130) {
+                    self.load_strip();
+                    changed = true;
+                }
+            } else {
+                self.strip_due = Some((window, Instant::now()));
+            }
         }
         if self
             .sound_due
@@ -939,6 +1023,38 @@ impl State {
             self.tab = 0;
         }
     }
+    pub fn apply_pov(&mut self, update: impl FnOnce(&mut Edit)) {
+        self.armed = false;
+        self.selection = None;
+        self.magnification = 1.;
+        self.change(update);
+    }
+    pub fn follow_board(&mut self) {
+        let Some(c) = self.clip.clone() else {
+            return;
+        };
+        if self.job.is_some() {
+            return;
+        }
+        let old = self.edit.clone();
+        let id = self.generation;
+        let tx = self.tx.clone();
+        let stop = Arc::<AtomicBool>::default();
+        self.job = Some(Job {
+            started: Instant::now(),
+            done: 0,
+            total: old.end - old.start,
+            cancel: stop.clone(),
+            still: false,
+        });
+        self.status = "Analyzing board over trim…".into();
+        thread::spawn(move || {
+            let result = rosmo::pov::board(&c, &old, 0.71, |i| {
+                !stop.load(Ordering::Relaxed) && tx.send(Event::Progress(i)).is_ok()
+            });
+            let _ = tx.send(Event::Board(id, Box::new(old), result.map(Box::new)));
+        });
+    }
     pub fn track(&mut self, selection: [f32; 4]) {
         self.selection = None;
         self.armed = false;
@@ -1027,7 +1143,7 @@ impl State {
             return;
         }
         let mut cam = self.edit.at(self.frame);
-        let fov = (cam[3] / scale).clamp(35., 145.);
+        let fov = (cam[3] / scale).clamp(35., 175.);
         if cam[3] == fov {
             return;
         }
@@ -1161,6 +1277,8 @@ impl State {
         self.frame = self.edit.start;
         self.left = 0;
         self.zoom = 1;
+        self.fit_keys();
+        self.load_strip();
         self.show_box = self.edit.tracking.is_some();
         self.changed();
         Ok(())

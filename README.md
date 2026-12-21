@@ -1,12 +1,18 @@
-# rosmo 0.8
+# rosmo 0.9
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
+
+## Snowboard POV
+
+Open a 360 clip in **Clip editor → Frame** and set the in and out points. **Rider POV** sets a wide 16:9 lens aimed forward and down, with horizon stabilization. Adjust the field of view up to 175° and use **Wide-angle curvature** to change edge distortion. At 0% straight lines stay straight. At 100% the lens uses stereographic projection. Older edits start at 0%. Use Rosmo 0.9 or later to reopen a curved lens edit.
+
+For dual-lens Osmo footage, **Auto tilt** starts from the same preset and analyzes just the trim. It aims to put the leading edge of a dark snowboard 71% down the image. It follows the camera’s smoothed heading through turns and adjusts only tilt. It works best with the camera facing forward, the board near the lower center and clear snow behind it. Gloves, shadows, white boards and sustained obstructions can cause misses. Check sharp bumps in the preview and drag or adjust the generated keyframes as needed. Undo removes the pass. The timeline fits dense keyframes to the trim. Use − and + to zoom. Thumbnails update after scrolling stops and show the visible range at a fixed viewing angle without grading. POV actions are available before adding camera keys or subject tracking.
 
 ## Speed and camera motion
 
 **Sequence → Clip → Speed** retimes the selected segment from 0.25× through 8×. Split the clip to use different speeds in different parts of a shot. The source frames, tracking samples and keyframes stay in source time. Camera audio follows the new duration with pitch correction. The music stays at its original speed. Slow motion repeats frames when the recording rate is insufficient. High frame rate footage gives smoother results.
 
-**Keyframe easing** controls camera moves between keys. Choose Smooth for a gentle start and stop, Linear for constant speed, In to accelerate, Out to decelerate or Hold to cut at the next key. **Camera motion blur** samples the virtual pan, tilt, roll and zoom five times inside the same video frame. Try 90° for a subtle effect or 180° for a longer trail. A stationary camera path, Hold and Off use one sample. This effect cannot reconstruct motion of an independently moving subject. Both controls are available in the clip editor and the sequence inspector. The defaults preserve older projects. Use 0.8 to reopen a project saved with these fields.
+**Keyframe easing** controls camera moves between keys. Choose Smooth for a gentle start and stop, Linear for constant speed, In to accelerate, Out to decelerate or Hold to cut at the next key. **Camera motion blur** samples the virtual pan, tilt, roll and zoom five times inside the same video frame. Try 90° for a subtle effect or 180° for a longer trail. A stationary camera path, Hold and Off use one sample. This effect cannot reconstruct motion of an independently moving subject. Both controls are available in the clip editor and the sequence inspector. The defaults preserve older projects. Use 0.8 or later to reopen a project saved with these fields.
 
 ## Automation
 
@@ -27,7 +33,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.8.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.9.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
