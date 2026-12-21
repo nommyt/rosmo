@@ -47,7 +47,7 @@ impl Studio {
         let send = tx.clone();
         thread::spawn(move || {
             let mut mixer = Mixer::default();
-            let mut revision = None;
+            let mut previous: Option<Arc<Timeline>> = None;
             loop {
                 let mut req = match jobs.recv_timeout(Duration::from_secs(12)) {
                     Ok(req) => req,
@@ -60,10 +60,12 @@ impl Studio {
                 for next in jobs.try_iter() {
                     req = next;
                 }
-                if revision != Some(req.doc.revision) {
-                    mixer = Mixer::default();
-                    revision = Some(req.doc.revision);
+                if let Some(old) = &previous
+                    && !Arc::ptr_eq(old, &req.doc)
+                {
+                    mixer.update(old, &req.doc);
                 }
+                previous = Some(req.doc.clone());
                 let dims = req.doc.output.edit().monitor(false, false);
                 let result = mixer
                     .frame(&req.doc, req.frame, dims)
@@ -276,6 +278,14 @@ impl Studio {
         self.index = index.min(t.clips.len().saturating_sub(1));
         if jump && let Some(s) = t.spans().get(self.index) {
             self.frame = s.start;
+        } else if let Some((old, new)) = self.doc.clips.get(self.index).zip(t.clips.get(self.index))
+            && old.speed != new.speed
+        {
+            // Keep looking at the same source time while stepping through speeds.
+            let span = self.doc.spans()[self.index];
+            let local = self.frame.clamp(span.start, span.end - 1) - span.start;
+            let offset = (local as f64 * old.speed / new.speed).round() as usize;
+            self.frame = t.spans()[self.index].start + offset.min(new.len_at(t.fps) - 1);
         }
         self.doc = t.into();
         self.refresh()

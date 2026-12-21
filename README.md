@@ -1,10 +1,16 @@
-# rosmo 0.7
+# rosmo 0.8
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
+## Speed and camera motion
+
+**Sequence → Clip → Speed** retimes the selected segment from 0.25× through 8×. Split the clip to use different speeds in different parts of a shot. The source frames, tracking samples and keyframes stay in source time. Camera audio follows the new duration with pitch correction. The music stays at its original speed. Slow motion repeats frames when the recording rate is insufficient. High frame rate footage gives smoother results.
+
+**Keyframe easing** controls camera moves between keys. Choose Smooth for a gentle start and stop, Linear for constant speed, In to accelerate, Out to decelerate or Hold to cut at the next key. **Camera motion blur** samples the virtual pan, tilt, roll and zoom five times inside the same video frame. Try 90° for a subtle effect or 180° for a longer trail. A stationary camera path, Hold and Off use one sample. This effect cannot reconstruct motion of an independently moving subject. Both controls are available in the clip editor and the sequence inspector. The defaults preserve older projects. Use 0.8 to reopen a project saved with these fields.
+
 ## Automation
 
-Run `rosmo agent schema` for the headless JSON interface. See the [agent guide](AGENT_GUIDE.md) for creating projects, reviewing contact sheets, tracking, grading, revision checks and background exports. The GUI and CLI share the same Rust library in src/lib.rs. The video, media and GPU modules handle sampling, decoding and delivery. The track, guided and flow modules analyze motion. The color module builds shared display transforms. The project module manages explicit edit documents.
+Run `rosmo agent schema` for the headless JSON interface. See the [agent guide](AGENT_GUIDE.md) for creating projects, reviewing contact sheets, tracking, grading, revision checks and background exports. The GUI and CLI share the same Rust library in src/lib.rs. The video, media and GPU modules handle sampling, decoding and delivery. The track, guided and flow modules analyze motion. The color module builds shared display transforms. The project module manages explicit edit documents. See [Rust library choices](RUST_TOOLING.md) for the media and tracking dependencies.
 
 ## Run
 
@@ -21,7 +27,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.7.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.8.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -39,7 +45,7 @@ Open a folder, then choose **Sequence** or drag a Media tile down to the timelin
 2. Drag a clip’s center to change its position. Drag either edge to trim. The inspector also moves each source boundary one frame at a time. The out frame is exclusive. Move the playhead on the ruler, then press **S** to split the selected clip. Zoom with + and − and drag the bottom bar to pan. Undo and redo are available during the editing session.
 3. Select the outgoing clip to choose **Cut**, **Fade** (cross-dissolve), **Wipe** or **Dip** (through black). Adjust overlap in frames. The music continues across joins and camera sound crossfades. Each overlap shortens the sequence. Leave at least one frame between a clip’s incoming and outgoing overlaps.
 4. In **Music**, add a track at the playhead. Drag the purple block to move it, trim its ends, and adjust gain and fades. This is one soundtrack for the whole sequence. Per-source external music stays in the clip editor. The **Clip** tab controls camera audio for each segment. **Space** plays or pauses, **M** toggles monitoring.
-5. Pick the canvas, resolution, codec, encoder and quality in **Output**. **Export sequence** creates one numbered MP4 in the project directory. The first clip sets the frame rate. Other source rates are sampled at that rate, with no speed change. The 1440p landscape monitor and full-resolution export use the same frame map. Export renders directly from the originals and encodes the result once. It requires the original videos, LUTs and music to remain accessible.
+5. Pick the canvas, resolution, codec, encoder and quality in **Output**. **Export sequence** creates one numbered MP4 in the project directory. The first clip sets the frame rate. Each clip plays at its chosen speed and is sampled at the timeline frame rate. The 1440p landscape monitor and full-resolution export use the same frame map. Export renders directly from the originals and encodes the result once. It requires the original videos, LUTs and music to remain accessible.
 
 **Reload** reads changes saved by an agent. Concurrent saves check the timeline revision. An export uses the sequence as it was when the job started. See [the CLI guide](AGENT_GUIDE.md) for batch edits and background jobs.
 
@@ -63,7 +69,7 @@ The **Source** button switches between original-lens playback and a lighter prox
 | 1:1 | 2048 × 2048 | 2880 × 2880 | 864 × 864 |
 | 360° | 3072 × 1536 | 4096 × 2048 | 1536 × 768 |
 
-Large timeline drags temporarily use a matching LRF. Source playback and detail share a decoder, with a bounded window for recent frames. Set `ROSMO_REWIND_MB=0` to disable this window or specify a budget up to 1024 MiB. The default is 160 MiB for frame data, separate from decoder and GPU buffers.
+Large timeline drags temporarily use a matching LRF. Source playback and detail share a decoder. The sequence monitor retains unchanged readers across volume, soundtrack and trim edits. Each active reader keeps a bounded window for recent frames. Set `ROSMO_REWIND_MB=0` to disable this window or specify a budget up to 1024 MiB. The default is 160 MiB for frame data, separate from decoder and GPU buffers.
 
 ### Vertical edits
 
@@ -77,7 +83,7 @@ Blend Neutral, Alpine, Film or Mono with **Profile amount**. Use separate shadow
 
 ### Export
 
-Draft, Balanced and Master control encoder speed and compression. For landscape these resolution options are 720p, 1080p, 1440p and 2160p. The header shows progress, throughput and estimated remaining seconds. Original BT.709 limited-range clips with left-sited chroma use 10-bit P010 input. The decoder prefetches into reusable frame slots. A bounded writer queue overlaps rendering with FFmpeg encoding. GPU export packs left-sited Rec.709 NV12 or P010 directly and uses two reusable frame slots. CPU fallback uses RGB. Set `ROSMO_RGB_OUTPUT=1` to use FFmpeg for the RGB conversion, or `ROSMO_RGB=1` to compare RGB input decoding. Different chroma resampling can produce small pixel differences.
+Draft, Balanced and Master control encoder speed and compression. For landscape these resolution options are 720p, 1080p, 1440p and 2160p. The header shows progress, throughput and estimated remaining seconds. Original BT.709 limited-range clips with left-sited chroma use 10-bit P010 input. The decoder prefetches into reusable frame slots. A bounded writer queue overlaps rendering with FFmpeg encoding. Single-clip and sequence GPU export pack left-sited Rec.709 NV12 or P010 directly and use two reusable frame slots. Dissolves and dips operate on the packed planes. Wipe edges align to chroma pairs. Repeated source frames outside transitions are rendered once. For an integer frame interval up to 64, FFmpeg selects frames before sending the raw images to Rust. CPU fallback uses RGB. Set `ROSMO_RGB_OUTPUT=1` to use FFmpeg for the RGB conversion, or `ROSMO_RGB=1` to compare RGB input decoding. Different chroma resampling can produce small pixel differences.
 
 ## Edit a clip
 

@@ -1154,6 +1154,20 @@ fn reframe(s: &State) -> El {
         }
     }
     p.child(line())
+        .child(heading("Keyframe easing"))
+        .child(segment(
+            "ease",
+            ["Smooth", "Linear", "In", "Out", "Hold"],
+            s.edit.easing,
+            |s, i| s.change(|e| e.easing = i),
+        ))
+        .child(heading("Camera motion blur"))
+        .child(segment(
+            "blur",
+            ["Off", "90°", "180°", "360°"],
+            s.edit.blur,
+            |s, i| s.change(|e| e.blur = i),
+        ))
         .child(
             row()
                 .center_y()

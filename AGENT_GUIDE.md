@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.7
+# Headless editing with rosmo 0.8
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -35,6 +35,8 @@ rosmo agent timeline "$dir" edit - <<'JSON'
     {"op":"trim","index":2,"start":100,"end":172},
     {"op":"transition","index":0,"kind":"dissolve","frames":12},
     {"op":"transition","index":1,"kind":"wipe","frames":8},
+    {"op":"speed","index":1,"speed":0.75},
+    {"op":"motion","index":1,"easing":1,"blur":2},
     {"op":"volume","index":1,"volume":35},
     {"op":"music","path":"song.wav","start":0,"offset":1,"duration":10,"volume":55,"fade_in":0.4,"fade_out":1},
     {"op":"output","format":1,"size":1,"hevc":false,"hardware":false,"quality":1}
@@ -49,6 +51,8 @@ rosmo agent status winter-job
 - `edit` accepts a JSON file or stdin. Operations run in order on a working copy. An invalid edit or stale revision leaves the saved sequence unchanged. A successful batch advances the revision once. Each index refers to the result of all preceding operations.
 - `add` uses a filename relative to the project directory or the absolute source returned by `agent folder`. Provide `project` instead of `source` to use an explicit .rosmo document. Its video must belong to the folder project. Optionally pass an insertion `index` and source trim. Edit settings, keyframes, LUT references and tracking are snapshotted. The first clip chooses the frame rate. Set output after inserting it.
 - Source `start` is inclusive and `end` exclusive. A split uses an absolute source frame inside the trim. A move uses the final zero-based destination index. `{"op":"remove","index":1}` removes a segment. Transitions stay at their positions during a move.
+- `speed` is an absolute multiplier in [0.25, 8]. It changes the output range and camera audio tempo. A split inherits the multiplier. Apply speed before overlaps if the new range is short. Read back the new ranges before placing music. Overlaps remain in output frames and soundtrack timing stays in seconds.
+- `motion` accepts either or both of `easing` (0 smooth, 1 linear, 2 ease in, 3 ease out, 4 hold) and `blur` (0 off, 1 90°, 2 180°, 3 360°). The same fields work in `set` on a standalone edit. Easing affects the manual camera keys. Blur follows the virtual camera within the current source image. Hold disables blur. Use `timeline DIR inspect` to check the original keys.
 - A transition follows the specified index. Use `cut` with zero frames, or `dissolve`, `wipe`, `dip` with positive output frames. Timeline `range` includes overlaps. Stills take a timeline frame. A clip needs at least one non-overlapping frame.
 - Music times are in seconds. Gain is a percentage from 0 through 200. `music` replaces the sequence soundtrack. Omit duration to use the remaining audio, or send `{"op":"clear_music"}` to remove it. `volume` sets camera gain per clip. The output fields follow the single-clip schema. Explicit document, music and destination paths resolve from the current working directory.
 - `export [OUTPUT.mp4] [--background NEW_JOB_DIRECTORY]` defaults to a fresh `Timeline-rosmo.mp4` in the project folder. A detached render uses an immutable snapshot and supports the same status and cancel commands as a single-clip job. Use a new job directory on every run.

@@ -74,8 +74,8 @@ impl Pending {
 pub(crate) struct VideoSlot(Option<Buffers>);
 pub(crate) struct Packet(VideoSlot, Pending);
 impl Packet {
-    pub fn write(self, pipe: &mut impl std::io::Write) -> Result<VideoSlot> {
-        self.1.consume(|buf| Ok(pipe.write_all(buf)?))?;
+    pub fn consume(self, use_bytes: impl FnOnce(&[u8]) -> Result<()>) -> Result<VideoSlot> {
+        self.1.consume(use_bytes)?;
         Ok(self.0)
     }
 }
@@ -89,7 +89,7 @@ impl VideoSlot {
     }
 }
 pub(crate) fn can_encode(
-    frame: &crate::video::Frame,
+    source_bytes: usize,
     dims: (usize, usize),
     hevc: bool,
     lut: Option<&crate::color::Lut>,
@@ -104,7 +104,7 @@ pub(crate) fn can_encode(
     let bytes = w * h * 3 / if hevc { 1 } else { 2 };
     device().is_some_and(|g| {
         [
-            frame.data.len(),
+            source_bytes,
             bytes,
             lut.map_or(0, |l| l.table.len() * 16),
             65usize.pow(3) * 16,
@@ -220,7 +220,7 @@ impl Engine {
             )
         };
         let lut = make(sizes[2], upload);
-        let params = make(16 * 24, upload);
+        let params = make(16 * 27, upload);
         let flow = make(8192, upload);
         let entries: Vec<_> = [&src, &out, &params, &lut, &flow]
             .iter()
@@ -284,7 +284,7 @@ impl Engine {
             *cache = Some(self.buffers(sizes, pipeline))
         }
         let b = cache.as_mut().context("GPU scratch")?;
-        let mut p = [[0f32; 4]; 24];
+        let mut p = [[0f32; 4]; 27];
         let e = r.e;
         p[0] = [w as f32, h as f32, r.frame.side as f32, deep as u8 as f32];
         p[1] = [
@@ -343,6 +343,12 @@ impl Engine {
                 .write_buffer(&b.flow, 0, bytemuck::cast_slice(&r.flow.0));
             self.queue
                 .write_buffer(&b.flow, 4096, bytemuck::cast_slice(&r.flow.1))
+        }
+        if let Some(m) = r.motion() {
+            for (j, v) in m.to_cols_array_2d().iter().enumerate() {
+                p[24 + j][..3].copy_from_slice(v);
+            }
+            p[24][3] = 1.;
         }
         p[23][3] = r.rig.projection;
         p[23][2] = e.hevc as u8 as f32;

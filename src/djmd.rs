@@ -5,51 +5,85 @@ use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec2, Vec3};
 use std::f32::consts::FRAC_PI_2;
 
-fn varint(src: &mut &[u8]) -> Option<u64> {
-    let mut value = 0;
-    for shift in (0..64).step_by(7) {
-        let b = src.split_off_first()?;
-        value |= ((b & 127) as u64) << shift;
-        if b < &128 {
-            return Some(value);
-        }
-    }
-    None
-}
+use prost::Message;
 
-fn fields(mut data: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
-    std::iter::from_fn(move || {
-        let tag = varint(&mut data)?;
-        let size = match tag & 7 {
-            0 => {
-                let orig = data;
-                varint(&mut data)?;
-                return Some((tag >> 3, &orig[..orig.len() - data.len()]));
-            }
-            1 => 8,
-            2 => usize::try_from(varint(&mut data)?).ok()?,
-            5 => 4,
-            _ => return None,
-        };
-        Some((tag >> 3, data.split_off(..size)?))
-    })
+// A minimal projection of the DJI messages. Repeated frame records also
+// allow decoding a sequence of concatenated packets from the FFmpeg fallback.
+#[derive(Message, Clone)]
+struct Metadata {
+    #[prost(message, optional, tag = "2")]
+    stream: Option<Stream>,
+    #[prost(message, repeated, tag = "3")]
+    frames: Vec<FrameMeta>,
 }
-fn get<'a>(mut data: &'a [u8], path: &[u64]) -> Option<&'a [u8]> {
-    for id in path {
-        data = fields(data).find(|(tag, _)| tag == id)?.1;
+#[derive(Message, Clone)]
+struct Stream {
+    #[prost(message, optional, tag = "6")]
+    calibration: Option<Calibration>,
+}
+#[derive(Message, Clone)]
+struct Calibration {
+    #[prost(message, optional, tag = "1")]
+    left: Option<Optics>,
+    #[prost(message, optional, tag = "2")]
+    right: Option<Optics>,
+}
+#[derive(Message, Clone)]
+struct FrameMeta {
+    #[prost(message, optional, tag = "2")]
+    camera: Option<Camera>,
+}
+#[derive(Message, Clone)]
+struct Camera {
+    #[prost(message, optional, tag = "9")]
+    pose: Option<Rotation>,
+}
+#[derive(Message, Clone)]
+struct Rotation {
+    #[prost(float, tag = "1")]
+    w: f32,
+    #[prost(float, tag = "2")]
+    x: f32,
+    #[prost(float, tag = "3")]
+    y: f32,
+    #[prost(float, tag = "4")]
+    z: f32,
+}
+impl Rotation {
+    fn unit(self) -> Option<Quat> {
+        let q = Quat::from_xyzw(self.x, self.y, self.z, self.w);
+        (0.9..1.1)
+            .contains(&q.length_squared())
+            .then(|| q.normalize())
     }
-    Some(data)
 }
-fn float(data: &[u8], id: u64) -> Option<f32> {
-    let v = f32::from_le_bytes(get(data, &[id])?.try_into().ok()?);
-    v.is_finite().then_some(v)
-}
-fn rotation(data: &[u8]) -> Option<Quat> {
-    let v = |i| float(data, i).unwrap_or(0.);
-    let q = Quat::from_xyzw(v(2), v(3), v(4), v(1));
-    (0.9..1.1)
-        .contains(&q.length_squared())
-        .then(|| q.normalize())
+#[derive(Message, Clone)]
+struct Optics {
+    #[prost(float, optional, tag = "1")]
+    fx: Option<f32>,
+    #[prost(float, optional, tag = "2")]
+    fy: Option<f32>,
+    #[prost(float, optional, tag = "3")]
+    cx: Option<f32>,
+    #[prost(float, optional, tag = "4")]
+    cy: Option<f32>,
+    #[prost(float, optional, tag = "5")]
+    k1: Option<f32>,
+    #[prost(float, optional, tag = "6")]
+    k2: Option<f32>,
+    #[prost(float, optional, tag = "7")]
+    k3: Option<f32>,
+    #[prost(float, optional, tag = "8")]
+    k4: Option<f32>,
+    #[prost(float, optional, tag = "10")]
+    width: Option<f32>,
+    #[prost(float, optional, tag = "11")]
+    height: Option<f32>,
+    #[prost(float, optional, tag = "15")]
+    k5: Option<f32>,
+
+    #[prost(message, optional, tag = "28")]
+    rotation: Option<Rotation>,
 }
 
 #[derive(Debug)]
@@ -60,20 +94,24 @@ pub struct Lens {
     pub k: [f32; 5],
 }
 impl Lens {
-    fn parse(b: &[u8]) -> Option<Self> {
-        let f = |i| float(b, i);
-        let grid = Vec2::new(f(10).unwrap_or(3840.), f(11).unwrap_or(3840.));
-        if grid.min_element() <= 0. {
+    fn parse(b: Optics) -> Option<Self> {
+        let grid = Vec2::new(b.width.unwrap_or(3840.), b.height.unwrap_or(3840.));
+        if !grid.is_finite() || grid.min_element() <= 0. {
+            return None;
+        }
+        let focal = Vec2::new(b.fx?, b.fy?) / grid;
+        let center = Vec2::new(b.cx?, b.cy?) / grid;
+        let k = [b.k1?, b.k2?, b.k3?, b.k4?, b.k5.unwrap_or_default()];
+        if !focal.is_finite() || !center.is_finite() || !k.iter().all(|v| v.is_finite()) {
             return None;
         }
         Some(Self {
-            focal: Vec2::new(f(1)?, f(2)?) / grid,
-            center: Vec2::new(f(3)?, f(4)?) / grid,
-            k: [f(5)?, f(6)?, f(7)?, f(8)?, f(15).unwrap_or(0.)],
-            rotation: rotation(get(b, &[28])?)?,
+            focal,
+            center,
+            k,
+            rotation: b.rotation?.unit()?,
         })
     }
-
     // Normalized image coordinates and smooth confidence across the overlap.
     pub fn project(&self, ray: Vec3) -> (Vec2, f32) {
         if ray.z < -0.075 {
@@ -115,16 +153,22 @@ impl Rig {
         }
     }
     pub fn parse(data: &[u8]) -> Result<Self> {
-        let lens = |i| {
-            get(data, &[2, 6, i])
-                .and_then(Lens::parse)
+        let data = Metadata::decode(data)?;
+        let calibration = data
+            .stream
+            .and_then(|s| s.calibration)
+            .context("Missing Osmo 360 calibration")?;
+        let lens = |o: Option<Optics>| {
+            o.and_then(Lens::parse)
                 .context("Missing Osmo 360 lens calibration")
         };
-        let lenses = [lens(1)?, lens(2)?];
-        let mut poses = vec![];
-        for (_, frame) in fields(data).filter(|(id, _)| *id == 3) {
-            let q = get(frame, &[2, 9])
-                .and_then(rotation)
+        let lenses = [lens(calibration.left)?, lens(calibration.right)?];
+        let mut poses = Vec::with_capacity(data.frames.len());
+        for frame in data.frames {
+            let q = frame
+                .camera
+                .and_then(|c| c.pose)
+                .and_then(Rotation::unit)
                 .or_else(|| poses.last().copied())
                 .unwrap_or(Quat::IDENTITY);
             poses.push(q);

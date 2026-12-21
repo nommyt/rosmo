@@ -3,13 +3,13 @@ use crate::{
     audio,
     color::Lut,
     edit::Edit,
-    media::{self, Clip, Decoder, Process},
+    gpu::{self, VideoSlot},
+    media::{self, Clip, Decoder, Delivery, Process},
     sequence::{Kind, Segment, Settings, Span, Timeline},
 };
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::{
-    io::Write,
     path::Path,
     process::{Command, Stdio},
     sync::Arc,
@@ -22,15 +22,22 @@ struct Reader {
     lut: Option<Arc<Lut>>,
     edit: Edit,
 }
-fn open(c: &Clip, f: usize, deep: bool) -> Result<Decoder> {
+fn open(c: &Clip, f: usize, deep: bool, stride: usize) -> Result<Decoder> {
     if deep {
-        Decoder::new(c, f, true)
+        Decoder::open(c, f, true, true, false, stride)
     } else {
-        Decoder::playback(c, f)
+        Decoder::monitor_stride(c, f, stride)
     }
 }
 impl Reader {
-    fn new(index: usize, part: &Segment, f: usize, output: Settings, deep: bool) -> Result<Self> {
+    fn new(
+        index: usize,
+        part: &Segment,
+        f: usize,
+        output: Settings,
+        deep: bool,
+        rate: f64,
+    ) -> Result<Self> {
         let c =
             Clip::load(&part.source).with_context(|| format!("Open {}", part.source.display()))?;
         ensure!(
@@ -42,7 +49,7 @@ impl Reader {
         let lut = edit.lut.as_deref().map(Lut::read).transpose()?;
         Ok(Self {
             index,
-            decoder: open(&c, f, deep)?,
+            decoder: open(&c, f, deep, part.stride(rate))?,
             clip: c,
             lut,
             edit,
@@ -57,13 +64,38 @@ pub struct Mixer {
     deep: bool,
 }
 impl Mixer {
+    /// A camera or audio change does not invalidate the decoded image.
+    /// Replace the projection settings independently of the video reader.
+    pub fn update(&mut self, old: &Timeline, new: &Timeline) {
+        self.next = None;
+        self.previous = None;
+        self.readers.retain_mut(|r| {
+            let Some((a, b)) = old.clips.get(r.index).zip(new.clips.get(r.index)) else {
+                return false;
+            };
+            if a.source != b.source
+                || a.frames != b.frames
+                || a.fps != b.fps
+                || a.stride(old.fps) != b.stride(new.fps)
+                || a.edit.lut != b.edit.lut
+            {
+                return false;
+            }
+            if !Arc::ptr_eq(&a.edit, &b.edit) || old.output.format != new.output.format {
+                r.edit.clone_from(&b.edit);
+                new.output.apply(&mut r.edit);
+            }
+            true
+        });
+    }
     fn render(
         &mut self,
         t: &Timeline,
         i: usize,
         f: usize,
         dims: (usize, usize),
-    ) -> Result<Vec<u8>> {
+        slot: Option<VideoSlot>,
+    ) -> Result<Delivery> {
         let part = &t.clips[i];
         let f = part.source_frame(f, t.fps);
         let mut r = if let Some(n) = self.readers.iter().position(|r| r.index == i) {
@@ -76,20 +108,51 @@ impl Mixer {
                 .join()
                 .map_err(|_| anyhow::anyhow!("Clip preparation failed"))??
         } else {
-            Reader::new(i, part, f, t.output, self.deep)?
+            Reader::new(i, part, f, t.output, self.deep, t.fps)?
         };
         if !r.decoder.can_display(f) {
-            r.decoder = open(&r.clip, f, self.deep)?;
+            r.decoder = open(&r.clip, f, self.deep, part.stride(t.fps))?;
         }
-        let result = r
-            .decoder
-            .display(&r.clip, f, &r.edit, r.lut.as_deref(), dims);
+        let result = if let Some(slot) = slot {
+            let d = &mut r.decoder;
+            d.advance(f)?;
+            let flow = d.motion.at(&d.frame, &r.clip.rig, f, r.edit.flow);
+            let job = slot
+                .submit(&crate::video::Render {
+                    frame: &d.frame,
+                    rig: &r.clip.rig,
+                    f,
+                    e: &r.edit,
+                    lut: r.lut.as_deref(),
+                    dims,
+                    flow,
+                })
+                .context(PackedError)?;
+            Delivery::Gpu(Box::new(job))
+        } else {
+            Delivery::Bytes(
+                r.decoder
+                    .display(&r.clip, f, &r.edit, r.lut.as_deref(), dims)?,
+                None,
+            )
+        };
         self.readers.push(r);
-        result
+        Ok(result)
     }
-    /// Use one mixer per immutable timeline snapshot.
     pub fn frame(&mut self, t: &Timeline, f: usize, dims: (usize, usize)) -> Result<Vec<u8>> {
-        let spans = t.spans();
+        let (Delivery::Bytes(bytes, _), _) = self.compose(t, &t.spans(), f, dims, None)? else {
+            unreachable!()
+        };
+        Ok(bytes)
+    }
+    fn compose(
+        &mut self,
+        t: &Timeline,
+        spans: &[Span],
+        f: usize,
+        dims: (usize, usize),
+        slot: Option<VideoSlot>,
+    ) -> Result<(Delivery, usize)> {
         let i = spans.partition_point(|s| s.end <= f);
         ensure!(i < spans.len(), "Frame outside timeline");
         let incoming = spans.get(i + 1).filter(|next| next.start <= f);
@@ -112,27 +175,109 @@ impl Mixer {
         {
             let part = t.clips[i + 1].clone();
             let frame = part.source_frame(0, t.fps);
-            let (output, deep) = (t.output, self.deep);
+            let (output, deep, rate) = (t.output, self.deep, t.fps);
             self.next = Some((
                 i + 1,
                 std::thread::spawn(move || {
-                    let mut r = Reader::new(i + 1, &part, frame, output, deep)?;
+                    let mut r = Reader::new(i + 1, &part, frame, output, deep, rate)?;
                     r.decoder.advance(frame)?;
                     Ok(r)
                 }),
             ));
         }
         self.previous = Some(f);
-        let mut a = self.render(t, i, f - spans[i].start, dims)?;
-        if let Some(next) = incoming {
-            let local = f - next.start;
-            let b = self.render(t, i + 1, local, dims)?;
-            let join = t.clips[i].join;
-            let mix = (local as f32 + 1.) / (join.frames as f32 + 1.);
-            blend(&mut a, &b, dims.0, self.deep, join.kind, mix);
-        }
-        Ok(a)
+        let offset = f - spans[i].start;
+        let first = self.render(t, i, offset, dims, slot)?;
+        let Some(next) = incoming else {
+            let mut count = 1;
+            if self.deep {
+                let part = &t.clips[i];
+                let limit = spans[i].end - part.join.frames;
+                let source = part.source_frame(offset, t.fps);
+                while f + count < limit && part.source_frame(offset + count, t.fps) == source {
+                    count += 1;
+                }
+            }
+            return Ok((first, count));
+        };
+        let local = f - next.start;
+        let join = t.clips[i].join;
+        let mix = (local as f32 + 1.) / (join.frames as f32 + 1.);
+        let frame = match first {
+            Delivery::Bytes(mut a, _) => {
+                let Delivery::Bytes(b, _) = self.render(t, i + 1, local, dims, None)? else {
+                    unreachable!()
+                };
+                blend(&mut a, &b, dims.0, self.deep, join.kind, mix);
+                Delivery::Bytes(a, None)
+            }
+            Delivery::Gpu(job) => {
+                // Only overlaps need a scratch copy. Blend directly against
+                // the mapped incoming plane and return the slot to the pool.
+                let mut a = vec![];
+                let slot = job.consume(|data| {
+                    a.extend_from_slice(data);
+                    Ok(())
+                })?;
+                let Delivery::Gpu(job) = self.render(t, i + 1, local, dims, Some(slot))? else {
+                    unreachable!()
+                };
+                let slot = job.consume(|b| {
+                    blend_video(&mut a, b, dims, t.output.hevc, join.kind, mix);
+                    Ok(())
+                })?;
+                Delivery::Bytes(a, Some(Box::new(slot)))
+            }
+        };
+        Ok((frame, 1))
     }
+}
+#[derive(Debug)]
+struct PackedError;
+impl std::fmt::Display for PackedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unsupported packed GPU input")
+    }
+}
+fn weights(kind: Kind, mix: f32) -> (f32, f32) {
+    if kind == Kind::Dip {
+        ((1. - 2. * mix).max(0.), (2. * mix - 1.).max(0.))
+    } else {
+        (1. - mix, mix)
+    }
+}
+fn blend_video(a: &mut [u8], b: &[u8], (w, h): (usize, usize), hevc: bool, kind: Kind, mix: f32) {
+    let stride = if hevc { 2 } else { 1 };
+    let (x, y) = weights(kind, mix);
+    a.par_chunks_exact_mut(w * stride)
+        .zip(b.par_chunks_exact(w * stride))
+        .enumerate()
+        .for_each(|(row, (left, right))| {
+            if kind == Kind::Wipe {
+                let n = (mix * w as f32 * 0.5).round() as usize * 2 * stride;
+                left[..n].copy_from_slice(&right[..n]);
+                return;
+            }
+            // Limited-range black is 16 Y and 128 Cb/Cr, scaled fourfold for P010.
+            let black = (1. - x - y) * if row < h { 16. } else { 128. };
+            if hevc {
+                for (p, q) in left
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(right.as_chunks::<2>().0)
+                {
+                    let v = (u16::from_le_bytes(*p) >> 6) as f32 * x
+                        + (u16::from_le_bytes(*q) >> 6) as f32 * y
+                        + black * 4.;
+                    *p = (((v + 0.5) as u16) << 6).to_le_bytes();
+                }
+            } else {
+                for (p, &q) in left.iter_mut().zip(right) {
+                    *p = (*p as f32 * x + q as f32 * y + black + 0.5) as u8;
+                }
+            }
+        });
 }
 fn blend(a: &mut [u8], b: &[u8], w: usize, deep: bool, kind: Kind, mix: f32) {
     let stride = if deep { 6 } else { 4 };
@@ -144,11 +289,7 @@ fn blend(a: &mut [u8], b: &[u8], w: usize, deep: bool, kind: Kind, mix: f32) {
                 row[..n].copy_from_slice(&right[..n]);
                 return;
             }
-            let (x, y) = if kind == Kind::Dip {
-                ((1. - 2. * mix).max(0.), (2. * mix - 1.).max(0.))
-            } else {
-                (1. - mix, mix)
-            };
+            let (x, y) = weights(kind, mix);
             if deep {
                 for (p, q) in row
                     .as_chunks_mut::<2>()
@@ -178,6 +319,7 @@ struct AudioPart<'a> {
     offset: f64,
     start: f64,
     duration: f64,
+    speed: f64,
     gain: f64,
     fade_in: f64,
     fade_out: f64,
@@ -200,15 +342,26 @@ impl Timeline {
             ensure!(a.path.is_file(), "Missing audio file {}", a.path.display());
             cmd.args([
                 "-ss",
-                &(a.offset + skip).to_string(),
+                &(a.offset + skip * a.speed).to_string(),
                 "-t",
-                &take.to_string(),
+                &(take * a.speed).to_string(),
                 "-i",
             ])
             .arg(a.path);
             let delay = ((a.start - from).max(0.) * 48000.).round() as u64;
+            // Keep each WSOLA pass within the pitch-preserving range.
+            let mut tempo = String::new();
+            let mut rate = a.speed;
+            while rate != 1. {
+                let step = rate.clamp(0.5, 2.);
+                tempo += &format!("atempo={step},");
+                rate /= step;
+            }
+            if a.speed != 1. {
+                tempo += &format!("atrim=duration={take},");
+            }
             let mut chain = format!(
-                "[{}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS+{skip}/TB,volume={}",
+                "[{}:a:0]aresample=48000,aformat=channel_layouts=stereo,{tempo}asetpts=PTS-STARTPTS+{skip}/TB,volume={}",
                 base + n,
                 a.gain / 100.
             );
@@ -237,6 +390,7 @@ impl Timeline {
                     offset: c.start as f64 / c.fps,
                     start: secs(start),
                     duration: secs(end - start),
+                    speed: c.speed,
                     gain: c.volume as f64,
                     fade_in: secs(previous),
                     fade_out: secs(c.join.frames),
@@ -250,6 +404,7 @@ impl Timeline {
                 offset: m.offset,
                 start: m.start,
                 duration: m.duration,
+                speed: 1.,
                 gain: m.volume,
                 fade_in: m.fade_in,
                 fade_out: m.fade_out,
@@ -261,7 +416,7 @@ impl Timeline {
         if n == 0 {
             return Ok(false);
         }
-        filters.push(format!("{inputs}amix=inputs={n}:duration=longest:normalize=0,alimiter=limit=0.97:latency=1,apad,atrim=duration={}[mix]",end-from));
+        filters.push(audio::finish_mix(&inputs, n, end - from));
         cmd.args([
             "-filter_complex",
             &filters.join(";"),
@@ -298,6 +453,22 @@ impl Timeline {
     }
     pub fn export(&self, path: &Path, mut progress: impl FnMut(usize) -> bool) -> Result<()> {
         self.validate()?;
+        let e = self.output.edit();
+        let packed = gpu::can_encode(0, e.dimensions(false), e.hevc, None);
+        match self.encode(path, &mut progress, packed) {
+            Err(e) if packed && e.is::<PackedError>() => {
+                eprintln!("rosmo: {e:#}. Retrying sequence with RGB.");
+                self.encode(path, &mut progress, false)
+            }
+            result => result,
+        }
+    }
+    fn encode(
+        &self,
+        path: &Path,
+        progress: &mut impl FnMut(usize) -> bool,
+        packed: bool,
+    ) -> Result<()> {
         let total = self.total();
         ensure!(total > 0, "Add a clip before exporting");
         ensure!(!path.exists(), "Output already exists");
@@ -308,34 +479,18 @@ impl Timeline {
         )?;
         let e = self.output.edit();
         let dims = e.dimensions(false);
-        let mut enc = media::encoder(&e, false, false, &self.fps.to_string(), self.fps, |cmd| {
+        let mut enc = media::encoder(&e, false, packed, &self.fps.to_string(), self.fps, |cmd| {
             self.audio_graph(cmd, None)
         })?;
         let mut process = Process(enc.arg(temp.path()).stdin(Stdio::piped()).spawn()?);
-        let mut pipe = process.0.stdin.take().unwrap();
         let mut mixer = Mixer {
             deep: true,
             ..Default::default()
         };
-        std::thread::scope(|scope| -> Result<()> {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-            let writer = scope.spawn(move || -> Result<()> {
-                for data in rx {
-                    pipe.write_all(&data).context("Sequence encoder stopped")?;
-                }
-                Ok(())
-            });
-            for f in 0..total {
-                ensure!(progress(f), "Export canceled");
-                let data = mixer.frame(self, f, dims)?;
-                if tx.send(data).is_err() {
-                    break;
-                }
-            }
-            drop(tx);
-            writer
-                .join()
-                .map_err(|_| anyhow::anyhow!("Encoder thread failed"))?
+        let spans = self.spans();
+        media::pump(process.0.stdin.take().unwrap(), packed, total, |f, slot| {
+            ensure!(progress(f), "Export canceled");
+            mixer.compose(self, &spans, f, dims, slot)
         })?;
         ensure!(process.0.wait()?.success(), "FFmpeg sequence export failed");
         ensure!(progress(total), "Export canceled");
@@ -344,5 +499,41 @@ impl Timeline {
         }
         temp.persist_noclobber(path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn packed_black_and_chroma_aligned_wipe() {
+        for hevc in [true, false] {
+            let encode = |y: u8, uv: u8| {
+                let data = [y, y, y, y, y, y, y, y, uv, uv, uv, uv];
+                if hevc {
+                    data.into_iter()
+                        .flat_map(|v| ((v as u16) << 8).to_le_bytes())
+                        .collect::<Vec<_>>()
+                } else {
+                    data.to_vec()
+                }
+            };
+            let b = encode(200, 164);
+            let mut a = encode(60, 92);
+            blend_video(&mut a, &b, (4, 2), hevc, Kind::Dissolve, 0.5);
+            assert_eq!(a, encode(130, 128));
+            blend_video(&mut a, &b, (4, 2), hevc, Kind::Dip, 0.5);
+            assert_eq!(a, encode(16, 128));
+            blend_video(&mut a, &b, (4, 2), hevc, Kind::Wipe, 0.3);
+            let stride = if hevc { 2 } else { 1 };
+            for ((l, r), black) in a
+                .chunks_exact(4 * stride)
+                .zip(b.chunks_exact(4 * stride))
+                .zip(encode(16, 128).chunks_exact(4 * stride))
+            {
+                assert_eq!(&l[..2 * stride], &r[..2 * stride]);
+                assert_eq!(&l[2 * stride..], &black[2 * stride..]);
+            }
+        }
     }
 }

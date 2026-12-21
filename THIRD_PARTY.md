@@ -2,8 +2,16 @@ The DJI metadata field layout, lens projection and attitude conventions in
 src/djmd.rs are based on djmd.py, stitch.py and osvcut.py from
 [ezshrimps/osvcut](https://github.com/ezshrimps/osvcut/tree/140ced89dbd785fbcf6f1a339e6c78a59e8fa164),
 licensed under [Apache 2.0](licenses/osvcut-Apache-2.0.txt). Rosmo implements
-these in Rust with a bounded field reader, normalized intrinsics, a different
+these in Rust with typed protobuf messages, normalized intrinsics, a different
 blend window and direct sampling into the final projection.
+
+[telemetry-parser 0.4.0](https://github.com/AdrianEddy/telemetry-parser)
+reads the metadata track under the [MIT license](licenses/telemetry-parser-MIT.txt).
+Its unmodified MP4 reader is available as
+[mp4parse-patched 0.17.2 source](https://crates.io/api/v1/crates/mp4parse-patched/0.17.2/download)
+under [MPL 2.0](licenses/mp4parse-MPL-2.0.txt).
+[Prost](https://github.com/tokio-rs/prost) decodes the DJI wire format under
+[Apache 2.0](licenses/prost-Apache-2.0.txt).
 
 [Rune](https://github.com/anomalyco/rune) is MIT licensed, copyright Anomaly.
 See licenses/Rune-LICENSE and licenses/Rune-NOTICES.md.

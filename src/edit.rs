@@ -9,6 +9,10 @@ pub struct Edit {
     #[serde(default = "yes")]
     pub flow: bool,
     #[serde(default)]
+    pub easing: u8,
+    #[serde(default)]
+    pub blur: u8,
+    #[serde(default)]
     pub tracking: Option<crate::track::Track>,
     #[serde(default)]
     pub hardware: bool,
@@ -70,6 +74,8 @@ impl Edit {
     pub fn new(frames: usize) -> Self {
         Self {
             flow: true,
+            easing: 0,
+            blur: 0,
             color: crate::color::Color::neutral(1),
             tracking: None,
             hardware: false,
@@ -94,6 +100,8 @@ impl Edit {
         ensure!(
             self.start < self.end
                 && self.end <= frames
+                && self.easing <= 4
+                && self.blur <= 3
                 && self.level <= 2
                 && self.format <= 3
                 && self.size <= 3
@@ -188,7 +196,13 @@ impl Edit {
         match (i.checked_sub(1).map(|j| self.keys[j]), self.keys.get(i)) {
             (Some((a, x)), Some(&(b, y))) => {
                 let t = (f - a) as f32 / (b - a) as f32;
-                let t = t * t * (3. - 2. * t);
+                let t = match self.easing {
+                    1 => t,
+                    2 => t * t,
+                    3 => t * (2. - t),
+                    4 => 0.,
+                    _ => t * t * (3. - 2. * t),
+                };
                 std::array::from_fn(|i| {
                     let delta = y[i] - x[i];
                     if i == 0 {
@@ -345,4 +359,19 @@ fn portrait_preserves_camera_span_and_legacy_size() {
     assert_eq!(first, e);
     e.format = 3;
     assert_eq!(e.monitor(false, false), (3072, 1536));
+}
+
+#[test]
+fn eased_angles_cross_the_seam() {
+    let mut e = Edit::new(11);
+    e.keys = vec![(0, [170., 0., 0., 80.]), (10, [-170., 20., 0., 90.])];
+    for (mode, expected) in [(0, 2.08), (1, 4.), (2, 0.8), (3, 7.2), (4, 0.)] {
+        e.easing = mode;
+        let cam = e.at(2);
+        assert!((cam[0] - 170. - expected).abs() < 0.0001);
+        assert!((cam[1] - expected).abs() < 0.0001);
+        assert_eq!(e.at(10)[0], -170.);
+    }
+    e.blur = 4;
+    assert!(e.validate(11).is_err());
 }

@@ -157,10 +157,40 @@ impl Render<'_> {
         let (rig, f, e) = (self.rig, self.f, self.e);
         rig.pose(f, e.level) * crate::track::orientation(e.at(f))
     }
+    // The virtual shutter moves through the current image only. Hold the
+    // physical sensor pose fixed, so stabilization doesn't add blur.
+    pub(crate) fn motion(&self) -> Option<Mat3> {
+        let e = self.e;
+        if e.blur == 0 || e.easing == 4 {
+            return None;
+        }
+        let lo = self.f.saturating_sub(1).max(e.start);
+        let hi = (self.f + 1).min(e.end.saturating_sub(1));
+        if hi <= lo {
+            return None;
+        }
+        let pose = self.rig.pose(self.f, e.level);
+        let zoom = |cam: [f32; 4]| (cam[3].to_radians() * 0.5).tan();
+        let base = zoom(e.at(self.f));
+        let matrix = |f| {
+            let cam = e.at(f);
+            let z = if e.format == 3 { 1. } else { zoom(cam) / base };
+            Mat3::from_quat(pose * crate::track::orientation(cam))
+                * Mat3::from_diagonal(Vec3::new(z, 1., z))
+        };
+        let shutter = match e.blur {
+            1 => 0.25,
+            2 => 0.5,
+            _ => 1.,
+        };
+        let delta = (matrix(hi) - matrix(lo)) * (shutter / (hi - lo) as f32);
+        (!delta.abs_diff_eq(Mat3::ZERO, 1e-6)).then_some(delta)
+    }
     fn draw<const DEEP: bool>(&self) -> Vec<u8> {
         let (rig, f, e, lut, (w, h)) = (self.rig, self.f, self.e, self.lut, self.dims);
         let fov = e.at(f)[3].to_radians();
         let rot = Mat3::from_quat(self.rotation());
+        let motion = self.motion();
         let mats = rig.lenses.each_ref().map(|l| Mat3::from_quat(l.rotation));
         let grade = Grade::new(e, lut);
         let table = crate::color::compiled(e, lut);
@@ -187,35 +217,48 @@ impl Render<'_> {
                     } else {
                         Vec3::new((x as f32 + 0.5 - w as f32 * 0.5) * zoom, 1., v * zoom)
                     };
-                    let mut pixel = Vec3::ZERO;
-                    let mut weight = 0.;
-                    let body = (rot * ray).normalize();
-                    let color = if rig.projection != 0. {
-                        self.frame.projected::<DEEP>(body, rig.projection)
-                    } else {
-                        let (shift, seam) = self.flow.warp(body);
-                        let off = Vec3::Y * shift;
-                        let rays = [body - off, body + off];
-                        for (j, m) in mats.iter().enumerate() {
-                            let dir = *m * rays[j];
-                            let (uv, a) = rig.lenses[j].project(dir.normalize());
-                            let a = if !self.flow.0.is_empty() && body.y.abs() < 0.05 {
-                                let t = (0.5 + (body.y - seam) * if j == 0 { -80. } else { 80. })
+                    let sample = |body: Vec3| {
+                        let mut pixel = Vec3::ZERO;
+                        let mut weight = 0.;
+
+                        let color = if rig.projection != 0. {
+                            self.frame.projected::<DEEP>(body, rig.projection)
+                        } else {
+                            let (shift, seam) = self.flow.warp(body);
+                            let off = Vec3::Y * shift;
+                            let rays = [body - off, body + off];
+                            for (j, m) in mats.iter().enumerate() {
+                                let dir = *m * rays[j];
+                                let (uv, a) = rig.lenses[j].project(dir.normalize());
+                                let a = if !self.flow.0.is_empty() && body.y.abs() < 0.05 {
+                                    let t = (0.5
+                                        + (body.y - seam) * if j == 0 { -80. } else { 80. })
                                     .clamp(0., 1.);
-                                t * t * (3. - 2. * t)
-                            } else {
-                                a
-                            };
-                            if a > 0. {
-                                pixel += self.frame.sample::<DEEP>(uv, j) * a;
-                                weight += a
+                                    t * t * (3. - 2. * t)
+                                } else {
+                                    a
+                                };
+                                if a > 0. {
+                                    pixel += self.frame.sample::<DEEP>(uv, j) * a;
+                                    weight += a
+                                }
                             }
-                        }
-                        pixel / weight.max(1e-6)
+                            pixel / weight.max(1e-6)
+                        };
+                        table
+                            .as_ref()
+                            .map_or_else(|| grade.apply(color), |l| l.apply(color))
                     };
-                    let rgb = table
-                        .as_ref()
-                        .map_or_else(|| grade.apply(color), |l| l.apply(color));
+                    let center = rot * ray;
+                    let rgb = if let Some(m) = motion {
+                        let step = m * ray * 0.2;
+                        (-2..=2)
+                            .map(|i| sample((center + step * i as f32).normalize()))
+                            .sum::<Vec3>()
+                            * 0.2
+                    } else {
+                        sample(center.normalize())
+                    };
                     if DEEP {
                         for (out, c) in dst.as_chunks_mut::<2>().0.iter_mut().zip(rgb.to_array()) {
                             out.copy_from_slice(&((c * 65535. + 0.5) as u16).to_le_bytes());

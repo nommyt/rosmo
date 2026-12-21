@@ -15,6 +15,7 @@ fn segment(fps: f64, frames: usize) -> Segment {
         end: frames,
         edit: Edit::new(frames).into(),
         has_audio: true,
+        speed: 1.,
         volume: 100.,
         join: Join::default(),
     }
@@ -177,4 +178,193 @@ fn sequence_cli() {
             .unwrap()
     };
     assert!(peak(0, 9000) < 30 && peak(15000, 30000) > 500 && peak(64000, 70000) < 30);
+}
+
+#[test]
+fn retiming_and_snapshot_isolation() {
+    let mut t = Timeline::default();
+    t.insert(0, segment(30., 120)).unwrap();
+    let mut old = serde_json::to_value(&t).unwrap();
+    for key in ["easing", "blur"] {
+        old["clips"][0]["edit"].as_object_mut().unwrap().remove(key);
+    }
+    old["clips"][0].as_object_mut().unwrap().remove("speed");
+    let t: Timeline = serde_json::from_value(old).unwrap();
+    assert_eq!(t.clips[0].speed, 1.);
+    assert_eq!(t.clips[0].edit.blur, 0);
+    assert_eq!(t.clips[0].edit.easing, 0);
+    for speed in [0.25, 0.5, 0.75, 1., 1.5, 2., 8.] {
+        let mut t = t.clone();
+        t.change(Change::Speed { index: 0, speed }).unwrap();
+        let total = t.total();
+        assert_eq!(total, (120. / speed).round() as usize);
+        let c = &t.clips[0];
+        let frames: Vec<_> = (0..total).map(|n| c.source_frame(n, t.fps)).collect();
+        assert!(frames.windows(2).all(|p| p[0] <= p[1] && p[1] < 120));
+        if speed == 0.25 {
+            assert_eq!(&frames[..5], &[0, 0, 0, 0, 1]);
+        }
+        t.change(Change::Split {
+            index: 0,
+            frame: 60,
+        })
+        .unwrap();
+        assert_eq!(t.total(), total);
+        assert_eq!(t.clips[1].speed, speed);
+        t.change(Change::Motion {
+            index: 1,
+            easing: Some(3),
+            blur: Some(2),
+        })
+        .unwrap();
+        assert_eq!(t.clips[0].edit.blur, 0);
+        assert_eq!(t.clips[1].edit.blur, 2);
+    }
+    for speed in [0., -1., 0.249, 8.1, f64::NAN] {
+        assert!(t.clone().change(Change::Speed { index: 0, speed }).is_err());
+    }
+    let mut t = t.clone();
+    t.insert(1, segment(60., 120)).unwrap();
+    t.change(Change::Speed {
+        index: 1,
+        speed: 0.5,
+    })
+    .unwrap();
+    assert_eq!(t.total(), 240);
+    t.change(Change::Transition {
+        index: 0,
+        kind: Kind::Dip,
+        frames: 12,
+    })
+    .unwrap();
+    assert!(
+        t.change(Change::Speed {
+            index: 1,
+            speed: 8.
+        })
+        .is_err()
+    );
+}
+
+#[test]
+#[ignore = "Requires ROSMO_TEST_CLIP"]
+fn monitor_reuse() -> anyhow::Result<()> {
+    use rosmo::{composite::Mixer, media::Clip};
+    use std::time::Instant;
+    let path = std::env::var_os("ROSMO_TEST_CLIP").unwrap();
+    let clip = Clip::load(path.as_ref())?;
+    let mut c = segment(clip.fps, clip.frames);
+    c.source = path.into();
+    let mut doc = Timeline::default();
+    doc.insert(0, c)?;
+    let dims = (2560, 1440);
+    let mut mixer = Mixer::default();
+    let expected = mixer.frame(&doc, 24, dims)?;
+    for reuse in [false, true] {
+        let mut elapsed = std::time::Duration::ZERO;
+        for gain in 1..=6 {
+            let mut next = doc.clone();
+            next.change(Change::Volume {
+                index: 0,
+                volume: gain as f32,
+            })
+            .unwrap();
+            let started = Instant::now();
+            if reuse {
+                mixer.update(&doc, &next);
+            } else {
+                mixer = Mixer::default();
+            }
+            let got = mixer.frame(&next, 24, dims)?;
+            elapsed += started.elapsed();
+            assert!(expected == got);
+            doc = next;
+        }
+        eprintln!("six 1440p volume edits reuse={reuse} {elapsed:?}");
+    }
+    mixer.frame(&doc, 25, dims)?;
+    assert!(expected == mixer.frame(&doc, 24, dims)?);
+    let mut next = doc.clone();
+    std::sync::Arc::make_mut(&mut next.clips[0].edit).camera[0] += 65.;
+    mixer.update(&doc, &next);
+    assert!(expected != mixer.frame(&next, 24, dims)?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires FFmpeg"]
+fn retimed_camera_audio_preserves_pitch() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let output = rosmo::media::tool("ffmpeg")
+        .current_dir(root)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=12:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=2:r=48000",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "tone.mp4",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rosmo"))
+            .current_dir(root)
+            .args(["agent", "timeline", "."])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let batch = json!({"revision":0,"ops":[{"op":"add","source":"tone.mp4"},{"op":"split","index":0,"frame":12},
+    {"op":"speed","index":0,"speed":0.5},{"op":"speed","index":1,"speed":2.0},{"op":"motion","index":0,"blur":2,"easing":1},{"op":"output","size":0,"quality":0}]});
+    fs::write(root.join("patch.json"), batch.to_string()).unwrap();
+    let result = cli(&["edit", "patch.json"]);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["frames"], 30, "{report}");
+    assert_eq!(report["clips"][0]["blur"], 2);
+    let result = cli(&["export", "retime.mp4"]);
+    assert!(result.status.success(), "{result:?}");
+    let audio = rosmo::media::tool("ffmpeg")
+        .current_dir(root)
+        .args([
+            "-v",
+            "error",
+            "-i",
+            "retime.mp4",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-f",
+            "s16le",
+            "-",
+        ])
+        .output()
+        .unwrap()
+        .stdout;
+    let samples = audio
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b))
+        .collect::<Vec<_>>();
+    assert!(samples.len().abs_diff(120000) < 1024);
+    for start in [24000, 100800] {
+        let n = samples[start..start + 12000]
+            .windows(2)
+            .filter(|v| v[0] < 0 && v[1] >= 0)
+            .count();
+        assert!(n.abs_diff(110) < 4, "{} Hz", n * 4);
+    }
 }

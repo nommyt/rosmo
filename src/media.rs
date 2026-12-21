@@ -1,3 +1,4 @@
+use crate::gpu::{Packet, VideoSlot};
 use crate::{color::Lut, djmd::Rig, edit::Edit, video::Frame};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -168,7 +169,39 @@ impl Clip {
         self.proxy.as_deref().unwrap_or(&self.path)
     }
 }
+fn metadata_track(path: &Path) -> Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut packets = Vec::new();
+    let mut overflow = false;
+    telemetry_parser::util::get_metadata_track_samples(
+        &mut file,
+        len,
+        true,
+        |_, data, _, _| {
+            if packets.len().saturating_add(data.len()) <= 128_000_000 {
+                packets.extend_from_slice(data);
+            } else {
+                overflow = true;
+            }
+        },
+        Default::default(),
+    )?;
+    ensure!(
+        !overflow && !packets.is_empty(),
+        "Missing or oversized DJI metadata track"
+    );
+    Ok(packets)
+}
 fn read_rig(path: &Path) -> Result<Rig> {
+    // Seek to the DJMD samples directly, particularly when no proxy is
+    // available. FFmpeg also understands some atypical container layouts.
+    if let Ok(rig) = metadata_track(path).and_then(|bytes| Rig::parse(&bytes)) {
+        return Ok(rig);
+    }
+    read_rig_ffmpeg(path)
+}
+fn read_rig_ffmpeg(path: &Path) -> Result<Rig> {
     let out = ffmpeg()
         .arg("-i")
         .arg(path)
@@ -215,6 +248,7 @@ impl Prefetch {
 pub struct Decoder {
     history: std::collections::VecDeque<(Frame, crate::flow::History)>,
     retain: usize,
+    stride: usize,
     prefetch: Option<Prefetch>,
     child: Process,
     pub next: usize,
@@ -223,12 +257,15 @@ pub struct Decoder {
 }
 impl Decoder {
     pub fn new(c: &Clip, start: usize, deep: bool) -> Result<Self> {
-        Self::open(c, start, deep, deep, false)
+        Self::open(c, start, deep, deep, false, 1)
     }
-    /// Keep recent frames only for the interactive source monitor. The
+    /// Keep recent frames only for interactive monitors. The
     /// streaming exporter and tracker never allocate this rewind window.
     pub fn monitor(c: &Clip, start: usize) -> Result<Self> {
-        let mut d = Self::playback(c, start)?;
+        Self::monitor_stride(c, start, 1)
+    }
+    pub(crate) fn monitor_stride(c: &Clip, start: usize, stride: usize) -> Result<Self> {
+        let mut d = Self::open(c, start, true, false, false, stride)?;
         let mb = std::env::var("ROSMO_REWIND_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -238,7 +275,9 @@ impl Decoder {
         Ok(d)
     }
     pub fn can_display(&self, f: usize) -> bool {
-        f + 1 + self.history.len() >= self.next && f <= self.next + 12
+        f + self.stride * (usize::from(self.frame.id != 0) + self.history.len()) >= self.next
+            && f <= self.next + self.stride * 12
+            && f.abs_diff(self.next).is_multiple_of(self.stride)
     }
     pub fn display(
         &mut self,
@@ -248,8 +287,12 @@ impl Decoder {
         lut: Option<&Lut>,
         dims: (usize, usize),
     ) -> Result<Vec<u8>> {
-        let (frame, motion) = if f + 1 < self.next {
-            let index = self.next - 2 - f;
+        ensure!(
+            f.abs_diff(self.next).is_multiple_of(self.stride),
+            "Frame outside playback cadence"
+        );
+        let (frame, motion) = if f + self.stride < self.next {
+            let index = (self.next - f) / self.stride - 2;
             let (frame, motion) = self
                 .history
                 .get_mut(index)
@@ -263,9 +306,16 @@ impl Decoder {
         Ok(frame.with_flow(&c.rig, f, e, lut, dims, flow))
     }
     pub fn playback(c: &Clip, start: usize) -> Result<Self> {
-        Self::open(c, start, true, false, false)
+        Self::open(c, start, true, false, false, 1)
     }
-    fn open(c: &Clip, start: usize, original: bool, deep: bool, still: bool) -> Result<Self> {
+    pub(crate) fn open(
+        c: &Clip,
+        start: usize,
+        original: bool,
+        deep: bool,
+        still: bool,
+        stride: usize,
+    ) -> Result<Self> {
         let proxy = !original && c.proxy.is_some();
         let path = if proxy { c.preview_path() } else { &c.path };
         let side = if original { c.side } else { 1024 };
@@ -290,12 +340,16 @@ impl Decoder {
         };
         let p010 = original && c.native_709 && std::env::var_os("ROSMO_RGB").is_none();
         let pix = if deep { "rgb48le" } else { "rgb24" };
+        filter += &format!("fps={},", c.rate);
+        if stride > 1 {
+            filter += &format!("select='not(mod(n,{stride}))',");
+            cmd.args(["-fps_mode", "passthrough"]);
+        }
         if p010 {
-            filter += &format!("fps={},format=p010le[out]", c.rate);
+            filter += "format=p010le[out]";
         } else {
             filter += &format!(
-                "fps={},scale={}:{}:in_color_matrix=bt709:flags=bicubic,format={pix}[out]",
-                c.rate,
+                "scale={}:{}:in_color_matrix=bt709:flags=bicubic,format={pix}[out]",
                 side * 2,
                 side
             );
@@ -325,6 +379,7 @@ impl Decoder {
         Ok(Self {
             history: Default::default(),
             retain: 0,
+            stride,
             prefetch,
             child: Process(child),
             next: start,
@@ -339,7 +394,10 @@ impl Decoder {
         })
     }
     pub fn advance(&mut self, f: usize) -> Result<()> {
-        ensure!(f + 1 >= self.next, "Decoder needs a seek");
+        ensure!(
+            f + self.stride >= self.next && f.abs_diff(self.next).is_multiple_of(self.stride),
+            "Decoder needs a seek"
+        );
         while self.next <= f {
             let result = if let Some(p) = &self.prefetch {
                 p.ready
@@ -376,7 +434,7 @@ impl Decoder {
             };
             result.with_context(|| format!("Cannot decode frame {}", self.next))?;
             self.frame.fresh();
-            self.next += 1;
+            self.next += self.stride;
         }
         Ok(())
     }
@@ -435,7 +493,7 @@ fn samples(c: &Clip, frames: &[usize], mut visit: impl FnMut(usize, &Frame) -> b
             scope.spawn(move || {
                 for i in (lane..frames.len()).step_by(workers) {
                     let f = frames[i];
-                    let frame = Decoder::open(c, f, false, false, true).and_then(|mut d| {
+                    let frame = Decoder::open(c, f, false, false, true, 1).and_then(|mut d| {
                         d.advance(f)?;
                         Ok(d.frame)
                     });
@@ -528,7 +586,7 @@ pub(crate) fn write_png(path: &Path, w: usize, h: usize, data: &[u8], deep: bool
     Ok(())
 }
 pub fn snapshot(c: &Clip, e: &Edit, lut: Option<&Lut>, frame: usize, path: &Path) -> Result<()> {
-    let mut d = Decoder::open(c, frame, true, true, true)?;
+    let mut d = Decoder::open(c, frame, true, true, true, 1)?;
     d.advance(frame)?;
     let (w, h) = e.dimensions(false);
     let mut data = d.frame.render(&c.rig, frame, e, lut, (w, h));
@@ -657,6 +715,71 @@ pub(crate) fn encoder(
     }
     Ok(enc)
 }
+pub(crate) enum Delivery {
+    Gpu(Box<Packet>),
+    Bytes(Vec<u8>, Option<Box<VideoSlot>>),
+}
+/// Two slots overlap GPU work and encoder I/O. Keep the readback mapped
+/// for repeated frames instead of re-rendering or copying the image.
+pub(crate) fn pump(
+    mut pipe: impl Write + Send,
+    packed: bool,
+    total: usize,
+    mut render: impl FnMut(usize, Option<VideoSlot>) -> Result<(Delivery, usize)>,
+) -> Result<()> {
+    std::thread::scope(|scope| -> Result<()> {
+        let (frames, queue) = mpsc::sync_channel::<(Delivery, usize)>(1);
+        let (recycle, available) = mpsc::channel();
+        if packed {
+            for _ in 0..2 {
+                recycle.send(VideoSlot::empty()).unwrap();
+            }
+        }
+        let writer = scope.spawn(move || -> Result<()> {
+            for (frame, count) in queue {
+                let mut write = |bytes: &[u8]| -> Result<()> {
+                    for _ in 0..count {
+                        pipe.write_all(bytes)
+                            .context("Encoder stopped. Check disk space and FFmpeg codecs")?;
+                    }
+                    Ok(())
+                };
+                let slot = match frame {
+                    Delivery::Gpu(job) => Some(job.consume(write)?),
+                    Delivery::Bytes(bytes, slot) => {
+                        write(&bytes)?;
+                        slot.map(|s| *s)
+                    }
+                };
+                if let Some(slot) = slot {
+                    let _ = recycle.send(slot);
+                }
+            }
+            Ok(())
+        });
+        let mut done = 0;
+        while done < total {
+            let slot = if packed {
+                let Ok(s) = available.recv() else { break };
+                Some(s)
+            } else {
+                None
+            };
+            let (frame, n) = render(done, slot)?;
+            ensure!(n > 0 && n <= total - done, "Invalid frame count");
+            if frames.send((frame, n)).is_err() {
+                break;
+            }
+            done += n;
+        }
+        drop(frames);
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("Encoder thread failed"))??;
+        ensure!(done == total, "Incomplete video");
+        Ok(())
+    })
+}
 pub fn encode(
     c: &Clip,
     edit: &Edit,
@@ -677,52 +800,22 @@ pub fn encode(
     } else {
         Decoder::new(c, edit.start, true)?
     };
-    let packed = crate::gpu::can_encode(&dec.frame, (w, h), edit.hevc, lut);
+    let packed = crate::gpu::can_encode(dec.frame.data.len(), (w, h), edit.hevc, lut);
     let mut enc = encoder(edit, preview, packed, &c.rate, c.fps, |enc| {
         crate::audio::mix(enc, c, edit, edit.start, false)
     })?;
     let mut proc = Process(enc.arg(temp.path()).stdin(Stdio::piped()).spawn()?);
-    let mut pipe = proc.0.stdin.take().unwrap();
-    // At most one rendered frame waits behind the writer. Preserve order
-    // and propagate broken pipes before publishing the temporary file.
-    std::thread::scope(|scope| -> Result<()> {
-        use crate::gpu::{Packet, VideoSlot};
-        enum Output {
-            Gpu(Box<Packet>),
-            Rgb(Vec<u8>),
-        }
-        let (frames, queue) = mpsc::sync_channel::<Output>(1);
-        let (recycle, available) = mpsc::channel();
-        let writer = scope.spawn(move || -> Result<()> {
-            for frame in queue {
-                match frame {
-                    Output::Gpu(job) => {
-                        let slot = job.write(&mut pipe).context("Writing GPU frame")?;
-                        let _ = recycle.send(slot);
-                    }
-                    Output::Rgb(bytes) => pipe
-                        .write_all(&bytes)
-                        .context("Encoder stopped. Check disk space and FFmpeg codecs")?,
-                }
-            }
-            Ok(())
-        });
-        let mut count = 0;
-        for f in edit.start..edit.end {
-            if !progress(f - edit.start) {
-                bail!("Export canceled")
-            }
+    pump(
+        proc.0.stdin.take().unwrap(),
+        packed,
+        edit.end - edit.start,
+        |offset, slot| {
+            ensure!(progress(offset), "Export canceled");
+            let f = edit.start + offset;
             dec.advance(f)?;
             let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
-            let frame = if packed {
-                let slot = if count < 2 {
-                    VideoSlot::empty()
-                } else if let Ok(slot) = available.recv() {
-                    slot
-                } else {
-                    break;
-                };
-                let r = crate::video::Render {
+            let output = if let Some(slot) = slot {
+                Delivery::Gpu(Box::new(slot.submit(&crate::video::Render {
                     frame: &dec.frame,
                     rig: &c.rig,
                     f,
@@ -730,23 +823,16 @@ pub fn encode(
                     lut,
                     dims: (w, h),
                     flow,
-                };
-                Output::Gpu(Box::new(slot.submit(&r)?))
+                })?))
             } else {
-                Output::Rgb(dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow))
+                Delivery::Bytes(
+                    dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow),
+                    None,
+                )
             };
-            if frames.send(frame).is_err() {
-                break;
-            }
-            count += 1;
-        }
-        drop(frames);
-        writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("Encoder thread failed"))??;
-        ensure!(count == edit.end - edit.start, "Incomplete video");
-        Ok(())
-    })?;
+            Ok((output, 1))
+        },
+    )?;
     ensure!(proc.0.wait()?.success(), "FFmpeg encode failed");
     if !progress(edit.end - edit.start) {
         bail!("Export canceled")
@@ -831,6 +917,48 @@ pub(crate) fn tag_panorama(mut file: &File) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "Requires ROSMO_TEST_CLIP"]
+    fn native_djmd_matches_ffmpeg() -> Result<()> {
+        let path = PathBuf::from(std::env::var_os("ROSMO_TEST_CLIP").unwrap());
+        for source in [path.clone(), path.with_extension("LRF")] {
+            if !source.exists() {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let bytes = metadata_track(&source)?;
+            let mut a = Rig::parse(&bytes)?;
+            let native = started.elapsed();
+            let started = std::time::Instant::now();
+            let mut b = read_rig_ffmpeg(&source)?;
+            let ff = started.elapsed();
+            eprintln!(
+                "{} native metadata + calibration {native:?} vs FFmpeg {ff:?}",
+                source.display()
+            );
+            a.stabilize(30.);
+            b.stabilize(30.);
+            let n = Clip::load(&path)?.frames;
+            for i in 0..n {
+                assert_eq!(a.pose(i, 1), b.pose(i, 1));
+            }
+        }
+        let c = Clip::load(&path)?;
+        let mut full = Decoder::new(&c, 2, true)?;
+        let mut fast = Decoder::open(&c, 2, true, true, false, 4)?;
+        let mut monitor = Decoder::monitor_stride(&c, 2, 4)?;
+        for f in [2, 6, 10] {
+            full.advance(f)?;
+            fast.advance(f)?;
+            assert!(full.frame.data == fast.frame.data);
+            monitor.advance(f)?;
+            assert!(!monitor.can_display(f + 1));
+            if f > 2 && monitor.retain > 0 {
+                assert!(monitor.can_display(f - 4));
+            }
+        }
+        Ok(())
+    }
+    #[test]
     #[ignore = "Set ROSMO_TEST_CLIP to a short dual-lens OSV"]
     fn round_trip_osv() -> Result<()> {
         let c = Clip::load(Path::new(
@@ -870,7 +998,9 @@ mod tests {
             assert_eq!(video.rig.projection, projection);
             let mut d = Decoder::new(&video, 0, false)?;
             d.advance(0)?;
-            let view = Edit::new(video.frames);
+            let mut view = Edit::new(video.frames);
+            view.blur = 2;
+            view.keys = vec![(0, [0., 0., 0., 90.]), (1, [5., 0., 0., 95.])];
             let flow = crate::flow::Flow::new(&d.frame, &video.rig, true);
             assert!(flow.0.is_empty());
             let r = crate::video::Render {

@@ -95,7 +95,16 @@ fn pixel(x:u32,y:u32)->vec3f{
         let b=pt.y*3.141592654/wh.y;
         ray=vec3f(sin(a)*cos(b),cos(a)*cos(b),sin(b));
     }
-    let body=normalize(matrix(2u)*ray);
+    let center=matrix(2u)*ray;
+    if p[24].w==0. {return sample_body(normalize(center));}
+    let step=(matrix(24u)*ray)*0.2;
+    var total=vec3f(0.);
+    for(var i=-2;i<=2;i++){
+        total+=sample_body(normalize(center+step*f32(i)));
+    }
+    return total*0.2;
+}
+fn sample_body(body:vec3f)->vec3f{
     let projection=p[23].w;
     if projection!=0. {
         var uv=vec2f(0.);

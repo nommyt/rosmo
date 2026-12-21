@@ -28,11 +28,11 @@ fn schema() -> Value {
             "status JOB_DIRECTORY","cancel JOB_DIRECTORY",
             "timeline DIRECTORY [show|inspect]","timeline DIRECTORY edit PATCH.json|-","timeline DIRECTORY still FRAME OUTPUT.png","timeline DIRECTORY export [OUTPUT.mp4] [--background JOB_DIRECTORY]"
         ],
-        "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","remove index","transition index kind frames","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":["cut","dissolve","wipe","dip"],"units":"Zero-based. Trim and split use source frames. Transition after index uses output frames. Music times in seconds, volume in percent."},
+        "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","remove index","transition index kind frames","speed index speed (0.25 to 8)","motion index [easing,blur]","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":["cut","dissolve","wipe","dip"],"units":"Zero-based. Trim and split use source frames. Transition after index uses output frames. Music times in seconds, volume in percent."},
         "patch_example":{"revision":0,"preset":"reels","set":{"start":0,"end":60,"color":{"profile":1,"mix":65},"hardware":true},"keyframe":{"frame":0,"camera":[0,0,0,48]}},
         "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt] on active track","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
         "edit":Edit::new(120),"units":{"start":"inclusive frame","end":"exclusive frame","camera":["yaw degrees","pitch degrees","roll degrees","horizontal field of view degrees"],"track":"normalized XY corners in the uncropped monitor","audio":"seconds","file_paths":"resolved from current working directory"},
-        "fields":{"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
+        "fields":{"easing":["smooth","linear","ease-in","ease-out","hold"],"blur":["off","90°","180°","360°"],"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
         "background":"Use a new job directory. Status contains state, completed and total. Terminal states are done, canceled and failed. Jobs use a snapshot of the edit.",
     })
 }
@@ -355,6 +355,7 @@ pub(crate) fn segment(c: &media::Clip, e: Edit) -> Segment {
         start: e.start,
         end: e.end,
         has_audio: c.has_audio,
+        speed: 1.,
         volume: if c.has_audio && e.audio {
             e.sound.original.min(200.)
         } else {
@@ -442,7 +443,7 @@ fn timeline(root: &Path, args: &[String]) -> Result<Value> {
         }
         _ => bail!("See rosmo agent schema for timeline operations"),
     }
-    let clips:Vec<_>=t.clips.iter().zip(t.spans()).enumerate().map(|(index,(c,s))|json!({"index":index,"source":c.source,"fps":c.fps,"trim":[c.start,c.end],"range":[s.start,s.end],"transition":c.join,"has_audio":c.has_audio,"volume":c.volume})).collect();
+    let clips:Vec<_>=t.clips.iter().zip(t.spans()).enumerate().map(|(index,(c,s))|json!({"index":index,"source":c.source,"fps":c.fps,"speed":c.speed,"easing":c.edit.easing,"blur":c.edit.blur,"trim":[c.start,c.end],"range":[s.start,s.end],"transition":c.join,"has_audio":c.has_audio,"volume":c.volume})).collect();
     Ok(
         json!({"revision":t.revision,"frames":t.total(),"fps":t.fps,"duration":t.total() as f64/t.fps,"clips":clips,"music":t.music,"output":t.output,"dimensions":t.output.edit().dimensions(false)}),
     )

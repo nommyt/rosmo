@@ -137,12 +137,24 @@ pub fn inspector(s: &State, h: f32) -> El {
                     .child(mono(
                         format!(
                             "{:.2} s   ·   {:.2} fps",
-                            (part.end - part.start) as f64 / part.fps,
+                            part.len_at(t.fps) as f64 / t.fps,
                             part.fps
                         ),
                         12.,
                         MINT,
                     ))
+                    .child(step("Speed", format!("{}×", part.speed), move |s, d| {
+                        let speed = s.studio.doc.clips[i].speed;
+                        let rates = [0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4., 6., 8.];
+                        let next = if d > 0 {
+                            rates.into_iter().find(|&v| v > speed)
+                        } else {
+                            rates.into_iter().rev().find(|&v| v < speed)
+                        };
+                        if let Some(speed) = next {
+                            s.studio.change(Change::Speed { index: i, speed });
+                        }
+                    }))
                     .child(step("In frame", part.start.to_string(), move |s, d| {
                         s.studio.change(Change::Trim {
                             index: i,
@@ -219,6 +231,33 @@ pub fn inspector(s: &State, h: f32) -> El {
                 } else {
                     pane = pane.child(label("Add another clip for a transition.", 12., 450., DIM));
                 }
+                pane = pane
+                    .child(heading("Keyframe easing"))
+                    .child(segment(
+                        "sequence-ease",
+                        ["Smooth", "Linear", "In", "Out", "Hold"],
+                        part.edit.easing,
+                        |s, i| {
+                            s.studio.change(Change::Motion {
+                                index: s.studio.index,
+                                easing: Some(i),
+                                blur: None,
+                            })
+                        },
+                    ))
+                    .child(heading("Camera motion blur"))
+                    .child(segment(
+                        "sequence-blur",
+                        ["Off", "90°", "180°", "360°"],
+                        part.edit.blur,
+                        |s, i| {
+                            s.studio.change(Change::Motion {
+                                index: s.studio.index,
+                                easing: None,
+                                blur: Some(i),
+                            })
+                        },
+                    ));
                 pane = pane.child(btn("remove-part", "Remove from timeline", move |s| {
                     s.studio.change(Change::Remove { index: i })
                 }));
@@ -399,7 +438,7 @@ fn drag(s: &mut State, d: &mut Drag) {
     let i = st.index;
     let c = &st.doc.clips[i];
     let dt = d.dx as f64 / d.w as f64 * st.span() as f64 / st.doc.fps;
-    let delta = (dt * c.fps).round() as isize;
+    let delta = (dt * c.fps * c.speed).round() as isize;
     let start = c.start.saturating_add_signed(delta).min(c.end - 1);
     let end = c
         .end
@@ -593,7 +632,11 @@ pub fn timeline(s: &State, w: f32) -> El {
                         LIGHT,
                     ))
                     .child(mono(
-                        format!("{:.2} s", (p.end - p.start) as f64 / t.fps),
+                        format!(
+                            "{:.2} s  ·  {}×",
+                            (p.end - p.start) as f64 / t.fps,
+                            t.clips[i].speed
+                        ),
                         11.,
                         accent,
                     )),

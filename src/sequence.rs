@@ -30,6 +30,8 @@ pub struct Segment {
     pub source: PathBuf,
     pub frames: usize,
     pub fps: f64,
+    #[serde(default = "normal_speed")]
+    pub speed: f64,
     pub start: usize,
     pub end: usize,
     pub edit: Arc<Edit>,
@@ -38,18 +40,38 @@ pub struct Segment {
     pub volume: f32,
     pub join: Join,
 }
+fn normal_speed() -> f64 {
+    1.
+}
 fn default_audio() -> bool {
     true
 }
 impl Segment {
+    // Integer decimation can happen in FFmpeg before raw frames cross
+    // the process boundary. Nonuniform cadence stays in the Rust sampler.
+    pub(crate) fn stride(&self, rate: f64) -> usize {
+        let ratio = self.fps * self.speed / rate;
+        if ratio >= 2. && ratio.fract() == 0. && ratio <= 64. {
+            ratio as usize
+        } else {
+            1
+        }
+    }
     pub fn len_at(&self, rate: f64) -> usize {
-        let at = |n: usize| (n as f64 * rate / self.fps).round() as usize;
+        let at = |n: usize| (n as f64 * rate / (self.fps * self.speed)).round() as usize;
         at(self.end).saturating_sub(at(self.start))
     }
     pub fn source_frame(&self, local: usize, rate: f64) -> usize {
-        let first = (self.start as f64 * rate / self.fps).round();
-        (((first + local as f64) * self.fps / rate).round() as usize)
-            .clamp(self.start, self.end - 1)
+        let source_rate = self.fps * self.speed;
+        let first = (self.start as f64 * rate / source_rate).round();
+        // Anchor at source zero so splitting a retimed segment keeps its cadence.
+        let time = first + local as f64;
+        let sample = if self.speed == 1. {
+            (time * source_rate / rate).round()
+        } else {
+            ((time + 0.5) * (source_rate / rate)).floor()
+        };
+        (sample as usize).clamp(self.start, self.end - 1)
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -144,6 +166,15 @@ pub enum Change {
         kind: Kind,
         #[serde(default)]
         frames: usize,
+    },
+    Motion {
+        index: usize,
+        easing: Option<u8>,
+        blur: Option<u8>,
+    },
+    Speed {
+        index: usize,
+        speed: f64,
     },
     Volume {
         index: usize,
@@ -288,8 +319,9 @@ impl Timeline {
                     && c.end <= c.frames
                     && c.frames <= 1_000_000_000
                     && (1.0..=240.).contains(&c.fps)
+                    && (0.25..=8.).contains(&c.speed)
                     && (0.0..=200.).contains(&c.volume),
-                "Invalid clip {i} range, rate or volume"
+                "Invalid clip {i} range, rate, speed or volume"
             );
             c.edit.validate(c.frames)?;
             let n = c.len_at(self.fps);
@@ -379,6 +411,28 @@ impl Timeline {
             } => {
                 clip(index)?;
                 self.clips[index].join = Join { kind, frames };
+            }
+            Change::Motion {
+                index,
+                easing,
+                blur,
+            } => {
+                clip(index)?;
+                let edit = Arc::make_mut(&mut self.clips[index].edit);
+                if let Some(v) = easing {
+                    edit.easing = v;
+                }
+                if let Some(v) = blur {
+                    edit.blur = v;
+                }
+            }
+            Change::Speed { index, speed } => {
+                clip(index)?;
+                ensure!(
+                    (0.25..=8.).contains(&speed),
+                    "Speed must be between 0.25× and 8×"
+                );
+                self.clips[index].speed = speed;
             }
             Change::Volume { index, volume } => {
                 clip(index)?;

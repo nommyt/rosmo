@@ -36,6 +36,14 @@ pub fn duration(path: &Path) -> Result<f32> {
     );
     Ok(seconds)
 }
+/// Put a hard limit on generated silence as well as the mixed signal.
+/// Using a sample count also avoids timestamp gaps at the end of a fade.
+pub(crate) fn finish_mix(sources: &str, n: usize, len: f64) -> String {
+    let samples = (len * 48000.).round() as u64;
+    format!(
+        "{sources}amix=inputs={n}:duration=longest:normalize=0,alimiter=limit=0.97:latency=1,apad=whole_len={samples},atrim=end_sample={samples}[mix]"
+    )
+}
 pub fn mix(cmd: &mut Command, c: &Clip, e: &Edit, f: usize, preview: bool) -> Result<bool> {
     let mut index = if preview { 0 } else { 1 };
     let sound = &e.sound;
@@ -99,7 +107,7 @@ pub fn mix(cmd: &mut Command, c: &Clip, e: &Edit, f: usize, preview: bool) -> Re
     if chains.is_empty() {
         return Ok(false);
     }
-    chains.push(format!("{sources}amix=inputs={}:duration=longest:normalize=0,alimiter=limit=0.97:latency=1,apad,atrim=duration={len}[mix]",chains.len()));
+    chains.push(finish_mix(&sources, chains.len(), len));
     cmd.args([
         "-filter_complex",
         &chains.join(";"),
