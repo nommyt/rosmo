@@ -1,4 +1,4 @@
-# rosmo 0.17
+# rosmo 0.18
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -65,7 +65,13 @@ Straight splits of the same recording at the same speed share the running decode
 
 ## Speed and camera motion
 
-**Sequence → Clip → Speed** retimes the selected segment from 0.25× through 8×. Split the clip to use different speeds in different parts of a shot. The source frames, tracking samples and keyframes stay in source time. Camera audio follows the new duration with pitch correction. The music stays at its original speed. Slow motion repeats frames when the recording rate is insufficient. High frame rate footage gives smoother results.
+**Sequence → Clip → Speed** retimes the selected segment from 0.25× through 8×. For a gradual change open **Sequence → Clip → Speed curve**. Pick Ramp up, Ramp down, Highlight, Rush, Montage or Pulse. Highlight slows the middle of the shot. Use the graph to line up that interval with a turn.
+
+- Click to add a point. Drag horizontally to change its source frame or vertically to change speed. The horizontal axis spans the source trim. Each vertical grid step doubles the speed.
+- Use the point selector and **Go to point** to check the framing. Adjust the source frame one frame at a time and speed in 0.05× steps. The two end points stay on the trim boundaries.
+- Release to save one undoable change. **Done** closes the graph. **Reset** returns to constant 1×. A split keeps the timing on both sides. Trimming reveals or hides points. Editing a trimmed curve starts a new path for that shot.
+
+Tracking, stabilization and camera keys stay in source time. Camera sound follows the speed with pitch correction. At extreme speeds fast transients can smear or repeat. Music stays on the sequence clock. Check transitions and music placement after a change. Slow motion repeats frames when the recording rate is insufficient. Use Rosmo 0.18 or later to reopen a sequence with curves.
 
 **Keyframe easing** controls camera moves between keys. Choose Smooth for a gentle start and stop, Linear for constant speed, In to accelerate, Out to decelerate or Hold to cut at the next key. **Camera motion blur** samples the virtual pan, tilt, roll and zoom five times inside the same video frame. Try 90° for a subtle effect or 180° for a longer trail. A stationary camera path, Hold and Off use one sample. This effect cannot reconstruct motion of an independently moving subject. Both controls are available in the clip editor and the sequence inspector. The defaults preserve older projects. Use 0.8 or later to reopen a project saved with these fields.
 
@@ -90,7 +96,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.17.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.18.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -148,7 +154,7 @@ Blend Neutral, Alpine, Film or Mono with **Profile amount**. Use separate shadow
 
 ### Export
 
-Draft, Balanced and Master control encoder speed and compression. For landscape these resolution options are 720p, 1080p, 1440p and 2160p. The header shows progress, throughput and estimated remaining seconds. Original BT.709 limited-range clips with left-sited chroma use 10-bit P010 input. The decoder prefetches into reusable frame slots. On shared-memory GPUs Rosmo can stage a decoded frame while Rust computes optical flow for that frame. A bounded writer queue overlaps rendering with FFmpeg encoding. Single-clip and sequence GPU export pack left-sited Rec.709 NV12 or P010 directly and use two reusable frame slots. Dissolves and dips operate on the packed planes. Wipe edges align to chroma pairs. Repeated source frames outside transitions are rendered once. For an integer frame interval up to 64, FFmpeg selects frames before sending the raw images to Rust. CPU fallback uses RGB. Set `ROSMO_RGB_OUTPUT=1` to use FFmpeg for the RGB conversion, or `ROSMO_RGB=1` to compare RGB input decoding. Different chroma resampling can produce small pixel differences.
+Draft, Balanced and Master control encoder speed and compression. For landscape these resolution options are 720p, 1080p, 1440p and 2160p. The header shows progress, throughput and estimated remaining seconds. Original BT.709 limited-range clips with left-sited chroma use 10-bit P010 input. The decoder prefetches into reusable frame slots. On shared-memory GPUs Rosmo can stage a decoded frame while Rust computes optical flow for that frame. A bounded writer queue overlaps rendering with FFmpeg encoding. Single-clip and sequence GPU export pack left-sited Rec.709 NV12 or P010 directly and use two reusable frame slots. Dissolves and dips operate on the packed planes. Wipe edges align to chroma pairs. Repeated source frames outside transitions are rendered once. For an integer frame interval up to 64, FFmpeg selects frames before sending the raw images to Rust. For variable speeds and fractional intervals Rosmo can select the source samples for both lenses before copying them into Rust. The selection covers up to 32,768 timeline frames or 512 runs per seek. Short or nearly dense intervals use the regular decoder. Set `ROSMO_DENSE_DECODE=1` to disable irregular selection for comparison. CPU fallback uses RGB. Set `ROSMO_RGB_OUTPUT=1` to use FFmpeg for the RGB conversion, or `ROSMO_RGB=1` to compare RGB input decoding. Different chroma resampling can produce small pixel differences.
 
 ## Edit a clip
 

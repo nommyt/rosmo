@@ -17,7 +17,15 @@ enum Reply {
     Frame(usize, u64, Result<Preview>, Option<[f32; 4]>),
     Added(usize, u64, Result<Box<Segment>>),
 }
+type CurveDraft = (usize, u64, Vec<(usize, f64)>);
+#[derive(Default)]
+pub struct CurveEditor {
+    pub open: bool,
+    pub selected: usize,
+    pub draft: Option<CurveDraft>,
+}
 pub struct Studio {
+    pub curve: CurveEditor,
     root: PathBuf,
     pub active: bool,
     pub doc: Arc<Timeline>,
@@ -104,6 +112,7 @@ impl Studio {
         });
         Self {
             root,
+            curve: CurveEditor::default(),
             headless,
             active: false,
             doc: Arc::default(),
@@ -367,16 +376,17 @@ impl Studio {
         self.wheel = None;
         self.stop();
         self.message.clear();
+        self.curve.draft = None;
         self.index = index.min(t.clips.len().saturating_sub(1));
         if jump && let Some(s) = t.spans().get(self.index) {
             self.frame = s.start;
         } else if let Some((old, new)) = self.doc.clips.get(self.index).zip(t.clips.get(self.index))
-            && old.speed != new.speed
+            && (old.speed != new.speed || old.curve != new.curve)
         {
             // Keep looking at the same source time while stepping through speeds.
             let span = self.doc.spans()[self.index];
             let local = self.frame.clamp(span.start, span.end - 1) - span.start;
-            let offset = (local as f64 * old.speed / new.speed).round() as usize;
+            let offset = new.local_frame(old.source_frame(local, self.doc.fps), t.fps);
             self.frame = t.spans()[self.index].start + offset.min(new.len_at(t.fps) - 1);
         }
         self.doc = t.into();
@@ -388,7 +398,11 @@ impl Studio {
             self.message = e.to_string();
             return;
         }
-        self.install(t, self.index, self.tab != 3);
+        self.install(
+            t,
+            self.index,
+            self.tab != 3 && !(self.tab == 0 && self.curve.open),
+        );
     }
     pub fn update(&mut self, edit: impl FnOnce(&mut Timeline)) {
         let mut t = (*self.doc).clone();
@@ -414,6 +428,8 @@ impl Studio {
             Change::Remove { index } => (*index, true),
             _ => (self.index, false),
         };
+        let resume = self.playing.is_some()
+            && matches!(&op, Change::SpeedRamp { .. } | Change::Speed { .. });
         let color_only = matches!(&op, Change::Grade { .. } | Change::CopyColor { .. });
         let label = match &op {
             Change::Grade { .. } => "Grade shot",
@@ -423,6 +439,7 @@ impl Studio {
             Change::Split { .. } => "Split shot",
             Change::Move { .. } => "Move shot",
             Change::Speed { .. } => "Speed",
+            Change::SpeedRamp { .. } => "Speed curve",
             Change::Volume { .. } => "Volume",
             Change::Transition { .. } => "Transition",
             Change::Trim { .. } => "Trim",
@@ -442,7 +459,10 @@ impl Studio {
                 self.doc = t.into();
                 self.refresh();
             } else {
-                self.install(t, index, jump)
+                self.install(t, index, jump);
+                if resume {
+                    self.toggle()
+                }
             }
         }
     }
@@ -474,7 +494,8 @@ impl Studio {
                 index,
                 frame,
                 camera: Some(cam),
-                radius: fix.then_some((2. * c.fps * c.speed).round().max(1.) as usize),
+                radius: fix
+                    .then_some((2. * c.fps * c.speed_at(frame as f64)).round().max(1.) as usize),
             }
         };
         self.camera_change(index, op, false);

@@ -36,7 +36,7 @@ fn schema() -> Value {
             "status JOB_DIRECTORY","cancel JOB_DIRECTORY",
             "timeline DIRECTORY [show|inspect]","timeline DIRECTORY camera OUTPUT_FRAME [INDEX]","timeline DIRECTORY edit PATCH.json|-","timeline DIRECTORY still FRAME OUTPUT.png","timeline DIRECTORY export [OUTPUT.mp4] [--background JOB_DIRECTORY]"
         ],
-        "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","duplicate index","grade index [exposure,contrast,saturation,warmth,tint,shadows,highlights,strength]","copy_color index from","remove index","transition index kind frames","speed index speed (0.25 to 8)","bake_track index","follow index settings (same as clip follow)","camera_move index kind","bank index strength (0 to 100)","keyframe index frame [camera,radius]","move_keyframe index frame to","remove_keyframe index frame","motion index [easing,blur]","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":rosmo::sequence::Kind::GRID.into_iter().flatten().collect::<Vec<_>>(),"camera_moves":rosmo::sequence::CameraMove::GRID.into_iter().flatten().map(|(_,kind)|kind).collect::<Vec<_>>(),"units":"Zero-based. Trim, split, camera keys and correction radii use source frames. Camera angles use the output lens. Transition after index uses output frames. Music times in seconds, volume in percent."},
+        "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","duplicate index","grade index [exposure,contrast,saturation,warmth,tint,shadows,highlights,strength]","copy_color index from","remove index","transition index kind frames","speed index speed (0.25 to 8, clears curve)","speed_ramp index preset OR points [[source_boundary,speed],...] (2 to 32)","bake_track index","follow index settings (same as clip follow)","camera_move index kind","bank index strength (0 to 100)","keyframe index frame [camera,radius]","move_keyframe index frame to","remove_keyframe index frame","motion index [easing,blur]","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":rosmo::sequence::Kind::GRID.into_iter().flatten().collect::<Vec<_>>(),"speed_ramps":rosmo::sequence::Ramp::GRID.into_iter().flatten().map(|(_,kind)|kind).collect::<Vec<_>>(),"camera_moves":rosmo::sequence::CameraMove::GRID.into_iter().flatten().map(|(_,kind)|kind).collect::<Vec<_>>(),"units":"Zero-based. Trim, split, camera keys and correction radii use source frames. Camera angles use the output lens. Transition after index uses output frames. Music times in seconds, volume in percent."},
         "patch_example":{"revision":0,"preset":"reels","set":{"start":0,"end":60,"color":{"profile":1,"mix":65},"hardware":true},"keyframe":{"frame":0,"camera":[0,0,0,48]}},
         "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama","pov","smooth-pov"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt], mode (both, pan, tilt), ease_seconds (0-5) on active track","camera_move":"one of timeline.camera_moves over the current trim","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
         "edit":Edit::new(120),"units":{"start":"inclusive frame","end":"exclusive frame","camera":["yaw degrees","pitch degrees","roll degrees","horizontal field of view degrees"],"track":"normalized XY corners in the uncropped monitor","audio":"seconds","file_paths":"resolved from current working directory"},
@@ -605,6 +605,7 @@ pub(crate) fn segment(c: &media::Clip, e: Edit) -> Segment {
         end: e.end,
         has_audio: c.has_audio,
         speed: 1.,
+        curve: vec![],
         volume: if c.has_audio && e.audio {
             e.sound.original.min(200.)
         } else {
@@ -699,7 +700,7 @@ fn timeline(root: &Path, args: &[String]) -> Result<Value> {
                 .map(|k| json!({"frame":k.0,"output_frame":start+cut.local_frame(k.0,t.fps)}))
                 .collect();
             return Ok(
-                json!({"revision":t.revision,"index":index,"output_frame":output_frame,"frame":source,"camera":e.at(source),"render_camera":actual,"bank":e.bank,"keys":keys,"tracked":e.tracking.is_some(),"follow":e.tracking.as_ref().map(|tr|json!({"mode":tr.mode,"ease_seconds":tr.ease_seconds,"start":tr.start,"end":tr.end,"smooth":tr.smooth,"offset":tr.offset,"box":tr.overlay_at(&e,source,actual),"gaps":tr.gaps(cut.start,cut.end)}))}),
+                json!({"revision":t.revision,"index":index,"output_frame":output_frame,"frame":source,"speed":cut.speed_at(source as f64),"camera":e.at(source),"render_camera":actual,"bank":e.bank,"keys":keys,"tracked":e.tracking.is_some(),"follow":e.tracking.as_ref().map(|tr|json!({"mode":tr.mode,"ease_seconds":tr.ease_seconds,"start":tr.start,"end":tr.end,"smooth":tr.smooth,"offset":tr.offset,"box":tr.overlay_at(&e,source,actual),"gaps":tr.gaps(cut.start,cut.end)}))}),
             );
         }
         ["edit", path] => {
@@ -780,7 +781,7 @@ fn timeline(root: &Path, args: &[String]) -> Result<Value> {
         }
         _ => bail!("See rosmo agent schema for timeline operations"),
     }
-    let clips:Vec<_>=t.clips.iter().zip(t.spans()).enumerate().map(|(index,(c,s))|json!({"index":index,"source":c.source,"fps":c.fps,"speed":c.speed,"keys":c.visible_keys().len(),"easing":c.edit.easing,"blur":c.edit.blur,"trim":[c.start,c.end],"range":[s.start,s.end],"transition":c.join,"tracked":c.edit.tracking.is_some(),"has_audio":c.has_audio,"volume":c.volume})).collect();
+    let clips:Vec<_>=t.clips.iter().zip(t.spans()).enumerate().map(|(index,(c,s))|json!({"index":index,"source":c.source,"fps":c.fps,"speed":c.curve.is_empty().then_some(c.speed),"curve":c.curve,"keys":c.visible_keys().len(),"easing":c.edit.easing,"blur":c.edit.blur,"trim":[c.start,c.end],"range":[s.start,s.end],"transition":c.join,"tracked":c.edit.tracking.is_some(),"has_audio":c.has_audio,"volume":c.volume})).collect();
     Ok(
         json!({"revision":t.revision,"frames":t.total(),"fps":t.fps,"duration":t.total() as f64/t.fps,"clips":clips,"music":t.music,"output":t.output,"dimensions":t.output.edit().dimensions(false)}),
     )

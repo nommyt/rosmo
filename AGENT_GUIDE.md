@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.17
+# Headless editing with rosmo 0.18
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -171,11 +171,26 @@ rosmo agent status winter-job
 - `edit` accepts a JSON file or stdin. Operations run in order on a working copy. An invalid edit or stale revision leaves the saved sequence unchanged. A successful batch advances the revision once. Each index refers to the result of all preceding operations.
 - `add` uses a filename relative to the project directory or the absolute source returned by `agent folder`. Provide `project` instead of `source` to use an explicit .rosmo document. Its video must belong to the folder project. Optionally pass an insertion `index` and source trim. Edit settings, keyframes, LUT references and tracking are snapshotted. The first clip chooses the frame rate. Set output after inserting it.
 - Source `start` is inclusive and `end` exclusive. A split uses an absolute source frame inside the trim. A move uses the final zero-based destination index. `{"op":"remove","index":1}` removes a segment. Transitions stay at their positions during a move.
-- `speed` is an absolute multiplier in [0.25, 8]. It changes the output range and camera audio tempo. A split inherits the multiplier. Apply speed before overlaps if the new range is short. Read back the new ranges before placing music. Overlaps remain in output frames and soundtrack timing stays in seconds.
+- `speed` is an absolute multiplier in [0.25, 8]. It clears any speed curve and changes the output range and camera audio tempo. A split inherits the multiplier. Apply speed before overlaps if the new range is short. Read back the new ranges before placing music. Overlaps remain in output frames and soundtrack timing stays in seconds.
 - `motion` accepts either or both of `easing` (0 smooth, 1 linear, 2 ease in, 3 ease out, 4 hold) and `blur` (0 off, 1 90°, 2 180°, 3 360°). The same fields work in `set` on a standalone edit. Easing affects the manual camera keys. Blur follows the virtual camera within the current source image. Hold disables blur. Use `timeline DIR inspect` to check the original keys.
 - A transition follows the specified index. Use `cut` with zero frames. Use positive output frames for `dissolve`, `wipe`, `dip`, `dip_white`, `slide_left`, `slide_right`, `iris`, `wipe_right`, `wipe_down`, `split` or `diagonal`. A split transition reveals the center and expands outward. The separate split operation divides a clip. Timeline ranges include overlaps. Leave a non-overlapping frame on every shot.
 - Music times are in seconds. Gain is a percentage from 0 through 200. `music` replaces the sequence soundtrack. Omit duration to use the remaining audio, or send `{"op":"clear_music"}` to remove it. `volume` sets camera gain per clip. The output fields follow the single-clip schema. Explicit document, music and destination paths resolve from the current working directory.
 - `export [OUTPUT.mp4] [--background NEW_JOB_DIRECTORY]` defaults to a fresh `Timeline-rosmo.mp4` in the project folder. A detached render uses an immutable snapshot and supports the same status and cancel commands as a single-clip job. Use a new job directory on every run.
+
+### Retime a sequence
+
+Send a `speed_ramp` operation with exactly one of `preset` or `points`. The presets are `ramp_up`, `ramp_down`, `highlight`, `rush`, `montage` and `pulse`. For two shots with the second trimmed to source boundaries 300–540, use the current revision and adapt this batch.
+
+```json
+{"revision":1,"ops":[
+  {"op":"speed_ramp","index":0,"preset":"highlight"},
+  {"op":"speed_ramp","index":1,"points":[[300,1],[360,3],[420,0.5],[480,0.5],[540,1]]}
+]}
+```
+
+Each pair gives an absolute source frame boundary and a multiplier from 0.25 through 8. Use 2–32 strictly increasing boundaries from zero through the exclusive source end. Speed changes linearly in playback time. Between two points the duration in seconds is twice their source frame distance divided by the source fps and the sum of the multipliers. The outer rates extend to uncovered frames. Trim and split keep the original path. A new curve replaces the path on the selected shot.
+
+`timeline DIR show` returns `curve` and a null `speed` for variable timing. For a constant rate it returns an empty curve and a numeric speed. Use `timeline DIR camera OUTPUT_FRAME` for the rate at the displayed source frame. Camera audio uses pitch correction on macOS and Linux. Slow motion repeats existing samples. Check the output ranges before adding transitions and music.
 
 ### Reframe a timeline shot
 

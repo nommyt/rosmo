@@ -23,13 +23,6 @@ struct Reader {
     edit: Edit,
     shown: Option<(usize, [f32; 4])>,
 }
-fn open(c: &Clip, f: usize, deep: bool, stride: usize) -> Result<Decoder> {
-    if deep {
-        Decoder::open(c, f, true, true, false, stride)
-    } else {
-        Decoder::monitor_stride(c, f, stride)
-    }
-}
 impl Reader {
     fn new(
         index: usize,
@@ -51,7 +44,7 @@ impl Reader {
         Ok(Self {
             index,
             shown: None,
-            decoder: open(&c, f, deep, part.stride(rate))?,
+            decoder: Decoder::sequence(&c, f, deep, part, rate)?,
             clip: c,
             lut,
             edit,
@@ -114,7 +107,7 @@ impl Mixer {
             Reader::new(i, part, f, t.output, self.deep, t.fps)?
         };
         if !r.decoder.can_display(f) {
-            r.decoder = open(&r.clip, f, self.deep, part.stride(t.fps))?;
+            r.decoder = Decoder::sequence(&r.clip, f, self.deep, part, t.fps)?;
         }
         let result = if let Some(mut slot) = slot {
             let d = &mut r.decoder;
@@ -467,7 +460,12 @@ struct AudioPart<'a> {
     fade_out: f64,
 }
 impl Timeline {
-    fn audio_graph(&self, cmd: &mut Command, preview: Option<usize>) -> Result<bool> {
+    fn audio_graph(
+        &self,
+        cmd: &mut Command,
+        preview: Option<usize>,
+        worker: &mut Option<audio::ramp::Worker>,
+    ) -> Result<bool> {
         let mut filters = vec![];
         let mut inputs = String::new();
         let mut n = 0;
@@ -524,6 +522,9 @@ impl Timeline {
             n += 1;
             Ok(())
         };
+        let mut ramps = vec![];
+        let samples = |frames: usize| (secs(frames) * 48000.).round() as usize;
+        let begin = samples(preview.unwrap_or(0));
         let mut previous = 0;
         // Avoid reopening the same audio stream for every blade cut.
         // Continuous tempo processing also prevents resets at split points.
@@ -542,7 +543,17 @@ impl Timeline {
             let end = spans[i].end;
             let outgoing = self.clips[i].join.frames;
             i += 1;
-            if c.volume > 0. {
+            if c.volume > 0. && !c.curve.is_empty() && samples(end) > begin {
+                let mut part = c.clone();
+                part.end = self.clips[i - 1].end;
+                ramps.push(audio::ramp::Shot {
+                    part,
+                    start: samples(start),
+                    end: samples(end),
+                    fade_in: samples(previous),
+                    fade_out: samples(outgoing),
+                });
+            } else if c.volume > 0. {
                 add(AudioPart {
                     path: &c.source,
                     offset: c.start as f64 / c.fps,
@@ -568,6 +579,11 @@ impl Timeline {
                 fade_out: m.fade_out,
             })?;
         }
+        if !ramps.is_empty() {
+            *worker = Some(audio::ramp::connect(cmd, ramps, begin)?);
+            inputs += &format!("[{}:a:0]", base + n);
+            n += 1;
+        }
         if preview.is_none() {
             cmd.args(["-map", "0:v:0"]);
         }
@@ -590,7 +606,7 @@ impl Timeline {
     pub fn listen(&self, from: usize) -> Result<Vec<Process>> {
         let mut cmd = media::tool("ffmpeg");
         cmd.args(["-v", "error", "-nostdin"]);
-        if self.audio_graph(&mut cmd, Some(from))? {
+        if self.audio_graph(&mut cmd, Some(from), &mut None)? {
             audio::play(cmd)
         } else {
             Ok(vec![])
@@ -637,10 +653,12 @@ impl Timeline {
         )?;
         let e = self.output.edit();
         let dims = e.dimensions(false);
+        let mut worker = None;
         let mut enc = media::encoder(&e, false, packed, &self.fps.to_string(), self.fps, |cmd| {
-            self.audio_graph(cmd, None)
+            self.audio_graph(cmd, None, &mut worker)
         })?;
         let mut process = Process(enc.arg(temp.path()).stdin(Stdio::piped()).spawn()?);
+        drop(enc);
         let mut mixer = Mixer {
             deep: true,
             ..Default::default()
@@ -651,6 +669,11 @@ impl Timeline {
             mixer.compose(self, &spans, f, dims, slot)
         })?;
         ensure!(process.0.wait()?.success(), "FFmpeg sequence export failed");
+        if let Some(handle) = worker {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Curve audio thread failed"))??;
+        }
         ensure!(progress(total), "Export canceled");
         if e.format == 3 {
             media::tag_panorama(temp.as_file())?;

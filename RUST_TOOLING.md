@@ -1,5 +1,10 @@
 # Rust libraries for Rosmo
 
+## Integrated in 0.18
+
+- [wsola](https://crates.io/crates/wsola) stretches stereo camera sound at 48 kHz. Each 10 ms output block advances by the source distance covered by the speed curve. A second stage handles peaks above 4×. Rosmo keeps the FFmpeg tempo filter for constant speed.
+- [command-fds](https://crates.io/crates/command-fds) passes one pipe to FFmpeg for the camera mix on macOS and Linux. The encoder can read video on standard input and variable-speed audio on a separate descriptor without intermediate files.
+
 ## Integrated in 0.8
 
 - [telemetry-parser](https://github.com/AdrianEddy/telemetry-parser) reads the first metadata track of a DJI OSV or LRF through its Rust sample reader. This avoids launching FFmpeg for normal telemetry extraction. Rosmo retains the existing FFmpeg demux fallback when the native path fails. It still uses ffprobe for video stream properties.

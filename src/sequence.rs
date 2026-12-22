@@ -1,7 +1,9 @@
 //! Shared, frame-based sequence model. Ranges in the source are half-open.
 //! Split segments share an immutable edit so keyframes and tracking stay in source time.
 use crate::{audio, edit::Edit, project};
+mod retime;
 use anyhow::{Context, Result, ensure};
+pub use retime::Ramp;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -68,6 +70,9 @@ pub struct Segment {
     pub fps: f64,
     #[serde(default = "normal_speed")]
     pub speed: f64,
+    /// Absolute source frame boundaries and playback rates. Empty uses speed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curve: Vec<(usize, f64)>,
     pub start: usize,
     pub end: usize,
     pub edit: Arc<Edit>,
@@ -92,6 +97,7 @@ impl Segment {
             && self.fps == next.fps
             && self.frames == next.frames
             && self.speed == next.speed
+            && self.curve == next.curve
     }
     /// Short forward cuts can remain on the same decoder grid. The audio
     /// compositor still needs exact continuity and the same playback speed.
@@ -118,7 +124,7 @@ impl Segment {
     /// First displayed sample at or past the key. At high speeds some
     /// source frames are skipped. Place those keys on the closest sample.
     pub fn local_frame(&self, source: usize, rate: f64) -> usize {
-        if self.fps == rate && self.speed == 1. {
+        if self.curve.is_empty() && self.fps == rate && self.speed == 1. {
             return source.clamp(self.start, self.end - 1) - self.start;
         }
         let n = self.len_at(rate);
@@ -168,6 +174,9 @@ impl Segment {
     // Integer decimation can happen in FFmpeg before raw frames cross
     // the process boundary. Nonuniform cadence stays in the Rust sampler.
     pub(crate) fn stride(&self, rate: f64) -> usize {
+        if !self.curve.is_empty() {
+            return 1;
+        }
         let ratio = self.fps * self.speed / rate;
         if ratio >= 2. && ratio.fract() == 0. && ratio <= 64. {
             ratio as usize
@@ -176,10 +185,19 @@ impl Segment {
         }
     }
     pub fn len_at(&self, rate: f64) -> usize {
+        if !self.curve.is_empty() {
+            return (self.tick(self.end, rate) - self.tick(self.start, rate)) as usize;
+        }
         let at = |n: usize| (n as f64 * rate / (self.fps * self.speed)).round() as usize;
         at(self.end).saturating_sub(at(self.start))
     }
     pub fn source_frame(&self, local: usize, rate: f64) -> usize {
+        if !self.curve.is_empty() {
+            let tick = self.tick(self.start, rate) + local as f64 + 0.5;
+            // A center exactly on a rounded split belongs to its left side.
+            let sample = (self.source_at(tick * self.fps / rate) - 1e-7).floor();
+            return (sample as usize).clamp(self.start, self.end - 1);
+        }
         let source_rate = self.fps * self.speed;
         let first = (self.start as f64 * rate / source_rate).round();
         // Anchor at source zero so splitting a retimed segment keeps its cadence.
@@ -439,6 +457,11 @@ pub enum Change {
         easing: Option<u8>,
         blur: Option<u8>,
     },
+    SpeedRamp {
+        index: usize,
+        preset: Option<Ramp>,
+        points: Option<Vec<(usize, f64)>>,
+    },
     Speed {
         index: usize,
         speed: f64,
@@ -575,6 +598,7 @@ impl Timeline {
                     && (0.0..=200.).contains(&c.volume),
                 "Invalid clip {i} range, rate, speed or volume"
             );
+            c.validate_curve()?;
             c.edit.validate(c.frames)?;
             let n = c.len_at(self.fps);
             ensure!(
@@ -623,7 +647,7 @@ impl Timeline {
                 let solo = start + incoming..end - c.join.frames;
                 return solo.contains(&a)
                     && solo.contains(&b)
-                    && c.fps * c.speed < self.fps
+                    && (!c.curve.is_empty() || c.fps * c.speed < self.fps)
                     && c.source_frame(a - start, self.fps) == c.source_frame(b - start, self.fps);
             }
             incoming = c.join.frames;
@@ -717,6 +741,18 @@ impl Timeline {
             "Choose a reframed canvas for camera keys"
         );
         Ok(c)
+    }
+    fn retime(&mut self, index: usize, speed: f64, curve: Vec<(usize, f64)>) -> Result<()> {
+        let c = &mut self.clips[index];
+        let previous = std::mem::replace(&mut c.curve, curve);
+        let constant = std::mem::replace(&mut c.speed, speed);
+        if let Err(e) = self.validate() {
+            // A shorter shot may no longer fit its transitions.
+            self.clips[index].curve = previous;
+            self.clips[index].speed = constant;
+            return Err(e);
+        }
+        Ok(())
     }
     pub fn change(&mut self, op: Change) -> Result<()> {
         let clip = |i: usize| -> Result<()> {
@@ -923,13 +959,28 @@ impl Timeline {
                     edit.blur = v;
                 }
             }
+            Change::SpeedRamp {
+                index,
+                preset,
+                points,
+            } => {
+                clip(index)?;
+                let c = &mut self.clips[index];
+                let curve = match (preset, points) {
+                    (Some(kind), None) => kind.points(c.start, c.end)?,
+                    (None, Some(points)) => points,
+                    _ => anyhow::bail!("Choose a speed preset or supply points"),
+                };
+                ensure!(curve.len() >= 2, "A speed curve needs at least two points");
+                return self.retime(index, 1., curve);
+            }
             Change::Speed { index, speed } => {
                 clip(index)?;
                 ensure!(
                     (0.25..=8.).contains(&speed),
                     "Speed must be between 0.25× and 8×"
                 );
-                self.clips[index].speed = speed;
+                return self.retime(index, speed, Vec::new());
             }
             Change::Volume { index, volume } => {
                 clip(index)?;

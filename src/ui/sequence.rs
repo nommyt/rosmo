@@ -1,4 +1,5 @@
 use super::*;
+mod speed;
 use rosmo::{
     project::Follow,
     sequence::{Change, Kind},
@@ -282,6 +283,7 @@ pub fn inspector(s: &State, h: f32) -> El {
         .py(7.)
         .gap(11.);
     match st.tab {
+        0 if st.curve.open && i < t.clips.len() => pane = speed::panel(s, pane, i),
         0 => {
             if let Some(part) = t.clips.get(i) {
                 pane = pane
@@ -295,7 +297,20 @@ pub fn inspector(s: &State, h: f32) -> El {
                         12.,
                         MINT,
                     ))
-                    .child(step("Speed", format!("{}×", part.speed), move |s, d| {
+                    .child(btn(
+                        "speed-curve",
+                        if part.curve.is_empty() {
+                            "Speed curve…"
+                        } else {
+                            "Edit speed curve…"
+                        },
+                        |s| {
+                            s.studio.curve.open = true;
+                            s.studio.curve.selected = 0;
+                        },
+                    ));
+                if part.curve.is_empty() {
+                    pane = pane.child(step("Speed", format!("{}×", part.speed), move |s, d| {
                         let speed = s.studio.doc.clips[i].speed;
                         let rates = [0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4., 6., 8.];
                         let next = if d > 0 {
@@ -306,7 +321,15 @@ pub fn inspector(s: &State, h: f32) -> El {
                         if let Some(speed) = next {
                             s.studio.change(Change::Speed { index: i, speed });
                         }
-                    }))
+                    }));
+                } else {
+                    pane = pane.child(mono(
+                        format!("Variable speed  ·  {} points", part.visible_curve().len()),
+                        12.,
+                        MINT,
+                    ));
+                }
+                pane = pane
                     .child(step("In frame", part.start.to_string(), move |s, d| {
                         s.studio.change(Change::Trim {
                             index: i,
@@ -1033,12 +1056,8 @@ fn drag(s: &mut State, d: &mut Drag) {
         return;
     }
     let dt = d.dx as f64 / d.w as f64 * st.span() as f64 / st.doc.fps;
-    let delta = (dt * c.fps * c.speed).round() as isize;
-    let start = c.start.saturating_add_signed(delta).min(c.end - 1);
-    let end = c
-        .end
-        .saturating_add_signed(delta)
-        .clamp(c.start + 1, c.frames);
+    let start = c.shift_boundary(c.start, dt).min(c.end - 1);
+    let end = c.shift_boundary(c.end, dt).clamp(c.start + 1, c.frames);
     let mode = d.data as u8;
     if d.phase == Phase::Move {
         let name = match mode {
@@ -1231,9 +1250,13 @@ pub fn timeline(s: &State, w: f32) -> El {
                     ))
                     .child(mono(
                         format!(
-                            "{:.2} s  ·  {}×",
+                            "{:.2} s  ·  {}",
                             (p.end - p.start) as f64 / t.fps,
-                            t.clips[i].speed
+                            if cut.curve.is_empty() {
+                                format!("{}×", cut.speed)
+                            } else {
+                                "Curve".into()
+                            }
                         ),
                         11.,
                         accent,

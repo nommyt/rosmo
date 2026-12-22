@@ -1,5 +1,6 @@
 //! Timeline positions and offsets in seconds. The same FFmpeg graph drives
 //! monitor playback and exported AAC, including seeks inside a fade.
+pub(crate) mod ramp;
 use crate::{
     edit::Edit,
     media::{self, Clip, Process},

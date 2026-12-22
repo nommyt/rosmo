@@ -16,6 +16,7 @@ fn segment(fps: f64, frames: usize) -> Segment {
         edit: Edit::new(frames).into(),
         has_audio: true,
         speed: 1.,
+        curve: vec![],
         volume: 100.,
         join: Join::default(),
     }
@@ -387,40 +388,45 @@ fn retimed_camera_audio_preserves_pitch() {
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["frames"], 30, "{report}");
     assert_eq!(report["clips"][0]["blur"], 2);
-    let result = cli(&["export", "retime.mp4"]);
-    assert!(result.status.success(), "{result:?}");
-    let audio = rosmo::media::tool("ffmpeg")
-        .current_dir(root)
-        .args([
-            "-v",
-            "error",
-            "-i",
-            "retime.mp4",
-            "-ar",
-            "48000",
-            "-ac",
-            "1",
-            "-f",
-            "s16le",
-            "-",
-        ])
-        .output()
-        .unwrap()
-        .stdout;
-    let samples = audio
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&b| i16::from_le_bytes(b))
-        .collect::<Vec<_>>();
-    assert!(samples.len().abs_diff(120000) < 1024);
-    for start in [24000, 100800] {
-        let n = samples[start..start + 12000]
-            .windows(2)
-            .filter(|v| v[0] < 0 && v[1] >= 0)
-            .count();
-        assert!(n.abs_diff(110) < 4, "{} Hz", n * 4);
-    }
+    let check = |name: &str, frames: usize, windows: [usize; 2]| {
+        let result = cli(&["export", name]);
+        assert!(result.status.success(), "{result:?}");
+        let audio = rosmo::media::tool("ffmpeg")
+            .current_dir(root)
+            .args([
+                "-v", "error", "-i", name, "-ar", "48000", "-ac", "1", "-f", "s16le", "-",
+            ])
+            .output()
+            .unwrap()
+            .stdout;
+        let samples = audio
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b))
+            .collect::<Vec<_>>();
+
+        assert!(samples.len().abs_diff(frames * 4000) < 1024);
+        for start in windows {
+            let n = samples[start..start + 12000]
+                .windows(2)
+                .filter(|v| v[0] < 0 && v[1] >= 0)
+                .count();
+            assert!(n.abs_diff(110) < 4, "{} Hz", n * 4);
+        }
+    };
+    check("retime.mp4", 30, [24000, 100800]);
+    let ramps = json!({"revision":1,"ops":[
+        {"op":"speed_ramp","index":0,"points":[[0,1],[6,0.5],[12,1]]},
+        {"op":"speed_ramp","index":1,"points":[[12,1],[18,5],[24,1]]}
+    ]});
+    fs::write(root.join("ramps.json"), ramps.to_string()).unwrap();
+    let result = cli(&["edit", "ramps.json"]);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["frames"], 20, "{report}");
+    assert!(report["clips"][1]["speed"].is_null());
+    assert_eq!(report["clips"][1]["curve"][1][1], 5.);
+    check("curve.mp4", 20, [24000, 65500]);
 }
 
 #[test]
@@ -812,4 +818,108 @@ fn turn_banking_is_independent_per_shot_and_preserves_camera_keys() {
     assert!(t.change(bank(0, 101.)).is_err());
     assert!(t.change(bank(2, 50.)).is_err());
     assert_eq!(t.clips[0].edit.bank, 45.);
+}
+
+fn ramp(index: usize, points: &[(usize, f64)]) -> Change {
+    Change::SpeedRamp {
+        index,
+        preset: None,
+        points: Some(points.to_vec()),
+    }
+}
+
+#[test]
+fn speed_curve_preserves_split_samples_and_tracking_at_mixed_rates() {
+    for fps in [23.976, 30., 60., 120.] {
+        for (_, preset) in Ramp::GRID.into_iter().flatten() {
+            let mut t = Timeline::default();
+            t.insert(0, segment(30., 90)).unwrap();
+            let mut part = segment(fps, 400);
+            part.start = 21;
+            part.end = 381;
+            let e = std::sync::Arc::make_mut(&mut part.edit);
+            e.tracking = Some(rosmo::track::Track::world(
+                72,
+                vec![[1., 0., 1., 1.]; 181],
+                fps as f32,
+            ));
+            t.insert(1, part).unwrap();
+            t.change(Change::SpeedRamp {
+                index: 1,
+                preset: Some(preset),
+                points: None,
+            })
+            .unwrap();
+            let part = &t.clips[1];
+            let range = part.follow_range(t.fps).unwrap();
+            let samples = (0..part.len_at(t.fps))
+                .map(|i| {
+                    let f = part.source_frame(i, t.fps);
+                    assert_eq!(range.contains(&i), part.edit.tracking_at(f));
+                    assert_eq!(part.source_frame(part.local_frame(f, t.fps), t.fps), f);
+                    if i > 0 {
+                        assert_eq!(
+                            t.repeated_sample(90 + i - 1, 90 + i),
+                            f == part.source_frame(i - 1, t.fps)
+                        );
+                    }
+                    f
+                })
+                .collect::<Vec<_>>();
+            assert!(samples.windows(2).all(|w| w[0] <= w[1]));
+            for frame in [67, 128, 215, 327] {
+                let mut copy = t.clone();
+                copy.change(Change::Split { index: 1, frame }).unwrap();
+                assert_eq!(copy.total(), t.total());
+                assert_eq!(copy.clips[1].curve, copy.clips[2].curve);
+                for (i, &source) in samples.iter().enumerate() {
+                    assert_eq!(copy.locate(i + 90, 1).unwrap().1, source);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_curve_has_exact_duration_and_rejects_bad_edits() {
+    let mut t = Timeline::default();
+    t.insert(0, segment(30., 240)).unwrap();
+    t.change(ramp(0, &[(0, 1.), (120, 3.), (240, 1.)])).unwrap();
+    let c = &t.clips[0];
+    assert_eq!(t.total(), 120);
+    assert_eq!(c.shift_boundary(0, 1.), 45);
+    assert_eq!(c.shift_boundary(120, -1.), 45);
+    assert!((c.speed_at(45.) - 2.).abs() < 1e-7);
+    assert_eq!(c.local_frame(120, 30.), 60);
+    let before = c.curve.clone();
+    for wrong in [
+        vec![],
+        vec![(0, 1.)],
+        vec![(0, 1.), (0, 2.)],
+        vec![(2, 1.), (1, 2.)],
+        vec![(0, 1.), (241, 2.)],
+        vec![(0, 1.), (240, 8.01)],
+        vec![(0, f64::NAN), (1, 2.)],
+        vec![(0, 0.), (1, 1.)],
+        (0..33).map(|i| (i, 1.)).collect(),
+    ] {
+        assert!(t.change(ramp(0, &wrong)).is_err());
+        assert_eq!(t.clips[0].curve, before);
+    }
+    t.insert(1, segment(30., 150)).unwrap();
+    t.change(Change::Transition {
+        index: 0,
+        kind: Kind::Iris,
+        frames: 35,
+    })
+    .unwrap();
+    assert!(t.change(ramp(0, &[(0, 8.), (240, 8.)])).is_err());
+    assert_eq!(t.clips[0].curve, before);
+    t.change(Change::Speed {
+        index: 0,
+        speed: 2.,
+    })
+    .unwrap();
+    assert!(t.clips[0].curve.is_empty());
+    assert_eq!(t.total(), 235);
 }

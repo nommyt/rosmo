@@ -264,7 +264,10 @@ impl Prefetch {
         Self { ready, spare }
     }
 }
+mod cadence;
+use cadence::Schedule;
 pub struct Decoder {
+    schedule: Schedule,
     history: std::collections::VecDeque<(Frame, crate::flow::History)>,
     retain: usize,
     stride: usize,
@@ -286,19 +289,24 @@ impl Decoder {
         Self::monitor_stride(c, start, 1)
     }
     pub(crate) fn monitor_stride(c: &Clip, start: usize, stride: usize) -> Result<Self> {
-        let mut d = Self::open(c, start, true, false, false, stride)?;
+        Self::open(c, start, true, false, false, stride).map(Self::with_rewind)
+    }
+    fn with_rewind(mut self) -> Self {
         let mb = std::env::var("ROSMO_REWIND_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(160)
             .min(1024);
-        d.retain = (mb * 1024 * 1024 / d.frame.bytes()).min(12);
-        Ok(d)
+        self.retain = (mb * 1024 * 1024 / self.frame.bytes()).min(12);
+        self
     }
     pub fn parallel_lenses(&self) -> bool {
         self.right.is_some()
     }
     pub fn can_display(&self, f: usize) -> bool {
+        let Some(f) = self.schedule.position(f) else {
+            return false;
+        };
         f + self.stride * (usize::from(self.frame.id != 0) + self.history.len()) >= self.next
             && f <= self.next + self.stride * 12
             && f.abs_diff(self.next).is_multiple_of(self.stride)
@@ -311,6 +319,11 @@ impl Decoder {
         lut: Option<&Lut>,
         dims: (usize, usize),
     ) -> Result<Vec<u8>> {
+        let source = f;
+        let f = self
+            .schedule
+            .position(source)
+            .context("Frame omitted by speed curve")?;
         ensure!(
             f.abs_diff(self.next).is_multiple_of(self.stride),
             "Frame outside playback cadence"
@@ -323,11 +336,11 @@ impl Decoder {
                 .context("Frame outside rewind window")?;
             (&*frame, motion)
         } else {
-            self.advance(f)?;
+            self.advance_position(f)?;
             (&self.frame, &mut self.motion)
         };
-        let flow = crate::gpu::prepare_flow(motion, frame, &c.rig, f, e.flow, None);
-        Ok(frame.with_flow(&c.rig, f, e, lut, dims, flow))
+        let flow = crate::gpu::prepare_flow(motion, frame, &c.rig, source, e.flow, None);
+        Ok(frame.with_flow(&c.rig, source, e, lut, dims, flow))
     }
     pub fn playback(c: &Clip, start: usize) -> Result<Self> {
         Self::open(c, start, true, false, false, 1)
@@ -339,6 +352,33 @@ impl Decoder {
         deep: bool,
         still: bool,
         stride: usize,
+    ) -> Result<Self> {
+        Self::scheduled(c, start, original, deep, still, stride, Schedule::default())
+    }
+    pub(crate) fn sequence(
+        c: &Clip,
+        start: usize,
+        deep: bool,
+        part: &crate::sequence::Segment,
+        rate: f64,
+    ) -> Result<Self> {
+        let stride = part.stride(rate);
+        let schedule = if stride == 1 {
+            Schedule::plan(part, start, rate)
+        } else {
+            Schedule::default()
+        };
+        let decoder = Self::scheduled(c, start, true, deep, false, stride, schedule)?;
+        Ok(if deep { decoder } else { decoder.with_rewind() })
+    }
+    fn scheduled(
+        c: &Clip,
+        start: usize,
+        original: bool,
+        deep: bool,
+        still: bool,
+        stride: usize,
+        schedule: Schedule,
     ) -> Result<Self> {
         let proxy = !original && c.proxy.is_some();
         let path = if proxy { c.preview_path() } else { &c.path };
@@ -370,7 +410,10 @@ impl Decoder {
             };
             let pix = if deep { "rgb48le" } else { "rgb24" };
             filter += &format!("fps={},", c.rate);
-            if stride > 1 {
+            if !schedule.filter().is_empty() {
+                filter += schedule.filter();
+                cmd.args(["-fps_mode", "passthrough"]);
+            } else if stride > 1 {
                 filter += &format!("select='not(mod(n,{stride}))',");
                 cmd.args(["-fps_mode", "passthrough"]);
             }
@@ -428,6 +471,7 @@ impl Decoder {
         Ok(Self {
             history: Default::default(),
             retain: 0,
+            schedule,
             stride,
             prefetch,
             child,
@@ -445,6 +489,13 @@ impl Decoder {
         })
     }
     pub fn advance(&mut self, f: usize) -> Result<()> {
+        let pos = self
+            .schedule
+            .position(f)
+            .context("Frame omitted by speed curve")?;
+        self.advance_position(pos)
+    }
+    fn advance_position(&mut self, f: usize) -> Result<()> {
         ensure!(
             f + self.stride >= self.next && f.abs_diff(self.next).is_multiple_of(self.stride),
             "Decoder needs a seek"

@@ -24,3 +24,9 @@ by Ross Wightman, trained on ImageNet-1k and released under
 [Apache 2.0](licenses/osvcut-Apache-2.0.txt). Rosmo fine-tuned those layers,
 added a projection head and folded batch normalization into the weights.
 The model is distributed separately from the editor.
+
+Variable-speed camera audio uses [wsola 0.3.0](https://crates.io/crates/wsola/0.3.0)
+under the [MIT license](licenses/wsola-MIT.txt). On macOS and Linux,
+[command-fds](https://github.com/google/command-fds/) passes a streaming audio pipe
+to FFmpeg under [Apache 2.0](licenses/command-fds-Apache-2.0.txt). It uses
+[nix](https://github.com/nix-rust/nix) under the [MIT license](licenses/nix-MIT.txt).
