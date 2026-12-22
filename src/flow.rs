@@ -177,13 +177,20 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&[Prior]>) -> Vec<f32> {
             let a = &strip[i][lens];
             a[p] + pos.fract() * (a[p + 1] - a[p])
         };
-        let error: [f32; K + 4] = std::array::from_fn(|k| {
+        // Prefer cutting beside thin features, even when both lenses
+        // agree at the center of an edge. Steering across the edge on
+        // consecutive frames can make a branch or pole flicker.
+        let taps: [[f32; 2]; K + 4] = std::array::from_fn(|k| {
             let x = k as f32 - (SEARCH + 2) as f32;
-            (sample(0, x) - sample(1, x)).abs().min(0.18)
+            [sample(0, x), sample(1, x)]
         });
+        let error = taps.map(|[a, b]| (a - b).abs().min(0.18));
         for (k, score) in items.iter_mut().enumerate() {
             let x = k as f32 - SEARCH as f32;
-            *score = error[k..k + 5].iter().sum();
+            let edge = |lens: usize| (taps[k + 1][lens] - taps[k + 3][lens]).abs();
+            *score =
+                (error[k] + error[k + 4]) * 0.3 + error[k + 1] + error[k + 3] + 2.4 * error[k + 2];
+            *score += 0.45 * (edge(0) + edge(1)).min(0.4);
             *score += 0.003 * x.abs();
             if let Some(p) = prev {
                 *score += 0.007 * p[i].trust * (x - p[i].field.y / STEP).abs().min(4.)
@@ -379,7 +386,7 @@ fn balance(samples: &[Patch], tangents: &[f32]) -> Vec<f32> {
                 let mean = |p: &[f32; 5]| (p[0] + p[1] + p[2] + p[3] + p[4]) * 0.2;
                 mean(a) + (mean(b) - mean(a)) * (t - t.floor())
             };
-            (eval(0, -d) - eval(1, d)).clamp(-0.04, 0.04)
+            (eval(0, -d) - eval(1, d)).clamp(-0.06, 0.06)
         })
         .collect();
     (0..N)
@@ -661,6 +668,16 @@ fn tangent_shift_wraps_around_the_ring() {
 }
 
 #[test]
+fn cut_avoids_aligned_foreground_edges() {
+    let mut line = [0.15; W];
+    line[HALF..].fill(0.8);
+    let strip = vec![[line; 2]; N];
+    let seam = cut(&strip, &vec![0.; N], None);
+    assert!(seam.iter().all(|v| v.abs() >= STEP * 0.99));
+    assert!(seam.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
 fn flat_regions_limit_luma_and_avoid_motion() {
     let samples = vec![[[0.7; 5], [0.5; 5]]; RING];
     let field = tangents(&samples);
@@ -668,7 +685,7 @@ fn flat_regions_limit_luma_and_avoid_motion() {
     assert!(
         balance(&samples, &field)
             .iter()
-            .all(|v| (*v - 0.02).abs() < 1e-6)
+            .all(|v| (*v - 0.03).abs() < 1e-6)
     );
     let flow = Flow(vec![[0.01, 0., 0.002, 0.02]; N]);
     assert_eq!(flow.correction(Vec3::Y), (Vec3::ZERO, 0., 0.));

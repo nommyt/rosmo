@@ -1,4 +1,4 @@
-# rosmo 0.18
+# rosmo 0.18.1
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -20,7 +20,7 @@ The sequence and each agent project file have independent local history beside t
 
 ## Stitch and stabilize a ride
 
-In **Clip editor → Frame**, choose **Optical flow** and **Smooth** for a ride with broad changes in direction. Use **Horizon** for a more immediate response to steering or **Lock** for a fixed compass direction relative to the first frame. Choose **Smooth** before saving a gyro view to reuse that response on the next ride. Check tree edges and nearby subjects in a short full-resolution export. Use **Fixed** to compare a difficult seam. Existing Horizon projects keep their original heading behavior.
+In **Clip editor → Frame**, choose **Optical flow** and **Smooth** for a ride with broad changes in direction. Smooth gives extra weight to the ends of turns when the camera slows down. It suppresses sudden head movements and limits lag on fast spins. Use **Horizon** for a more immediate response to steering or **Lock** for a fixed compass direction relative to the first frame. Choose **Smooth** before saving a gyro view to reuse that response on the next ride. Check tree edges and nearby subjects in a short full-resolution export. Use **Fixed** to compare a difficult seam. Existing Horizon projects keep their original heading behavior.
 
 Smooth uses a raised cosine window over unwrapped heading. Rapid glances get less weight in the long window so they have less effect on travel direction. It follows turns with about 0.47 seconds of delay and limits lag in fast spins. Gravity correction still uses the current frame. Smooth edits and saved views from earlier versions pick up the new response when rendered again. Recheck the board position and any local fixes before delivery. The other stabilization modes keep their previous paths.
 
@@ -96,7 +96,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.18.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.18.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -232,6 +232,6 @@ The additional track_lift test uses two specific selections in the original 0055
 
 ## Scope of this build
 
-The reference camera recorded two 3000 × 3000 HEVC streams at 29.97 fps. Other camera models and firmware layouts may differ. The implementation uses factory lens parameters and per-frame attitude. Optical flow matches the two lenses along epipolar lines in the overlap, aggregates costs in both directions around the seam and refines the displacement near the minimum before warping each lens toward the midpoint. A moving seam favors areas where the lenses agree, with a narrow blend to reduce double edges. A second pass concentrates on a narrow patch at the join to separate thin foreground features from the background and balances local brightness. The renderer tapers both corrections into the surrounding image. On consecutive frames, recorded gyro motion maps the new overlap into the previous one. Only matching regions carry the previous solution forward. Seeking resets this history, so an isolated frame may differ slightly from continuous playback. Watch for residual ghosting, shimmer, exposure differences and distorted close objects. Proxy resolution can affect flow, so check HQ or a short export. Playback can skip preview frames and audio monitoring can lag. VideoToolbox decoding is enabled for the original on macOS. Large exports can require substantial RAM. Multiple music lanes, semantic object detection and HDR mastering are outside this build.
+The reference camera recorded two 3000 × 3000 HEVC streams at 29.97 fps. Other camera models and firmware layouts may differ. The implementation uses factory lens parameters and per-frame attitude. Optical flow matches the two lenses along epipolar lines in the overlap, aggregates costs in both directions around the seam and refines the displacement near the minimum before warping each lens toward the midpoint. A moving seam favors areas where the lenses agree and avoids cutting through high-contrast edges such as branches. A narrow blend helps reduce double edges. A second pass concentrates on a narrow patch at the join to separate thin foreground features from the background and balances local brightness. The renderer tapers both corrections into the surrounding image. On consecutive frames, recorded gyro motion maps the new overlap into the previous one. Only matching regions carry the previous solution forward. Seeking resets this history, so an isolated frame may differ slightly from continuous playback. Watch for residual ghosting, shimmer, exposure differences and distorted close objects. Proxy resolution can affect flow, so check HQ or a short export. Playback can skip preview frames and audio monitoring can lag. VideoToolbox decoding is enabled for the original on macOS. Large exports can require substantial RAM. Multiple music lanes, semantic object detection and HDR mastering are outside this build.
 
 See THIRD_PARTY.md for the field mapping reference, licenses and credits.

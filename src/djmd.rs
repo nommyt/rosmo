@@ -299,13 +299,33 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
     // A fast glance is a weaker indication of travel direction than
     // a sustained turn. Keep a floor so continuous spins still contribute.
     let step = (fps / 30.).round().max(1.) as usize;
+    // Give a little more influence to the ends of turns, where the
+    // heading curves but angular velocity is low. Use symmetric taps at
+    // fixed times so a steady sweep produces no extra weight at any fps.
+    let curvature = |i: usize| {
+        let at = |n: f32| {
+            let f = (i as f32 + n * fps / 30.).clamp(0., (raw.len() - 1) as f32);
+            let j = f as usize;
+            raw[j] - raw[i] + (raw[(j + 1).min(raw.len() - 1)] - raw[j]) * f.fract()
+        };
+        // Central residual against a raised cosine with 167 ms radius.
+        let pair = |n| at(n) + at(-n);
+        let bend =
+            (1.809017 * pair(1.) + 1.309017 * pair(2.) + 0.690983 * pair(3.) + 0.190983 * pair(4.))
+                / 10.;
+        // Ignore sensor noise and reject large, abrupt head movements.
+        let small = (bend / 0.1f32.to_radians()).powi(2);
+        let large = (bend / 1.5f32.to_radians()).powi(2);
+        small / ((1. + small) * (1. + large))
+    };
     let confidence: Vec<_> = (0..raw.len())
         .map(|i| {
             let lo = i.saturating_sub(step);
             let hi = (i + step).min(raw.len() - 1);
             let velocity = (raw[hi] - raw[lo]) * fps / (hi - lo).max(1) as f32;
             let rate = velocity / 60f32.to_radians();
-            0.1 + 0.9 / (1. + rate * rate)
+            let turn = 0.5 * curvature(i) / (1. + rate * rate);
+            (0.1 + 0.9 / (1. + rate * rate)) * (1. + turn)
         })
         .collect();
     // A raised cosine has zero slope at both ends of its support.
@@ -341,7 +361,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             })
             .collect::<Vec<_>>()
     };
-    let slow = filter(2.65, 0.47, true);
+    let slow = filter(2.65, 0.5, true);
     let fast = filter(0.56, 0., false);
     // A long filter alone can point backwards during spins. Limit lag
     // smoothly against a shorter path, without snapping to a gyro spike.
@@ -417,7 +437,7 @@ fn smooth_carves_keep_the_same_phase_at_different_rates() {
     }
     let raw: Vec<_> = (0..300).map(|i| i as f32 / 150.).collect();
     let y = smooth_heading(&raw, &raw, 30.);
-    assert!((y[150] - (1. - 0.2 * 0.47)).abs() < 0.0001);
+    assert!((y[150] - (1. - 0.2 * 0.5)).abs() < 0.0001);
 }
 
 #[test]
