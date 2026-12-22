@@ -10,6 +10,8 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 pub struct View {
     version: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    smooth: bool,
     camera: [f32; 4],
     curvature: f32,
     format: u8,
@@ -42,7 +44,7 @@ impl View {
         );
         let angle = |f| {
             let camera = e.at(f);
-            if e.level == 1 {
+            if matches!(e.level, 1 | 3) {
                 camera
             } else {
                 relative(c.rig.pose(f, 1).inverse() * c.rig.pose(f, e.level), camera)
@@ -60,6 +62,7 @@ impl View {
         }
         Ok(Self {
             version: 1,
+            smooth: e.level == 3,
             camera: angle(frame),
             curvature: e.curvature,
             format: e.format,
@@ -112,7 +115,7 @@ impl View {
         out.camera = self.camera;
         out.format = self.format;
         out.curvature = self.curvature;
-        out.level = 1;
+        out.level = if self.smooth { 3 } else { 1 };
         out.easing = 0;
         if path_mode {
             ensure!(
@@ -226,6 +229,7 @@ mod tests {
         let cam = [0., -47., 0., 172.];
         let mut preset = View {
             version: 1,
+            smooth: false,
             camera: cam,
             format: 0,
             curvature: 0.92,

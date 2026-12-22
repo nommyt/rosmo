@@ -1031,8 +1031,10 @@ fn reframe(s: &State) -> El {
             lens = lens.child(btn("pov", "Rider POV", |s| {
                 s.apply_pov(rosmo::edit::Edit::pov)
             }));
-            if s.clip.as_ref().is_some_and(|c| c.rig.projection == 0.) {
-                lens = lens.child(btn("board", "Auto tilt", |s| s.follow_board()));
+            if s.clip.as_ref().is_some_and(|c| c.rig.has_gyro()) {
+                lens = lens.child(btn("smooth-pov", "Smooth POV", |s| {
+                    s.apply_pov(rosmo::edit::Edit::smooth_pov)
+                }));
             }
         }
         p = p.child(line()).child(lens);
@@ -1040,12 +1042,13 @@ fn reframe(s: &State) -> El {
             && s.edit.tracking.is_none()
             && s.clip.as_ref().is_some_and(|c| c.rig.projection == 0.)
         {
-            p = p.child(label(
-                "16:9 POV · Auto tilt follows a dark board on snow",
-                11.,
-                450.,
-                DIM,
-            ));
+            p = p.child(
+                row()
+                    .center_y()
+                    .child(label("Follow a dark board on snow", 11., 450., DIM))
+                    .child(spacer())
+                    .child(btn("board", "Auto tilt", |s| s.follow_board())),
+            );
         }
         p = p.child(slider(s, "Wide-angle curvature", 32, 0., 100.));
     }
@@ -1065,7 +1068,7 @@ fn reframe(s: &State) -> El {
             .child(heading("Stabilization"))
             .child(segment(
                 "stab",
-                ["Off", "Horizon", "Lock"],
+                ["Off", "Horizon", "Lock", "Smooth"],
                 s.edit.level,
                 |s, i| {
                     let Some(c) = s.clip.clone() else { return };

@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.10
+# Headless editing with rosmo 0.11
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -16,6 +16,18 @@ rosmo agent export "$dir/review.rosmo" "$dir/camera-rosmo.mp4"
 
 To start with existing footage, use its directory directly and skip `new`. With no additional paths, `folder` only scans. Each clip has a source path, an edited flag for folder-local edits and a suggested unused output path. Use that returned path for export. Pass one or more extra files to link them. `cut` snapshots the saved GUI edit into a fresh, revisioned document. `init` starts a clean edit. Editing a document leaves the GUI cut alone until you load it. Avoid concurrent changes to a folder’s media links. CLI export still accepts an explicit destination for automation.
 
+## Compare stabilization and inspect stitching
+
+An edit with `{"revision":0,"set":{"level":3,"flow":true}}` selects gyro-smoothed heading and optical flow. The level values are 0 for Off, 1 for Horizon, 2 for Lock and 3 for Smooth. Smooth uses gyro samples from the source beyond the trim, so adjusting a cut preserves the heading at shared frames. The `smooth-pov` preset requires recorded attitude and sets Smooth, a 170° stereographic lens and −47° pitch. Use `pov` for Horizon with the earlier lens. Board analysis uses Smooth POV when the current level is 3. Both presets require a clean camera edit.
+
+```sh
+rosmo agent seams ride.rosmo 7912 18
+```
+
+Use `seams PROJECT [START_FRAME] [COUNT]` on a dual-lens recording. The read-only check defaults to the first 18 frames within the trim, or fewer at the end. Choose 1–120 consecutive frames inside the trim. The first frame starts fresh seam history. Each subsequent frame reuses the previous frame where the gyro indicates overlap.
+
+The report samples 4096 directions on the selected cut in the full-resolution source. The three mean absolute differences compare lens brightness before alignment (`raw_mae`), after geometric correction (`warped_mae`) and after local brightness compensation (`balanced_mae`), scaled by 255. Per-frame `p95` gives the 95th percentile after compensation. The array starts at the requested source frame. Use `worst_frame` for a visual check of the largest mean residual. Uniform areas can score well even with incorrect geometry. Check a moving export for ghosting or flicker. The measurements are internal to Rosmo and do not require a DJI render.
+
 ## Frame a snowboard run
 
 Choose a trim on a forward-mounted dual-lens recording. These example source frames require at least 8545 frames. Use a fresh folder with the source linked. The preset alone works for a fixed tilt. Skip the board command for that workflow.
@@ -25,7 +37,7 @@ dir="$HOME/Documents/Rosmo/Winter edits"
 ride="$dir/ride.rosmo"
 rosmo agent init "/path/to/camera.OSV" "$ride"
 rosmo agent edit "$ride" - <<'JSON'
-{"revision":0,"preset":"pov","set":{"start":7912,"end":8545,"size":2,"hevc":true}}
+{"revision":0,"preset":"smooth-pov","set":{"start":7912,"end":8545,"size":2,"hevc":true}}
 JSON
 rosmo agent board "$ride" 1 0.71
 rosmo agent summary "$ride" 8000
@@ -55,7 +67,7 @@ rosmo agent summary second.rosmo 4620
 rosmo agent summary second.rosmo 4680
 ```
 
-`save-view PROJECT FRAME FILE` writes a new file without changing the project revision. The first argument after the project for `load-view` and `fix-view` is the expected revision. All frame numbers are absolute source frames. `load-view` defaults to `angle`. Choose `path` instead to replay saved camera angles at proportionate positions in a new trim. Use a fresh camera edit. Loading preserves trim, grade, audio and resolution settings. It sets the aspect ratio, curvature and Horizon stabilization. Each destination uses its own gyro data. A short target trim that would merge two keys is rejected.
+`save-view PROJECT FRAME FILE` writes a new file without changing the project revision. The first argument after the project for `load-view` and `fix-view` is the expected revision. All frame numbers are absolute source frames. `load-view` defaults to `angle`. Choose `path` instead to replay saved camera angles at proportionate positions in a new trim. Use a fresh camera edit. Loading preserves trim, grade, audio and resolution settings. It sets the aspect ratio, curvature and stabilization (Smooth for Smooth views, Horizon otherwise). Each destination uses its own gyro data. A short target trim that would merge two keys is rejected.
 
 `fix-view PROJECT REVISION FRAME RADIUS_FRAMES PAN TILT ROLL FOV` inserts a local correction. Camera angles are in degrees. The example uses a radius of 60 frames and returns to the saved angle at frame 4680. The closest existing key on each side bounds the change if it falls inside the radius. The command protects active tracking and avoids splitting eased moves outside the requested span. Use `edit` with `keyframe` to adjust a key after insertion.
 

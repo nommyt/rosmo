@@ -137,6 +137,7 @@ pub struct Rig {
     gyro: bool,
     poses: Vec<Quat>,
     headings: Vec<f32>,
+    smooth: Vec<f32>,
 }
 impl Rig {
     pub fn single(aspect: f32) -> Self {
@@ -145,6 +146,7 @@ impl Rig {
             gyro: false,
             poses: vec![Quat::IDENTITY],
             headings: vec![0.],
+            smooth: vec![0.],
             strip: Default::default(),
             lenses: std::array::from_fn(|_| Lens {
                 rotation: Quat::IDENTITY,
@@ -183,6 +185,7 @@ impl Rig {
             gyro,
             poses,
             headings: vec![],
+            smooth: vec![],
         })
     }
     pub fn has_gyro(&self) -> bool {
@@ -204,14 +207,20 @@ impl Rig {
             })
             .collect();
         self.headings = steady_heading(&raw, fps);
+        self.smooth = smooth_heading(&raw, &self.headings, fps);
     }
     // Offset of the leveled view relative to the first-frame world basis.
     pub fn bearing(&self, f: usize, level: u8) -> f32 {
-        if level != 1 {
+        if !matches!(level, 1 | 3) {
             return 0.;
         }
         let initial = align(self.poses[0]) * Vec3::Y;
-        (self.headings[f.min(self.headings.len() - 1)] - initial.x.atan2(initial.y)).to_degrees()
+        let path = if level == 3 {
+            &self.smooth
+        } else {
+            &self.headings
+        };
+        (path[f.min(path.len() - 1)] - initial.x.atan2(initial.y)).to_degrees()
     }
     pub fn pose(&self, frame: usize, level: u8) -> Quat {
         if level == 0 {
@@ -221,6 +230,8 @@ impl Rig {
         let yaw = if level == 2 {
             let initial = align(self.poses[0]) * Vec3::Y;
             initial.x.atan2(initial.y)
+        } else if level == 3 {
+            self.smooth[i]
         } else {
             self.headings[i]
         };
@@ -271,6 +282,50 @@ fn steady_heading(raw: &[f32], fps: f32) -> Vec<f32> {
     (0..path.len()).map(|i| smooth(&path, i)).collect()
 }
 
+// A long, slightly trailing window keeps the lens moving through a carve
+// when the rider glances to the side. Only filter the unwrapped heading.
+// Gravity correction still uses the measured attitude at this exact frame.
+fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
+    if held.iter().all(|v| (*v - held[0]).abs() < 1e-4) {
+        return held.to_vec();
+    }
+    let filter = |sigma: f32, delay: f32| {
+        let sigma = (sigma * fps).max(1.);
+        let radius = (sigma * 3.).ceil() as usize;
+        let lag = (delay * fps).round() as usize;
+        let weights: Vec<_> = (0..=2 * radius)
+            .map(|k| {
+                let t = (k as f32 - radius as f32) / sigma;
+                (-0.5 * t * t).exp()
+            })
+            .collect();
+        let sum = weights.iter().sum::<f32>();
+        (0..raw.len())
+            .map(|i| {
+                let mut acc = 0.;
+                for (k, &w) in weights.iter().enumerate() {
+                    let j = (i + k).saturating_sub(radius + lag).min(raw.len() - 1);
+                    acc += (raw[j] - raw[i]) * w;
+                }
+                raw[i] + acc / sum
+            })
+            .collect::<Vec<_>>()
+    };
+    let slow = filter(0.94, 0.45);
+    let fast = filter(0.21, 0.);
+    // A long filter alone can point backwards during spins. Limit lag
+    // smoothly against a shorter path, without snapping to a gyro spike.
+    slow.iter()
+        .zip(fast)
+        .map(|(&s, f)| {
+            let d = s - f;
+            let excess = (d.abs() - 20f32.to_radians()).max(0.);
+            let knee = 10f32.to_radians();
+            s - d.signum() * (excess - knee * (excess / knee).tanh())
+        })
+        .collect()
+}
+
 #[test]
 fn hold_sway_follow_turn() {
     let mut x: Vec<_> = (0..120).map(|i| 0.1 * (i as f32 * 0.4).sin()).collect();
@@ -292,4 +347,24 @@ fn truncated_metadata_is_rejected() {
     ] {
         assert!(Rig::parse(bad).is_err())
     }
+}
+
+#[test]
+fn smooth_preserves_holds_and_limits_lag_through_spins() {
+    let held = vec![0.2; 240];
+    assert_eq!(smooth_heading(&vec![0.; 240], &held, 30.), held);
+    let spin: Vec<_> = (0..240).map(|i| (i as f32 * 6.).to_radians()).collect();
+    let path = smooth_heading(&spin, &spin, 30.);
+    for i in 30..210 {
+        assert!((path[i] - spin[i]).abs() <= 30.01_f32.to_radians());
+        assert!((path[i] - path[i - 1]).to_degrees().abs() < 6.1);
+    }
+}
+
+#[test]
+fn smooth_rejects_brief_head_motion() {
+    let mut heading = vec![0.; 300];
+    heading[145..155].fill(0.5);
+    let path = smooth_heading(&heading, &heading, 30.);
+    assert!(path.iter().all(|x| (0.0..0.08).contains(x)));
 }

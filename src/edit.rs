@@ -107,7 +107,7 @@ impl Edit {
                 && (0.0..=1.).contains(&self.curvature)
                 && self.easing <= 4
                 && self.blur <= 3
-                && self.level <= 2
+                && self.level <= 3
                 && self.format <= 3
                 && self.size <= 3
                 && self.quality <= 2,
@@ -308,6 +308,12 @@ impl Edit {
         self.level = 1;
         self.curvature = 0.92;
         self.camera = [0., -47., 0., 172.];
+    }
+    pub fn smooth_pov(&mut self) {
+        self.format = 0;
+        self.level = 3;
+        self.curvature = 1.;
+        self.camera = [0., -47., 0., 170.];
     }
     pub fn portrait(&mut self) {
         if self.format != 1 {

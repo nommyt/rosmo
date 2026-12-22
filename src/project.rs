@@ -134,12 +134,17 @@ impl Project {
         if let Some(name) = patch.preset {
             match name.as_str() {
                 "reels" | "tiktok" => e.portrait(),
-                "pov" => {
+                "pov" | "smooth-pov" => {
                     ensure!(
                         c.rig.projection <= 0. && e.keys.is_empty() && e.tracking.is_none(),
                         "POV requires a 360 clip without existing camera automation"
                     );
-                    e.pov();
+                    if name == "smooth-pov" {
+                        ensure!(c.rig.has_gyro(), "Smooth POV requires recorded attitude");
+                        e.smooth_pov();
+                    } else {
+                        e.pov();
+                    }
                 }
                 "landscape" => {
                     e.format = 0;

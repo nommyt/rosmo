@@ -23,6 +23,7 @@ fn schema() -> Value {
         "api":1,"prefix":"rosmo agent","commands":[
             "new NAME","folder DIRECTORY [VIDEO ...]","recent","cut DIRECTORY VIDEO PROJECT.rosmo","apply-cut DIRECTORY PROJECT.rosmo",
             "init INPUT.OSV PROJECT","inspect PROJECT","summary PROJECT [FRAME]","validate PROJECT","edit PROJECT PATCH.json|-",
+            "seams PROJECT [START_FRAME] [COUNT]",
             "board PROJECT REVISION [TARGET_Y]",
             "save-view PROJECT FRAME OUTPUT.rosmoview","load-view PROJECT REVISION PRESET.rosmoview [angle|path]",
             "fix-view PROJECT REVISION FRAME RADIUS_FRAMES PAN TILT ROLL FOV",
@@ -33,9 +34,9 @@ fn schema() -> Value {
         ],
         "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","remove index","transition index kind frames","speed index speed (0.25 to 8)","motion index [easing,blur]","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":["cut","dissolve","wipe","dip"],"units":"Zero-based. Trim and split use source frames. Transition after index uses output frames. Music times in seconds, volume in percent."},
         "patch_example":{"revision":0,"preset":"reels","set":{"start":0,"end":60,"color":{"profile":1,"mix":65},"hardware":true},"keyframe":{"frame":0,"camera":[0,0,0,48]}},
-        "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama","pov"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt] on active track","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
+        "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama","pov","smooth-pov"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt] on active track","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
         "edit":Edit::new(120),"units":{"start":"inclusive frame","end":"exclusive frame","camera":["yaw degrees","pitch degrees","roll degrees","horizontal field of view degrees"],"track":"normalized XY corners in the uncropped monitor","audio":"seconds","file_paths":"resolved from current working directory"},
-        "fields":{"curvature":"0 rectilinear to 1 stereographic","easing":["smooth","linear","ease-in","ease-out","hold"],"blur":["off","90°","180°","360°"],"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
+        "fields":{"curvature":"0 rectilinear to 1 stereographic","easing":["smooth","linear","ease-in","ease-out","hold"],"blur":["off","90°","180°","360°"],"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock","smooth"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
         "background":"Use a new job directory. Status contains state, completed and total. Terminal states are done, canceled and failed. Jobs use a snapshot of the edit.",
     })
 }
@@ -259,6 +260,7 @@ pub fn run(a: &[String]) -> Result<Value> {
             v["frame"] = frame.into();
             v["camera"] = json!(e.at(frame));
             v["keys"] = e.keys.len().into();
+            v["level"] = e.level.into();
             v["curvature"] = e.curvature.into();
             v["color"] = json!(e.color);
             v["tracking"]=e.tracking.as_ref().map_or(Value::Null,|t|{
@@ -266,6 +268,45 @@ pub fn run(a: &[String]) -> Result<Value> {
                 json!({"start":t.start,"end":t.end,"smooth":t.smooth,"offset":t.offset,"estimated_in_trim":estimated,"box":t.overlay(e,frame)})
             });
             Ok(v)
+        }
+        (Some("seams"), 2..=4) => {
+            let doc = Project::open(p(1))?;
+            let e = &doc.edit;
+            let first = a.get(2).map(|v| v.parse()).transpose()?.unwrap_or(e.start);
+            ensure!((e.start..e.end).contains(&first), "Start outside trim");
+            let count = a
+                .get(3)
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or((e.end - first).min(18));
+            ensure!(
+                (1..=120).contains(&count) && count <= e.end - first,
+                "Choose 1–120 frames within the trim"
+            );
+            let clip = doc.clip()?;
+            ensure!(clip.rig.projection == 0., "Select a dual-lens recording");
+            let mut d = media::Decoder::new(&clip, first, true)?;
+            let mut rows = Vec::with_capacity(count);
+            for i in first..first + count {
+                d.advance(i)?;
+                let field = d.motion.at(&d.frame, &clip.rig, i, e.flow);
+                rows.push(rosmo::flow::seam_metrics(&d.frame, &clip.rig, field));
+            }
+            let mean = |get: fn(&rosmo::flow::SeamMetrics) -> f32| {
+                rows.iter().map(get).sum::<f32>() / count as f32
+            };
+            let worst = rows
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.balanced_mae.total_cmp(&b.1.balanced_mae))
+                .unwrap()
+                .0;
+            Ok(json!({
+                "revision":doc.revision, "start":first, "count":count, "flow":e.flow,
+                "units":"absolute luma difference scaled by 255", "worst_frame":first+worst,
+                "mean":{"raw_mae":mean(|m|m.raw_mae), "warped_mae":mean(|m|m.warped_mae), "balanced_mae":mean(|m|m.balanced_mae)},
+                "frames":rows
+            }))
         }
         (Some("validate"), 2) => {
             let doc = Project::open(p(1))?;

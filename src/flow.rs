@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use std::f32::consts::TAU;
 
 const STEP: f32 = 0.002;
-const N: usize = 1024;
+pub(crate) const N: usize = 1024;
 const HALF: usize = 32;
 const W: usize = 2 * HALF + 1;
 const ZERO: usize = 22;
@@ -149,7 +149,7 @@ fn refine(strip: &[Row], offsets: &[f32]) -> Vec<f32> {
 // A circular displacement and a separate seam location. Bias the cut
 // toward nearby regions where the warped lenses agree. It avoids blending
 // two different depths together at an occlusion.
-fn cut(strip: &[Row], offsets: &[f32], prev: Option<&Flow>) -> Vec<f32> {
+fn cut(strip: &[Row], offsets: &[f32], prev: Option<&[Prior]>) -> Vec<f32> {
     const K: usize = SEARCH * 2 + 1;
     let mut costs = vec![[0.; K]; N];
     costs.par_iter_mut().enumerate().for_each(|(i, items)| {
@@ -169,7 +169,7 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&Flow>) -> Vec<f32> {
             *score = error[k..k + 5].iter().sum();
             *score += 0.003 * x.abs();
             if let Some(p) = prev {
-                *score += 0.007 * (x - p.1[i] / STEP).abs().min(4.)
+                *score += 0.007 * p[i].trust * (x - p[i].field.y / STEP).abs().min(4.)
             }
         }
     });
@@ -201,8 +201,138 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&Flow>) -> Vec<f32> {
         .map(|i| (0..7).map(|n| path[(i + N + n - 3) % N]).sum::<f32>() / 7.)
         .collect()
 }
+// The calibrated epipolar solve estimates the normal component of
+// disparity. At 4K a one-pixel tangential mismatch still doubles fine
+// branches. Re-sample only a very thin strip at four times the angular
+// resolution, using the original luma instead of upsampling the first pass.
+const SUB: usize = 4;
+const RING: usize = N * SUB;
+type Patch = [[f32; 5]; 2];
+
+fn band<const DEEP: bool>(
+    frame: &Frame,
+    points: &Strip,
+    offsets: &[f32],
+    seam: &[f32],
+) -> Vec<Patch> {
+    (0..RING)
+        .into_par_iter()
+        .map(|i| {
+            let a = i / SUB;
+            let b = (a + 1) % N;
+            let t = (i % SUB) as f32 / SUB as f32;
+            let lerp = |field: &[f32]| (field[a] + t * (field[b] - field[a])) / STEP;
+            let center = HALF as f32 + lerp(seam);
+            let shift = lerp(offsets);
+            std::array::from_fn(|lens| {
+                let x = center + if lens == 0 { -shift } else { shift };
+                let col = x.floor() as usize;
+                std::array::from_fn(|k| {
+                    let j = col + k - 2;
+                    let uv = |r: usize| {
+                        let line = &points[r][lens];
+                        line[j].lerp(line[j + 1], x.fract())
+                    };
+                    frame.luma::<DEEP>(uv(a).lerp(uv(b), t), lens)
+                })
+            })
+        })
+        .collect()
+}
+
+// Rows wrap through the poles of the seam ring. Compare symmetric
+// shifts so changing which lens owns the cut doesn't move the subject.
+fn tangents(samples: &[Patch]) -> Vec<f32> {
+    let partial: Vec<[f32; 7]> = (0..RING)
+        .into_par_iter()
+        .map(|i| {
+            std::array::from_fn(|k| {
+                let a = samples[(i + RING + 3 - k) % RING][0];
+                let b = samples[(i + RING + k - 3) % RING][1];
+                (0..5).map(|x| (a[x] - b[x]).abs().min(0.12)).sum::<f32>()
+            })
+        })
+        .collect();
+    let raw: Vec<_> = (0..N)
+        .into_par_iter()
+        .map(|i| {
+            let mut cost: [f32; 7] = std::array::from_fn(|k| 0.07 * (k as f32 - 3.).powi(2));
+            for j in 0..19 {
+                let v = &partial[(i * SUB + RING + j - 9) % RING];
+                for k in 0..7 {
+                    cost[k] += v[k];
+                }
+            }
+            let best = (0..7)
+                .min_by(|&a, &b| cost[a].total_cmp(&cost[b]))
+                .unwrap()
+                .clamp(1, 5);
+            let (l, m, r) = (cost[best - 1], cost[best], cost[best + 1]);
+            let sub = (0.5 * (l - r) / (l + r - 2. * m).max(1e-6)).clamp(-0.5, 0.5);
+            (best as f32 - 3. + sub) * TAU / RING as f32
+        })
+        .collect();
+    (0..N)
+        .map(|i| {
+            (0..7)
+                .map(|j| raw[(i + N + j - 3) % N] * (4 - j.abs_diff(3)) as f32)
+                .sum::<f32>()
+                / 16.
+        })
+        .collect()
+}
+
+// Low frequency brightness differences in flat snow or sky show up as
+// a hard exposure step. Suppress outliers at occlusions and split the
+// correction between lenses. Do not shift chroma or the body of the image.
+fn balance(samples: &[Patch], tangents: &[f32]) -> Vec<f32> {
+    let residual: Vec<_> = (0..N)
+        .map(|i| {
+            let d = tangents[i] * RING as f32 / TAU;
+            let eval = |lens: usize, t: f32| {
+                let j = (RING + i * SUB).wrapping_add_signed(t.floor() as isize) % RING;
+                let a = &samples[j][lens];
+                let b = &samples[(j + 1) % RING][lens];
+                let mean = |p: &[f32; 5]| (p[0] + p[1] + p[2] + p[3] + p[4]) * 0.2;
+                mean(a) + (mean(b) - mean(a)) * (t - t.floor())
+            };
+            (eval(0, -d) - eval(1, d)).clamp(-0.04, 0.04)
+        })
+        .collect();
+    (0..N)
+        .map(|i| {
+            (0..33)
+                .map(|j| residual[(i + N + j - 16) % N] * (17 - j.abs_diff(16)) as f32)
+                .sum::<f32>()
+                / 578.
+        })
+        .collect()
+}
+
+// Transform the current seam into the previous camera frame. Reuse a
+// prior only where the old overlap still contains the same direction.
+struct Prior {
+    field: glam::Vec4,
+    trust: f32,
+}
+fn transport(prev: &Flow, rotation: glam::Quat) -> Vec<Prior> {
+    let x = rotation * Vec3::X;
+    let z = rotation * Vec3::Z;
+    (0..N)
+        .map(|i| {
+            let (s, c) = (i as f32 * TAU / N as f32).sin_cos();
+            let p = c * x + s * z;
+            Prior {
+                field: prev.lookup(p),
+                trust: (1. - (p.y / 0.035).powi(2)).max(0.),
+            }
+        })
+        .collect()
+}
+
+/// Per-row [normal disparity, cut location, tangent disparity, luma offset].
 #[derive(Clone, Default)]
-pub struct Flow(pub Vec<f32>, pub Vec<f32>);
+pub struct Flow(pub(crate) Vec<[f32; 4]>);
 impl Flow {
     pub fn new(frame: &Frame, rig: &Rig, enabled: bool) -> Self {
         if enabled && rig.projection == 0. {
@@ -211,7 +341,7 @@ impl Flow {
             Self::default()
         }
     }
-    fn estimate(frame: &Frame, rig: &Rig, previous: Option<&Flow>) -> Self {
+    fn estimate(frame: &Frame, rig: &Rig, previous: Option<&[Prior]>) -> Self {
         let points = rig.strip.get_or_init(|| {
             (0..N)
                 .into_par_iter()
@@ -240,35 +370,64 @@ impl Flow {
         let mut offsets = refine(&strip, &offsets);
         if let Some(prev) = previous {
             for (i, x) in offsets.iter_mut().enumerate() {
-                let old = prev.0[i];
+                let old = prev[i].field.x;
                 let index = |d: f32| ((d / STEP + ZERO as f32).round() as usize).min(D - 1);
                 // Strong evidence of a different depth releases the history
                 // immediately, rather than trailing a moving object.
                 let gain = (costs[i][index(old)] - costs[i][index(*x)]).max(0.);
-                let history = 0.78 / (1. + gain * 2.5 + ((*x - old) / 0.012).powi(2));
+                let history =
+                    0.78 * prev[i].trust / (1. + gain * 2.5 + ((*x - old) / 0.012).powi(2));
                 *x += history * (old - *x)
             }
         }
         let seam = cut(&strip, &offsets, previous);
-        Self(offsets, seam)
-    }
-    pub fn warp(&self, v: Vec3) -> (f32, f32) {
-        if self.0.is_empty() || v.y.abs() >= 0.19 {
-            return (0., 0.);
+        let samples = if frame.deep {
+            band::<true>(frame, points, &offsets, &seam)
+        } else {
+            band::<false>(frame, points, &offsets, &seam)
+        };
+        let mut tangent = tangents(&samples);
+        if let Some(prev) = previous {
+            for (i, t) in tangent.iter_mut().enumerate() {
+                let diff = prev[i].field.z - *t;
+                *t += prev[i].trust * 0.65 * diff / (1. + (diff / 0.0016).powi(2));
+            }
         }
-        let p = (v.z.atan2(v.x) / TAU + 1.) * N as f32;
-        let i = p as usize;
-        let a = self.0[i % N];
-        let b = self.0[(i + 1) % N];
-        let t = ((0.19 - v.y.abs()) / 0.15).clamp(0., 1.);
-        let c = self.1[i % N];
-        (
-            (a + (b - a) * p.fract()) * t * t * (3. - 2. * t),
-            c + (self.1[(i + 1) % N] - c) * p.fract(),
+        let bias = balance(&samples, &tangent);
+        Self(
+            (0..N)
+                .map(|i| {
+                    let mut value = bias[i];
+                    if let Some(p) = previous {
+                        value += 0.72 * p[i].trust * (p[i].field.w - value);
+                    }
+                    [offsets[i], seam[i], tangent[i], value]
+                })
+                .collect(),
         )
     }
+    fn lookup(&self, v: Vec3) -> glam::Vec4 {
+        let p = (v.z.atan2(v.x) / TAU + 1.) * N as f32;
+        let i = p as usize;
+        let a = glam::Vec4::from_array(self.0[i % N]);
+        let b = glam::Vec4::from_array(self.0[(i + 1) % N]);
+        a.lerp(b, p.fract())
+    }
+    pub(crate) fn correction(&self, v: Vec3) -> (Vec3, f32, f32) {
+        if self.0.is_empty() || v.y.abs() >= 0.19 {
+            return (Vec3::ZERO, 0., 0.);
+        }
+        let f = self.lookup(v);
+        let t = ((0.19 - v.y.abs()) / 0.15).clamp(0., 1.);
+        let w = t * t * (3. - 2. * t);
+        (Vec3::new(-v.z * f.z, f.x, v.x * f.z) * w, f.y, f.w * w)
+    }
+    pub fn warp(&self, v: Vec3) -> (f32, f32) {
+        let (off, cut, _) = self.correction(v);
+        (off.y, cut)
+    }
     pub fn rays(&self, v: Vec3) -> [Vec3; 2] {
-        let off = Vec3::Y * self.warp(v).0;
+        let off = self.correction(v).0;
         [v - off, v + off]
     }
 }
@@ -286,9 +445,9 @@ impl History {
                 .0
                 .as_ref()
                 .filter(|(f, v)| *f + 1 == index && !v.0.is_empty())
-                .map(|(_, v)| v);
+                .map(|(f, v)| transport(v, rig.pose(*f, 2) * rig.pose(index, 2).inverse()));
             let flow = if enabled {
-                Flow::estimate(frame, rig, prev)
+                Flow::estimate(frame, rig, prev.as_deref())
             } else {
                 Flow::default()
             };
@@ -299,8 +458,8 @@ impl History {
 }
 pub fn metrics(frame: &Frame, rig: &Rig, flow: &Flow) -> (f32, f32) {
     let mut sum = Vec2::ZERO;
-    for i in 0..4096 {
-        let (s, c) = (i as f32 * TAU / 4096.).sin_cos();
+    for i in 0..RING {
+        let (s, c) = (i as f32 * TAU / RING as f32).sin_cos();
         let v = Vec3::new(c, 0., s);
         let error = |rays: [Vec3; 2]| {
             let colors: [Vec3; 2] = std::array::from_fn(|j| {
@@ -312,7 +471,7 @@ pub fn metrics(frame: &Frame, rig: &Rig, flow: &Flow) -> (f32, f32) {
         };
         sum += Vec2::new(error([v, v]), error(flow.rays(v)))
     }
-    (sum * 255. / 4096.).into()
+    (sum * 255. / RING as f32).into()
 }
 #[test]
 fn translated_texture() {
@@ -345,4 +504,89 @@ fn near_seam_refinement_stays_inside_strip() {
         let seam = cut(&strip, &offsets, None);
         assert_eq!(seam, vec![0.; N]);
     }
+}
+/// Lens disagreement at RING directions along the actual moving cut,
+/// before the color grade. Phase-offset from the solver's sample grid.
+#[derive(Debug, serde::Serialize)]
+pub struct SeamMetrics {
+    pub raw_mae: f32,
+    pub warped_mae: f32,
+    pub balanced_mae: f32,
+    pub p95: f32,
+}
+/// Compare both lenses on the selected cut before and after each correction.
+/// Sample between fit locations so the residual includes interpolation error.
+pub fn seam_metrics(frame: &Frame, rig: &Rig, flow: &Flow) -> SeamMetrics {
+    let mut raw = 0.;
+    let mut warped = 0.;
+    let mut sum = 0.;
+    let mut residual = Vec::with_capacity(RING);
+    for i in 0..RING {
+        let (s, c) = ((i as f32 + 0.5) * TAU / RING as f32).sin_cos();
+        let v = Vec3::new(c, 0., s);
+        let (offset, cut, bias) = flow.correction(v);
+        let point = Vec3::new(
+            c * (1. - cut * cut).sqrt(),
+            cut,
+            s * (1. - cut * cut).sqrt(),
+        );
+        let diff = |offset: Vec3| {
+            let luma = |j: usize, v: Vec3| {
+                let l = &rig.lenses[j];
+                let (uv, _) = l.project(l.rotation * v.normalize());
+                if frame.deep {
+                    frame.luma::<true>(uv, j)
+                } else {
+                    frame.luma::<false>(uv, j)
+                }
+            };
+            luma(0, point - offset) - luma(1, point + offset)
+        };
+        raw += diff(Vec3::ZERO).abs();
+        let error = diff(offset);
+        warped += error.abs();
+        let corrected = (error - 2. * bias).abs();
+        sum += corrected;
+        residual.push(corrected);
+    }
+    let scale = 255. / RING as f32;
+    let p95 = *residual
+        .select_nth_unstable_by(RING * 95 / 100, f32::total_cmp)
+        .1
+        * 255.;
+    SeamMetrics {
+        raw_mae: raw * scale,
+        warped_mae: warped * scale,
+        balanced_mae: sum * scale,
+        p95,
+    }
+}
+
+#[test]
+fn tangent_shift_wraps_around_the_ring() {
+    let signal = |i: usize| ((i % RING) as f32 * (TAU * 443. / RING as f32)).sin() * 0.25 + 0.5;
+    let samples: Vec<Patch> = (0..RING)
+        .map(|i| [[signal(i + 2); 5], [signal(i + RING - 2); 5]])
+        .collect();
+    let field = tangents(&samples);
+    for d in field {
+        assert!((d * RING as f32 / TAU - 2.).abs() < 0.2);
+    }
+}
+
+#[test]
+fn flat_regions_limit_luma_and_avoid_motion() {
+    let samples = vec![[[0.7; 5], [0.5; 5]]; RING];
+    let field = tangents(&samples);
+    assert!(field.iter().all(|&v| v == 0.));
+    assert!(
+        balance(&samples, &field)
+            .iter()
+            .all(|v| (*v - 0.02).abs() < 1e-6)
+    );
+    let flow = Flow(vec![[0.01, 0., 0.002, 0.02]; N]);
+    assert_eq!(flow.correction(Vec3::Y), (Vec3::ZERO, 0., 0.));
+    let moved = transport(&flow, glam::Quat::from_rotation_z(0.1));
+    assert_eq!(moved[0].trust, 0.);
+    assert!(moved[N / 4].trust > 0.999);
 }

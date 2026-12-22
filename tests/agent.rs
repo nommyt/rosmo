@@ -56,13 +56,19 @@ fn agent_workflow() {
     run(&["init", source, "ride.rosmo"], None, true);
     run(
         &["edit", "ride.rosmo", "-"],
-        Some(json!({"revision":0,"preset":"pov","set":{"end":4}})),
+        Some(json!({"revision":0,"preset":"smooth-pov","set":{"end":4}})),
         true,
     );
     let shot = run(&["summary", "ride.rosmo"], None, true);
-    assert_eq!(shot["camera"], json!([0.0, -47.0, 0.0, 172.0]));
+    assert_eq!(shot["camera"], json!([0.0, -47.0, 0.0, 170.0]));
+    assert_eq!(shot["level"], 3);
+    let report = run(&["seams", "ride.rosmo", "1", "2"], None, true);
+    assert_eq!(report["frames"].as_array().unwrap().len(), 2);
+    assert!(report["mean"]["balanced_mae"].is_number());
     let original = fs::read(cwd.join("ride.rosmo")).unwrap();
     for bad in [
+        &["seams", "ride.rosmo", "3", "2"][..],
+        &["seams", "ride.rosmo", "0", "0"][..],
         &["board", "ride.rosmo", "0"][..],
         &["board", "ride.rosmo", "1", "0.33"][..],
         &["apply-cut", ".", "ride.rosmo"][..],
@@ -108,6 +114,7 @@ fn agent_workflow() {
     );
     let angle = run(&["summary", "ride.rosmo", "3"], None, true);
     assert_eq!(angle["camera"][1], -13.);
+    assert_eq!(angle["level"], 3);
     assert_eq!(angle["keys"], 0);
     run(
         &["load-view", "ride.rosmo", "2", "ride.rosmoview", "path"],

@@ -224,13 +224,12 @@ impl Render<'_> {
                         let color = if rig.projection != 0. {
                             self.frame.projected::<DEEP>(body, rig.projection)
                         } else {
-                            let (shift, seam) = self.flow.warp(body);
-                            let off = Vec3::Y * shift;
+                            let (off, seam, bias) = self.flow.correction(body);
                             let rays = [body - off, body + off];
                             for (j, m) in mats.iter().enumerate() {
                                 let dir = *m * rays[j];
                                 let (uv, a) = rig.lenses[j].project(dir.normalize());
-                                let a = if !self.flow.0.is_empty() && body.y.abs() < 0.05 {
+                                let a = if !self.flow.0.is_empty() {
                                     let t = (0.5
                                         + (body.y - seam) * if j == 0 { -80. } else { 80. })
                                     .clamp(0., 1.);
@@ -239,7 +238,8 @@ impl Render<'_> {
                                     a
                                 };
                                 if a > 0. {
-                                    pixel += self.frame.sample::<DEEP>(uv, j) * a;
+                                    let adjust = if j == 0 { -bias } else { bias };
+                                    pixel += (self.frame.sample::<DEEP>(uv, j) + adjust) * a;
                                     weight += a
                                 }
                             }

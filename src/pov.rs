@@ -179,9 +179,15 @@ pub fn board(
         "Use a dual-lens clip without existing keyframes or subject tracking"
     );
     let mut out = edit.clone();
-    out.pov();
+    if edit.level == 3 {
+        out.smooth_pov();
+    } else {
+        out.pov();
+    }
     let mut view = Edit::new(c.frames);
-    view.pov();
+    view.camera = out.camera;
+    view.curvature = out.curvature;
+    view.level = out.level;
     view.flow = false;
     let stride = (c.fps / 15.).round().max(1.) as usize;
     let mut d = Decoder::open(c, out.start, false, false, false, stride)?;

@@ -221,7 +221,7 @@ impl Engine {
         };
         let lut = make(sizes[2], upload);
         let params = make(16 * 27, upload);
-        let flow = make(8192, upload);
+        let flow = make(crate::flow::N * 16, upload);
         let entries: Vec<_> = [&src, &out, &params, &lut, &flow]
             .iter()
             .enumerate()
@@ -341,8 +341,6 @@ impl Engine {
         if !r.flow.0.is_empty() {
             self.queue
                 .write_buffer(&b.flow, 0, bytemuck::cast_slice(&r.flow.0));
-            self.queue
-                .write_buffer(&b.flow, 4096, bytemuck::cast_slice(&r.flow.1))
         }
         if let Some(m) = r.motion() {
             for (j, v) in m.to_cols_array_2d().iter().enumerate() {

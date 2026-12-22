@@ -107,8 +107,8 @@ impl Track {
         out.smooth = self.smooth;
         out.offset = self.offset;
         out.extent[0] = out.extent[1] * self.extent[0] / self.extent[1];
-        if level == 1 {
-            out.rebase(&c.rig, 2, 1)
+        if matches!(level, 1 | 3) {
+            out.rebase(&c.rig, 2, level)
         }
         out
     }
@@ -593,7 +593,7 @@ pub fn follow(
         )
     };
     // Inertial coordinates decouple subject motion from camera pans.
-    let basis = if e.level == 1 { 2 } else { e.level };
+    let basis = if matches!(e.level, 1 | 3) { 2 } else { e.level };
     let pos = Quat::from_rotation_z(-c.rig.bearing(seed, e.level).to_radians())
         * orientation(cam)
         * view.normalize();

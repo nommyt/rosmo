@@ -4,7 +4,7 @@
 @group(0) @binding(1) var<storage,read_write> dst:array<u32>;
 @group(0) @binding(2) var<storage,read> p:array<vec4f>;
 @group(0) @binding(3) var<storage,read> lut:array<vec4f>;
-@group(0) @binding(4) var<storage,read> field:array<f32>;
+@group(0) @binding(4) var<storage,read> field:array<vec4f>;
 fn matrix(i:u32)->mat3x3f{return mat3x3f(p[i].xyz,p[i+1].xyz,p[i+2].xyz);}
 fn load_rgb(j:u32)->vec3f{
     if p[0].w>0.0 {
@@ -123,24 +123,27 @@ fn sample_body(body:vec3f)->vec3f{
         let j=select(0u,1u,uv.x>=0.5);
         return grade(sample_at(j,vec2f(2.*uv.x-f32(j),uv.y)));
     }
-    var shift=0.;var seam=0.;
+    var offset=vec3f(0.);var seam=0.;var bias=0.;
     if p[1].z>0. && abs(body.y)<0.19 {
         let pos=(atan2(body.z,body.x)/6.283185307+1.)*p[1].z;
         let i=u32(pos);let n=u32(p[1].z);
-        seam=mix(field[n+i%n],field[n+(i+1u)%n],fract(pos));
-        shift=mix(field[i%n],field[(i+1u)%n],fract(pos))*smoothstep(0.,0.15,0.19-abs(body.y));
+        let correction=mix(field[i%n],field[(i+1u)%n],fract(pos));
+        let falloff=smoothstep(0.,0.15,0.19-abs(body.y));
+        offset=vec3f(-body.z*correction.z,correction.x,body.x*correction.z)*falloff;
+        seam=correction.y;
+        bias=correction.w*falloff;
     }
     var sum=vec3f(0.);var weight=0.;
     for(var j=0u;j<2u;j++){
         let sign_y=2.*f32(j)-1.;
-        let d=normalize(matrix(5u+j*3u)*(body+vec3f(0.,sign_y*shift,0.)));
+        let d=normalize(matrix(5u+j*3u)*(body+sign_y*offset));
         if d.z < -0.075 {continue;}
         let angle=atan2(length(d.xy),d.z);
         var a=smoothstep(-0.054,0.054,1.570796327-angle);
-        if p[1].z>0. && abs(body.y)<0.05 {
+        if p[1].z>0. {
             a=smoothstep(-0.00625,0.00625,(body.y-seam)*sign_y);
         }
-        if a>0. {sum+=a*sample_lens(j,d,angle);weight+=a;}
+        if a>0. {sum+=a*(sample_lens(j,d,angle)+vec3f(sign_y*bias));weight+=a;}
     }
     return grade(sum/max(weight,1e-6));
 }
