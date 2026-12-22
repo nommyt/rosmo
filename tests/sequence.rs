@@ -782,3 +782,34 @@ fn tracking_seeds_match_output_and_reject_blends() {
     assert!(t.track_seed(0, 0).is_err());
     assert!(t.track_seed(2, 0).is_err());
 }
+
+#[test]
+fn turn_banking_is_independent_per_shot_and_preserves_camera_keys() {
+    let mut t = Timeline::default();
+    t.insert(0, segment(30., 120)).unwrap();
+    t.change(Change::CameraMove {
+        index: 0,
+        kind: CameraMove::PanRight,
+    })
+    .unwrap();
+    let original = t.clips[0].edit.clone();
+    let bank = |index: usize, strength: f32| {
+        serde_json::from_value(json!({"op":"bank","index":index,"strength":strength})).unwrap()
+    };
+    t.change(bank(0, 45.)).unwrap();
+    t.change(Change::Split {
+        index: 0,
+        frame: 60,
+    })
+    .unwrap();
+    let rig = rosmo::djmd::Rig::single(2.);
+    assert_ne!(t.clips[0].edit.framed(&rig, 59)[2], 0.);
+    assert_eq!(t.clips[1].edit.bank, 45.);
+    t.change(bank(1, 0.)).unwrap();
+    assert_eq!(t.clips[1].edit.framed(&rig, 60), original.at(60));
+    assert_eq!(t.clips[0].edit.bank, 45.);
+    assert_eq!(t.clips[0].edit.keys, original.keys);
+    assert!(t.change(bank(0, 101.)).is_err());
+    assert!(t.change(bank(2, 50.)).is_err());
+    assert_eq!(t.clips[0].edit.bank, 45.);
+}

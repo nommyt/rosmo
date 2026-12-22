@@ -766,7 +766,8 @@ impl State {
             self.seq += 1;
             let mut edit = self.edit.clone();
             if let Some(cam) = self.live {
-                edit.camera = cam;
+                edit.camera = edit.with_bank(&c.rig, self.frame, cam);
+                edit.bank = 0.;
                 edit.tracking = None;
                 edit.keys.clear()
             }
@@ -833,6 +834,7 @@ impl State {
         let camera = self.edit.at(self.frame);
         let curvature = self.edit.curvature;
         let action_lens = self.edit.action_lens;
+        let bank = self.edit.bank;
         let level = self.edit.level;
         thread::spawn(move || {
             // Lightweight, ungraded reference at the current camera angle.
@@ -841,6 +843,7 @@ impl State {
             view.level = level;
             view.curvature = curvature;
             view.action_lens = action_lens;
+            view.bank = bank;
             view.flow = false;
             media::filmstrip_window(&c, &view, left..left + span, |i, pix| {
                 !stop.load(Ordering::Relaxed) && tx.send(Event::Tile(id, i, pix)).is_ok()
@@ -1154,7 +1157,8 @@ impl State {
             if join && let Some(t) = &old.tracking {
                 // Resolve the selected box against the exact view at pointer-up
                 // before changing the analysis bounds and their easing.
-                e.camera = old.at(start);
+                e.camera = old.framed(&c.rig, start);
+                e.bank = 0.;
                 e.keys.clear();
                 e.tracking = None;
                 if start >= t.end {

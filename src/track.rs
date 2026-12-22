@@ -255,12 +255,16 @@ impl Track {
             camera[1] += weight * ((pitch + self.offset[1]).clamp(-90., 90.) - camera[1]);
         }
     }
+    /// Project into the editable camera. Use overlay_at with Edit::framed
+    /// when the rendered view includes automatic banking.
     pub fn overlay(&self, e: &Edit, f: usize) -> Option<[f32; 4]> {
+        self.overlay_at(e, f, e.at(f))
+    }
+    pub fn overlay_at(&self, e: &Edit, f: usize, cam: [f32; 4]) -> Option<[f32; 4]> {
         if !self.contains(f) {
             return None;
         }
         let [x, y, s, ..] = self.samples[f - self.first];
-        let cam = e.at(f);
         let p = orientation(cam).inverse() * direction(x, y);
         if self.samples[f - self.first][3] == 0. {
             return None;
@@ -281,7 +285,7 @@ impl Track {
         }
         let scale = viewport(e, cam);
         let plane = Vec2::new(p.x, -p.z) / (denom * scale);
-        let scale = scale * inverse_scale(e, plane.y);
+        let scale = scale * inverse_scale(e, plane);
         let center = Vec2::splat(0.5) + Vec2::new(p.x, -p.z) / (denom * scale);
         let half = Vec2::from_array(self.extent) * s * 0.5 / (scale * denom);
         Some(rect(center - half, center + half))
@@ -293,39 +297,42 @@ pub fn rect(a: Vec2, b: Vec2) -> [f32; 4] {
     let hi = a.max(b).clamp(Vec2::ZERO, Vec2::ONE);
     [lo.x, lo.y, hi.x, hi.y]
 }
-// Invert the monotone vertical map for the overlay, then recover the
-// horizontal scale at that row. Relative coordinates are centered on 0.
-fn inverse_scale(e: &Edit, v: f32) -> Vec2 {
-    if e.action_strength() == 0. {
-        return Vec2::ONE;
+// Recover normalized screen position from the distorted lens plane.
+// The bounded cross term is contractive throughout the visible rectangle.
+fn inverse_scale(e: &Edit, plane: Vec2) -> Vec2 {
+    let mut scale = Vec2::ONE;
+    if e.action_strength() != 0. {
+        for _ in 0..8 {
+            let screen = 2. * plane / scale;
+            scale = e.lens_scale(screen.x, screen.y);
+        }
     }
-    let mut y = 2. * v;
-    for _ in 0..5 {
-        y = 2. * v / e.row_scale(y).y;
-    }
-    e.row_scale(y)
+    scale
 }
 #[test]
-fn action_lens_rows_round_trip() {
+fn action_lens_round_trip() {
     let mut e = Edit::new(24);
     e.smooth_pov();
-    assert_eq!(e.row_scale(0.), Vec2::ONE);
+    assert_eq!(e.lens_scale(0., 0.), Vec2::ONE);
     e.action_lens = true;
     for curvature in [0., 0.25, 0.9, 1.] {
         e.curvature = curvature;
-        let mut last = -2.;
-        for i in -100..=100 {
-            let y = i as f32 / 100.;
-            let scale = e.row_scale(y);
-            let v = y * scale.y;
-            assert!(v > last);
-            last = v;
-            assert!(inverse_scale(&e, v * 0.5).abs_diff_eq(scale, 1e-5));
+        for i in -20..=20 {
+            let x = i as f32 / 20.;
+            let mut last = -2.;
+            for j in -20..=20 {
+                let y = j as f32 / 20.;
+                let scale = e.lens_scale(x, y);
+                let plane = Vec2::new(x, y) * scale;
+                assert!(plane.y > last);
+                last = plane.y;
+                assert!(inverse_scale(&e, plane * 0.5).abs_diff_eq(scale, 1e-5));
+            }
         }
     }
     for format in 1..=3 {
         e.format = format;
-        assert_eq!(e.row_scale(0.9), Vec2::ONE);
+        assert_eq!(e.lens_scale(0.8, 0.9), Vec2::ONE);
     }
 }
 fn viewport(e: &Edit, cam: [f32; 4]) -> Vec2 {
@@ -656,9 +663,9 @@ pub fn follow(
         selection.iter().all(|a| (0.0..=1.).contains(a)) && u - x >= 0.003 && v - y >= 0.005,
         "Drag a larger box around the subject"
     );
-    let cam = e.at(seed);
+    let cam = e.framed(&c.rig, seed);
     let size = viewport(e, cam);
-    let size = size * e.row_scale(y + v - 1.);
+    let size = size * e.lens_scale(x + u - 1., y + v - 1.);
     let center = Vec2::new((x + u - 1.) / 2., (y + v - 1.) / 2.) * size;
     let (view, extent) = if e.format == 3 {
         let lat = (1. - y - v) * 90.;
@@ -944,7 +951,12 @@ fn stabilized_panorama_keeps_horizon() {
         let v = e.at(f);
         assert!(wrap(v[0] - e.at(f - 1)[0]).abs() < 0.2);
         assert_eq!(&v[1..3], &[0., 0.]);
-        let [l, top, r, b] = e.tracking.as_ref().unwrap().overlay(&e, f).unwrap();
+        let [l, top, r, b] = e
+            .tracking
+            .as_ref()
+            .unwrap()
+            .overlay_at(&e, f, e.at(f))
+            .unwrap();
         assert!(((l + r) * 0.5 - 0.5).abs() < 0.001 && top > 0.5 && b < 1.);
     }
 }

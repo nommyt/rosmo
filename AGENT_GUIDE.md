@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.16
+# Headless editing with rosmo 0.17
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -84,6 +84,12 @@ Append `--summary` to omit per-frame rows and check up to 1800 consecutive frame
 The read-only `playback PROJECT [START_FRAME] [COUNT]` command runs the full-source monitor with the saved framing, stabilization, flow and color settings. It times the first frame separately, then reports steady throughput and frame times including decode waits, rendering and readback. The first frame is included in count (2–1800, default up to 121). Audio, display refresh and interactive UI work are excluded. The adapter and parallel_lenses fields identify the selected device and decoder path. Use `ROSMO_SERIAL_LENSES=1` before the command to compare the combined decoder.
 
 The seams report samples 4096 directions on the selected cut in the full-resolution source. The three mean absolute differences compare lens brightness before alignment (`raw_mae`), after geometric correction (`warped_mae`) and after local brightness compensation (`balanced_mae`), scaled by 255. Per-frame `p95` gives the 95th percentile after compensation. The array starts at the requested source frame. Use `worst_frame` for a visual check of the largest mean residual. Uniform areas can score well even with incorrect geometry. Check a moving export for ghosting or flicker. The measurements are internal to Rosmo and do not require a DJI render.
+
+## Follow a turn with FPV bank
+
+Use `{"revision":0,"set":{"bank":45}}` on a clip or `{"op":"bank","index":0,"strength":45}` in a timeline batch. The amount is 0–100 and defaults to zero. It is independent of manual keys and works with tracking. The camera banks by up to 28° at full strength. The effect uses source time, so changing the shot speed keeps the same framing. Panorama output ignores the effect.
+
+`summary PROJECT FRAME` and `timeline DIR camera OUTPUT_FRAME` return `camera` before banking, `bank` as a percentage and `render_camera` with roll applied. Use `camera` for new keys to avoid doubling the roll. The rendered angles and tracking bounds in review output use the actual projection. The source must be online to evaluate banked cameras. A saved view includes the strength and re-evaluates it on the destination clip.
 
 ## Frame a snowboard run
 

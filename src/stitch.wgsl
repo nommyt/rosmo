@@ -102,8 +102,11 @@ fn pixel(x:u32,y:u32)->vec3f{
     } else if p[18].w>0. {
         let k=p[18].w;
         if p[20].z>0. {
-            let v=2.*pt.y/wh.y;
-            let scale=1.+p[20].z*(vec2f(0.05,0.025)-vec2f(0.165,0.044)*(v*v));
+            let xy=2.*pt/wh;
+            let u=xy.x*xy.x;
+            let v=xy.y*xy.y;
+            let scale=1.+p[20].z*(vec2f(0.078,0.040)-vec2f(0.258,0.082)*v+
+                vec2f(0.034,0.029)*v*v+u*(vec2f(0.112,0.019)*v-vec2f(0.041,0.029)));
             ray=vec3f(ray.x*scale.x,1.,ray.z*scale.y);
         }
         let r2=dot(ray.xz,ray.xz);

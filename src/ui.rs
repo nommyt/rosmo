@@ -747,6 +747,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
         28 => s.edit.color.high,
         29..=31 => s.edit.color.bands[s.band][i - 29],
         32 => s.edit.curvature * 100.,
+        34 => s.edit.bank,
         33 => s.edit.tracking.as_ref().map_or(0.32, |t| t.ease_seconds),
         24 => s.edit.tracking.as_ref().map_or(65., |t| t.smooth),
         _ => unreachable!(),
@@ -771,7 +772,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
     let value = match i {
         0..=3 | 15 | 29 => format!("{v:.1}°"),
         4 => format!("{v:+.2} EV"),
-        16..=18 | 24..=26 | 32 => format!("{v:.0}%"),
+        16..=18 | 24..=26 | 32 | 34 => format!("{v:.0}%"),
         19..=23 | 33 => format!("{v:.2} s"),
         _ => format!("{v:+.0}"),
     };
@@ -810,6 +811,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
             28 => s.edit.color.high = v,
             29..=31 => s.edit.color.bands[s.band][i - 29] = v,
             32 => s.edit.curvature = v / 100.,
+            34 => s.edit.bank = v,
             24 | 33 => {
                 if let Some(t) = &mut s.edit.tracking {
                     if i == 24 {
@@ -1156,6 +1158,7 @@ fn reframe(s: &State) -> El {
                     .child(btn("board", "Auto tilt", |s| s.follow_board())),
             );
         }
+        p = p.child(slider(s, "FPV bank", 34, 0., 100.));
         p = p.child(slider(s, "Wide-angle curvature", 32, 0., 100.));
         if s.edit.format == 0 && s.edit.curvature > 0. {
             p = p.child(segment(
@@ -2068,10 +2071,13 @@ fn monitor(s: &State, w: f32, h: f32) -> El {
         let bounds = if s.armed {
             s.selection
         } else if s.show_box {
-            s.edit
-                .tracking
-                .as_ref()
-                .and_then(|t| t.overlay(&s.edit, s.frame))
+            s.edit.tracking.as_ref().and_then(|t| {
+                t.overlay_at(
+                    &s.edit,
+                    s.frame,
+                    s.edit.framed(&s.clip.as_ref()?.rig, s.frame),
+                )
+            })
         } else {
             None
         };

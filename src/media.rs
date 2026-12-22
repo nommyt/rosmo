@@ -143,7 +143,7 @@ impl Clip {
             rig.stabilize(fps as f32);
             rig
         } else {
-            Rig::single(width as f32 / height as f32)
+            Rig::single_at_rate(width as f32 / height as f32, fps as f32)
         };
         Ok(Arc::new(Self {
             path: path.into(),
@@ -232,16 +232,21 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-// Two reusable frame slots. A blocked writer exits when its receiver
+// Reusable frame slots. A blocked writer exits when its receiver
 // goes away. Dropping Process interrupts a pending read on a seek.
 struct Prefetch {
     ready: mpsc::Receiver<std::io::Result<Vec<u8>>>,
     spare: mpsc::SyncSender<Vec<u8>>,
 }
 impl Prefetch {
-    fn start(mut pipe: std::process::ChildStdout, bytes: usize) -> Self {
+    fn start(mut pipe: std::process::ChildStdout, bytes: usize, ahead: bool) -> Self {
         let (send, ready) = mpsc::sync_channel(1);
-        let (spare, slots) = mpsc::sync_channel(1);
+        let (spare, slots) = mpsc::sync_channel(1 + usize::from(ahead));
+        if ahead {
+            // Keep both lens readers busy even when the other stream
+            // is late or the renderer is waiting for the previous fence.
+            spare.send(vec![0; bytes]).unwrap();
+        }
         std::thread::spawn(move || {
             let mut data = vec![0; bytes];
             loop {
@@ -321,7 +326,7 @@ impl Decoder {
             self.advance(f)?;
             (&self.frame, &mut self.motion)
         };
-        let flow = motion.at(frame, &c.rig, f, e.flow);
+        let flow = crate::gpu::prepare_flow(motion, frame, &c.rig, f, e.flow, None);
         Ok(frame.with_flow(&c.rig, f, e, lut, dims, flow))
     }
     pub fn playback(c: &Clip, start: usize) -> Result<Self> {
@@ -411,11 +416,11 @@ impl Decoder {
                 12
             };
         let mut child = spawn(dual.then_some(0))?;
-        let prefetch =
-            (original && !still).then(|| Prefetch::start(child.0.stdout.take().unwrap(), bytes));
+        let prefetch = (original && !still)
+            .then(|| Prefetch::start(child.0.stdout.take().unwrap(), bytes, dual));
         let right = if dual {
             let mut other = spawn(Some(1))?;
-            let input = Prefetch::start(other.0.stdout.take().unwrap(), bytes);
+            let input = Prefetch::start(other.0.stdout.take().unwrap(), bytes, true);
             Some((other, input))
         } else {
             None
@@ -884,8 +889,15 @@ pub fn encode(
             ensure!(progress(offset), "Export canceled");
             let f = edit.start + offset;
             dec.advance(f)?;
-            let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
-            let output = if let Some(slot) = slot {
+            let output = if let Some(mut slot) = slot {
+                let flow = crate::gpu::prepare_flow(
+                    &mut dec.motion,
+                    &dec.frame,
+                    &c.rig,
+                    f,
+                    edit.flow,
+                    Some(&mut slot),
+                );
                 Delivery::Gpu(Box::new(slot.submit(&crate::video::Render {
                     frame: &dec.frame,
                     rig: &c.rig,
@@ -896,6 +908,7 @@ pub fn encode(
                     flow,
                 })?))
             } else {
+                let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
                 Delivery::Bytes(
                     dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow),
                     None,
@@ -1007,9 +1020,21 @@ mod tests {
         let (mut a, mut b) = (VideoSlot::empty(), VideoSlot::empty());
         let mut reference = vec![];
         for f in e.start..e.end {
-            let render = |d: &mut Decoder, slot: VideoSlot| -> Result<Packet> {
+            let render = |d: &mut Decoder, mut slot: VideoSlot| -> Result<Packet> {
                 d.advance(f)?;
-                let flow = d.motion.at(&d.frame, &c.rig, f, e.flow);
+                // Exercise the pipelined upload against a synchronous reference.
+                let flow = if d.parallel_lenses() {
+                    crate::gpu::prepare_flow(
+                        &mut d.motion,
+                        &d.frame,
+                        &c.rig,
+                        f,
+                        e.flow,
+                        Some(&mut slot),
+                    )
+                } else {
+                    d.motion.at(&d.frame, &c.rig, f, e.flow)
+                };
                 slot.submit(&crate::video::Render {
                     frame: &d.frame,
                     rig: &c.rig,

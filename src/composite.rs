@@ -21,6 +21,7 @@ struct Reader {
     decoder: Decoder,
     lut: Option<Arc<Lut>>,
     edit: Edit,
+    shown: Option<(usize, [f32; 4])>,
 }
 fn open(c: &Clip, f: usize, deep: bool, stride: usize) -> Result<Decoder> {
     if deep {
@@ -49,6 +50,7 @@ impl Reader {
         let lut = edit.lut.as_deref().map(Lut::read).transpose()?;
         Ok(Self {
             index,
+            shown: None,
             decoder: open(&c, f, deep, part.stride(rate))?,
             clip: c,
             lut,
@@ -114,10 +116,17 @@ impl Mixer {
         if !r.decoder.can_display(f) {
             r.decoder = open(&r.clip, f, self.deep, part.stride(t.fps))?;
         }
-        let result = if let Some(slot) = slot {
+        let result = if let Some(mut slot) = slot {
             let d = &mut r.decoder;
             d.advance(f)?;
-            let flow = d.motion.at(&d.frame, &r.clip.rig, f, r.edit.flow);
+            let flow = crate::gpu::prepare_flow(
+                &mut d.motion,
+                &d.frame,
+                &r.clip.rig,
+                f,
+                r.edit.flow,
+                Some(&mut slot),
+            );
             let job = slot
                 .submit(&crate::video::Render {
                     frame: &d.frame,
@@ -134,15 +143,19 @@ impl Mixer {
             // The worker owns this reader. Swap out the path for a live
             // drag without cloning the timeline or its key arrays per tick.
             let saved = self.live.filter(|l| l.0 == i).map(|(_, camera)| {
+                let camera = r.edit.with_bank(&r.clip.rig, f, camera);
                 (
                     std::mem::replace(&mut r.edit.camera, camera),
                     std::mem::take(&mut r.edit.keys),
+                    std::mem::take(&mut r.edit.bank),
                 )
             });
             let pixels = r
                 .decoder
                 .display(&r.clip, f, &r.edit, r.lut.as_deref(), dims)?;
-            if let Some((camera, keys)) = saved {
+            r.shown = Some((f, r.edit.framed(&r.clip.rig, f)));
+            if let Some((camera, keys, bank)) = saved {
+                r.edit.bank = bank;
                 r.edit.camera = camera;
                 r.edit.keys = keys;
             }
@@ -150,6 +163,21 @@ impl Mixer {
         };
         self.readers.push(r);
         Ok(result)
+    }
+    /// Use the camera from the submitted preview, including live edits.
+    pub fn shown_camera(&self, index: usize, f: usize) -> Option<[f32; 4]> {
+        self.readers
+            .iter()
+            .find(|r| r.index == index)?
+            .shown
+            .filter(|(frame, _)| *frame == f)
+            .map(|(_, cam)| cam)
+    }
+    pub fn tracking_box(&self, index: usize, f: usize) -> Option<[f32; 4]> {
+        let edit = &self.readers.iter().find(|r| r.index == index)?.edit;
+        edit.tracking
+            .as_ref()?
+            .overlay_at(edit, f, self.shown_camera(index, f)?)
     }
     pub fn preview(
         &mut self,

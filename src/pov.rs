@@ -71,7 +71,7 @@ fn tip(rgba: &[u8], prior: Option<Tip>) -> Option<Tip> {
 fn tilt(e: &Edit, y: f32, target: f32) -> f32 {
     let scale = e.radius(e.camera[3]) * 2. * H as f32 / W as f32;
     let angle = |v: f32| {
-        let a = ((v - 0.5) * scale * e.row_scale(2. * v - 1.).y).atan();
+        let a = ((v - 0.5) * scale * e.lens_scale(0., 2. * v - 1.).y).atan();
         (a + (e.curvature * a.sin()).asin()).to_degrees()
     };
     (angle(target) - angle(y)).clamp(-10., 10.)
@@ -188,6 +188,7 @@ pub fn board(
     view.camera = out.camera;
     view.curvature = out.curvature;
     view.action_lens = out.action_lens;
+    view.bank = out.bank;
     view.level = out.level;
     view.flow = false;
     let stride = (c.fps / 15.).round().max(1.) as usize;

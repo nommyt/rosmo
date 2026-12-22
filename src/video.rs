@@ -164,7 +164,7 @@ impl Render<'_> {
     }
     pub fn rotation(&self) -> Quat {
         let (rig, f, e) = (self.rig, self.f, self.e);
-        rig.pose(f, e.level) * crate::track::orientation(e.at(f))
+        rig.pose(f, e.level) * crate::track::orientation(e.framed(rig, f))
     }
     // The virtual shutter moves through the current image only. Hold the
     // physical sensor pose fixed, so stabilization doesn't add blur.
@@ -182,7 +182,7 @@ impl Render<'_> {
         let zoom = |cam: [f32; 4]| e.radius(cam[3]);
         let base = zoom(e.at(self.f));
         let matrix = |f| {
-            let cam = e.at(f);
+            let cam = e.framed(self.rig, f);
             let z = if e.format == 3 { 1. } else { zoom(cam) / base };
             Mat3::from_quat(pose * crate::track::orientation(cam))
                 * Mat3::from_diagonal(Vec3::new(z, 1., z))
@@ -219,13 +219,14 @@ impl Render<'_> {
             .for_each(|(y, row)| {
                 let v = h as f32 * 0.5 - y as f32 - 0.5;
                 let (z, r) = (v * PI / h as f32).sin_cos();
-                let scale = e.row_scale(2. * v / h as f32) * zoom;
                 for (x, dst) in row.chunks_exact_mut(stride).enumerate() {
                     let ray = if pano {
                         let (s, c) = meridians[x];
                         Vec3::new(s * r, c * r, z)
                     } else {
-                        e.ray((x as f32 + 0.5 - w as f32 * 0.5) * scale.x, v * scale.y)
+                        let u = x as f32 + 0.5 - w as f32 * 0.5;
+                        let scale = e.lens_scale(2. * u / w as f32, 2. * v / h as f32) * zoom;
+                        e.ray(u * scale.x, v * scale.y)
                     };
                     let sample = |body: Vec3| {
                         let mut pixel = Vec3::ZERO;

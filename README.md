@@ -1,4 +1,4 @@
-# rosmo 0.16
+# rosmo 0.17
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -34,9 +34,15 @@ At the moving lens boundary Rosmo refines both components of displacement togeth
 
 The view uses the DJI orientation recorded in the OSV. A saved Lock or Off angle is converted relative to the stabilized forward direction at capture. Loading restores Smooth for a view saved in Smooth mode. Other views use Horizon on the destination. Use a separate color preset for LUTs and grading.
 
+## Bank into turns
+
+Use **FPV bank** in the clip Frame panel or the sequence Camera panel. Start around 35–45% on a snowboard run. A right turn lowers the right side of the virtual camera. Turn the amount down to zero for a level horizon. A manual roll key adds to the automatic roll. The effect fades near vertical views and is off for 360 panorama output.
+
+With **Smooth** or **Horizon**, turns come from the recorded heading plus camera moves and subject tracking. With **Lock** or stabilization off, only reframing drives the effect. A short window on both sides of the current source frame smooths the turn. A saved gyro view carries the amount to the next ride and uses its own heading. For a crash or a stationary section, split the shot in Sequence and turn off banking on that section.
+
 ## Snowboard POV
 
-For the 0014 framing, select **Smooth POV → Action wide** before **Auto tilt**. Action wide is an optional 16:9 lens shape calibrated against the 0014 Studio export. It widens the center row and compresses the corners. The field of view control shows the base angle before that adjustment. The effect fades to zero at zero curvature. **Standard** restores the original projection. The setting travels with saved views and stays inactive in portrait, square and panoramic exports.
+For the 0014 framing, select **Smooth POV → Action wide** before **Auto tilt**. Action wide is an optional 16:9 lens shape calibrated against the 0014 Studio export. It varies compression across both axes to keep the center wide and reduce stretching near the corners. The field of view control shows the base angle before that adjustment. The effect fades to zero at zero curvature. **Standard** restores the original projection. The setting travels with saved views and stays inactive in portrait, square and panoramic exports.
 
 Open a 360 clip in **Clip editor → Frame** and set the in and out points. **Rider POV** sets a wide 16:9 lens aimed forward and down, with horizon stabilization. **Smooth POV** pairs the smoother gyro response with a stereographic lens, 170° horizontal field of view and −47° pitch. Auto tilt uses Smooth POV when Smooth is selected and Rider POV otherwise. Adjust the field of view up to 175° and use **Wide-angle curvature** to change edge distortion. At 0% straight lines stay straight. At 100% the lens uses stereographic projection. Older edits start at 0%. Use Rosmo 0.9 or later to reopen a curved lens edit.
 
@@ -84,7 +90,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.16.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.17.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -142,7 +148,7 @@ Blend Neutral, Alpine, Film or Mono with **Profile amount**. Use separate shadow
 
 ### Export
 
-Draft, Balanced and Master control encoder speed and compression. For landscape these resolution options are 720p, 1080p, 1440p and 2160p. The header shows progress, throughput and estimated remaining seconds. Original BT.709 limited-range clips with left-sited chroma use 10-bit P010 input. The decoder prefetches into reusable frame slots. A bounded writer queue overlaps rendering with FFmpeg encoding. Single-clip and sequence GPU export pack left-sited Rec.709 NV12 or P010 directly and use two reusable frame slots. Dissolves and dips operate on the packed planes. Wipe edges align to chroma pairs. Repeated source frames outside transitions are rendered once. For an integer frame interval up to 64, FFmpeg selects frames before sending the raw images to Rust. CPU fallback uses RGB. Set `ROSMO_RGB_OUTPUT=1` to use FFmpeg for the RGB conversion, or `ROSMO_RGB=1` to compare RGB input decoding. Different chroma resampling can produce small pixel differences.
+Draft, Balanced and Master control encoder speed and compression. For landscape these resolution options are 720p, 1080p, 1440p and 2160p. The header shows progress, throughput and estimated remaining seconds. Original BT.709 limited-range clips with left-sited chroma use 10-bit P010 input. The decoder prefetches into reusable frame slots. On shared-memory GPUs Rosmo can stage a decoded frame while Rust computes optical flow for that frame. A bounded writer queue overlaps rendering with FFmpeg encoding. Single-clip and sequence GPU export pack left-sited Rec.709 NV12 or P010 directly and use two reusable frame slots. Dissolves and dips operate on the packed planes. Wipe edges align to chroma pairs. Repeated source frames outside transitions are rendered once. For an integer frame interval up to 64, FFmpeg selects frames before sending the raw images to Rust. CPU fallback uses RGB. Set `ROSMO_RGB_OUTPUT=1` to use FFmpeg for the RGB conversion, or `ROSMO_RGB=1` to compare RGB input decoding. Different chroma resampling can produce small pixel differences.
 
 ## Edit a clip
 
@@ -220,6 +226,6 @@ The additional track_lift test uses two specific selections in the original 0055
 
 ## Scope of this build
 
-The reference camera recorded two 3000 × 3000 HEVC streams at 29.97 fps. Other camera models and firmware layouts may differ. The implementation uses factory lens parameters and per-frame attitude. Optical flow matches the two lenses along epipolar lines in the overlap, aggregates costs in both directions around the seam and refines the displacement near the minimum before warping each lens toward the midpoint. A moving seam favors areas where the lenses agree, with a narrow blend to reduce double edges. A second pass aligns fine details along the join and balances local brightness. The renderer tapers both corrections into the surrounding image. On consecutive frames, recorded gyro motion maps the new overlap into the previous one. Only matching regions carry the previous solution forward. Seeking resets this history, so an isolated frame may differ slightly from continuous playback. Watch for residual ghosting, shimmer, exposure differences and distorted close objects. Proxy resolution can affect flow, so check HQ or a short export. Playback can skip preview frames and audio monitoring can lag. VideoToolbox decoding is enabled for the original on macOS. Large exports can require substantial RAM. Multiple music lanes, semantic object detection and HDR mastering are outside this build.
+The reference camera recorded two 3000 × 3000 HEVC streams at 29.97 fps. Other camera models and firmware layouts may differ. The implementation uses factory lens parameters and per-frame attitude. Optical flow matches the two lenses along epipolar lines in the overlap, aggregates costs in both directions around the seam and refines the displacement near the minimum before warping each lens toward the midpoint. A moving seam favors areas where the lenses agree, with a narrow blend to reduce double edges. A second pass concentrates on a narrow patch at the join to separate thin foreground features from the background and balances local brightness. The renderer tapers both corrections into the surrounding image. On consecutive frames, recorded gyro motion maps the new overlap into the previous one. Only matching regions carry the previous solution forward. Seeking resets this history, so an isolated frame may differ slightly from continuous playback. Watch for residual ghosting, shimmer, exposure differences and distorted close objects. Proxy resolution can affect flow, so check HQ or a short export. Playback can skip preview frames and audio monitoring can lag. VideoToolbox decoding is enabled for the original on macOS. Large exports can require substantial RAM. Multiple music lanes, semantic object detection and HDR mastering are outside this build.
 
 See THIRD_PARTY.md for the field mapping reference, licenses and credits.

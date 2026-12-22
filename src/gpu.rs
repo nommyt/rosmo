@@ -1,6 +1,11 @@
 //! Compute backend shared by Metal and Vulkan. Each worker keeps its own
 //! reusable upload/readback buffers. The UI never waits on a GPU fence.
-use crate::{color::Grade, video::Render};
+use crate::{
+    color::Grade,
+    djmd::Rig,
+    flow::{Flow, History},
+    video::{Frame, Render},
+};
 use anyhow::{Context, Result, bail, ensure};
 use glam::Mat3;
 use pollster::block_on;
@@ -115,6 +120,56 @@ pub(crate) fn can_encode(
         .iter()
         .all(|&n| n as u64 <= g.limit && n.is_multiple_of(4))
     })
+}
+// While the CPU solves the seam, stage the same decoded frame for the GPU.
+// Use only a warm slot with a completed write mapping. Cold starts, resizing,
+// discrete cards and failed mappings take the normal submit path.
+pub(crate) fn prepare_flow<'a>(
+    history: &'a mut History,
+    frame: &Frame,
+    rig: &Rig,
+    f: usize,
+    enabled: bool,
+    slot: Option<&mut VideoSlot>,
+) -> &'a Flow {
+    let prepare = |cache: &mut Option<Buffers>, history: &'a mut History| {
+        if enabled
+            && rig.projection == 0.
+            && frame.id != 0
+            && let Some(b) = cache
+            && b.frame_id != frame.id
+            && b.sizes[0] >= frame.bytes()
+            && let Some(ready) = &b.remap
+            && let Ok(mapped) = ready.try_recv()
+        {
+            b.remap = None;
+            if mapped.is_err() {
+                *cache = None;
+                return history.at(frame, rig, f, enabled);
+            }
+            if let Ok(mut dst) = b.src.get_mapped_range_mut(..frame.bytes() as u64) {
+                let (flow, ()) = rayon::join(
+                    || history.at(frame, rig, f, true),
+                    || {
+                        dst.slice(..frame.data.len()).copy_from_slice(&frame.data);
+                        if !frame.right.is_empty() {
+                            dst.slice(frame.data.len()..).copy_from_slice(&frame.right);
+                        }
+                    },
+                );
+                drop(dst);
+                b.src.unmap();
+                b.frame_id = frame.id;
+                return flow;
+            }
+            *cache = None;
+        }
+        history.at(frame, rig, f, enabled)
+    };
+    match slot {
+        Some(video) => prepare(&mut video.0, history),
+        None => SCRATCH.with_borrow_mut(|cache| prepare(cache, history)),
+    }
 }
 pub fn try_render(r: &Render) -> Option<Vec<u8>> {
     let engine = device()?;
@@ -370,7 +425,7 @@ impl Engine {
             2.
         };
         let changed = b.frame_id != r.frame.id || r.frame.id == 0;
-        if self.shared {
+        if self.shared && (changed || b.remap.is_some()) {
             // Integrated GPUs share DRAM with the decoder. Write straight
             // into reusable storage instead of allocating a 54 MB staging
             // buffer and scheduling an extra full-frame GPU copy per frame.

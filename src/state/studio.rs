@@ -7,13 +7,14 @@ use rosmo::{
 };
 
 struct Draw {
+    index: usize,
     doc: Arc<Timeline>,
     live: Option<(usize, [f32; 4])>,
     frame: usize,
     id: usize,
 }
 enum Reply {
-    Frame(usize, u64, Result<Preview>),
+    Frame(usize, u64, Result<Preview>, Option<[f32; 4]>),
     Added(usize, u64, Result<Box<Segment>>),
 }
 pub struct Studio {
@@ -24,6 +25,7 @@ pub struct Studio {
     pub frame: usize,
     pub pixels: Pixels,
     pub ready: bool,
+    pub tracked_box: Option<[f32; 4]>,
     pub message: String,
     pub playing: Option<(Instant, usize)>,
     pub muted: bool,
@@ -88,8 +90,12 @@ impl Studio {
                 let result = mixer
                     .preview(&req.doc, req.frame, dims, req.live)
                     .map(|pixels| (dims, pixels));
+                let bounds = req
+                    .doc
+                    .locate(req.frame, req.index)
+                    .and_then(|(i, f)| mixer.tracking_box(i, f));
                 if send
-                    .send(Reply::Frame(req.id, req.doc.revision, result))
+                    .send(Reply::Frame(req.id, req.doc.revision, result, bounds))
                     .is_err()
                 {
                     break;
@@ -105,6 +111,7 @@ impl Studio {
             frame: 0,
             pixels: Pixels::new(),
             ready: false,
+            tracked_box: None,
             message: String::new(),
             playing: None,
             muted: true,
@@ -212,6 +219,7 @@ impl Studio {
             .as_ref()
             .expect("active studio")
             .send(Draw {
+                index: self.index,
                 doc: self.doc.clone(),
                 live: self.live,
                 frame: self.frame,
@@ -229,7 +237,7 @@ impl Studio {
     }
     fn reply(&mut self, r: Reply) {
         match r {
-            Reply::Frame(id, rev, res)
+            Reply::Frame(id, rev, res, bounds)
                 if rev == self.doc.revision && (id == self.id || self.playing.is_some()) =>
             {
                 if id == self.id {
@@ -238,6 +246,7 @@ impl Studio {
                 match res {
                     Ok(((w, h), pix)) => {
                         self.pixels.set(w as u32, h as u32, pix);
+                        self.tracked_box = bounds;
                         self.ready = true;
                     }
                     Err(e) => {
@@ -390,6 +399,7 @@ impl Studio {
     }
     pub fn change(&mut self, op: Change) {
         if let Change::CameraMove { index, .. }
+        | Change::Bank { index, .. }
         | Change::Follow { index, .. }
         | Change::BakeTrack { index }
         | Change::MoveKeyframe { index, .. } = op

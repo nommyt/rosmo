@@ -430,6 +430,10 @@ pub enum Change {
         index: usize,
         frame: usize,
     },
+    Bank {
+        index: usize,
+        strength: f32,
+    },
     Motion {
         index: usize,
         easing: Option<u8>,
@@ -684,7 +688,8 @@ impl Timeline {
         self.output.apply(&mut view);
         // Resolve the box before changing the follow ramp or removing a
         // previous track. The source snapshot's keys stay intact.
-        view.camera = view.at(seed);
+        view.camera = view.framed(&clip.rig, seed);
+        view.bank = 0.;
         view.tracking = None;
         view.keys.clear();
         view.start = part.start;
@@ -895,6 +900,14 @@ impl Timeline {
                     "Cannot cross another camera key"
                 );
                 e.keys[k].0 = to;
+            }
+            Change::Bank { index, strength } => {
+                clip(index)?;
+                ensure!(
+                    (0.0..=100.).contains(&strength),
+                    "Bank must be between 0 and 100"
+                );
+                Arc::make_mut(&mut self.clips[index].edit).bank = strength;
             }
             Change::Motion {
                 index,

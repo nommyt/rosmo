@@ -132,6 +132,7 @@ impl Lens {
 pub struct Rig {
     /// Zero for dual fisheyes, -1 for equirectangular, aspect for perspective.
     pub projection: f32,
+    pub(crate) fps: f32,
     pub(crate) lenses: [Lens; 2],
     pub(crate) strip: std::sync::OnceLock<crate::flow::Strip>,
     gyro: bool,
@@ -141,7 +142,11 @@ pub struct Rig {
 }
 impl Rig {
     pub fn single(aspect: f32) -> Self {
+        Self::single_at_rate(aspect, 30.)
+    }
+    pub(crate) fn single_at_rate(aspect: f32, fps: f32) -> Self {
         Self {
+            fps,
             projection: if aspect == 2. { -1. } else { aspect },
             gyro: false,
             poses: vec![Quat::IDENTITY],
@@ -180,6 +185,7 @@ impl Rig {
         ensure!(!poses.is_empty(), "No DJI motion samples");
         Ok(Self {
             projection: 0.,
+            fps: 30.,
             lenses,
             strip: Default::default(),
             gyro,
@@ -192,6 +198,7 @@ impl Rig {
         self.gyro
     }
     pub fn stabilize(&mut self, fps: f32) {
+        self.fps = fps;
         let mut last = 0.;
         let raw: Vec<_> = self
             .poses
@@ -305,11 +312,16 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
     // Use fractional-frame phase to keep lag consistent between frame rates.
     let filter = |seconds: f32, delay: f32, robust: bool| {
         let span = (seconds * fps).max(1.);
-        let radius = span.ceil() as usize + 1;
-        let lag = delay * fps;
+        // Give the leading side of the slow window a longer taper.
+        // Compensate for the centroid of the two half cosines so a
+        // steady pan keeps the same delay at every capture rate.
+        let skew = if robust { 0.20 * fps } else { 0. };
+        let radius = (span + skew).ceil() as usize + 1;
+        let lag = delay * fps + skew * (1. - 4. / std::f32::consts::PI.powi(2));
         let weights: Vec<_> = (0..=2 * radius)
             .map(|k| {
-                let t = (k as f32 - radius as f32 + lag.fract()) / span;
+                let phase = k as f32 - radius as f32 + lag.fract();
+                let t = phase / (span + skew * phase.signum());
                 1. + (std::f32::consts::PI * t.clamp(-1., 1.)).cos()
             })
             .collect();
@@ -329,7 +341,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             })
             .collect::<Vec<_>>()
     };
-    let slow = filter(2.6, 0.47, true);
+    let slow = filter(2.65, 0.47, true);
     let fast = filter(0.56, 0., false);
     // A long filter alone can point backwards during spins. Limit lag
     // smoothly against a shorter path, without snapping to a gyro spike.
@@ -406,4 +418,21 @@ fn smooth_carves_keep_the_same_phase_at_different_rates() {
     let raw: Vec<_> = (0..300).map(|i| i as f32 / 150.).collect();
     let y = smooth_heading(&raw, &raw, 30.);
     assert!((y[150] - (1. - 0.2 * 0.47)).abs() < 0.0001);
+}
+
+#[test]
+fn gyro_bank_uses_the_selected_heading_and_cancels_counter_pan() {
+    let mut rig = Rig::single(2.);
+    rig.smooth = (0..=60).map(|i| (i as f32).to_radians()).collect();
+    let mut e = crate::edit::Edit::new(61);
+    e.level = 3;
+    assert_eq!(e.framed(&rig, 30), e.at(30));
+    e.bank = 100.;
+    assert!(e.framed(&rig, 30)[2] > 23.);
+    e.level = 2;
+    assert_eq!(e.framed(&rig, 30), e.at(30));
+    e.level = 3;
+    e.easing = 1;
+    e.keys = vec![(0, e.camera), (60, [-60., 0., 0., 100.])];
+    assert!(e.framed(&rig, 30)[2].abs() < 0.001);
 }

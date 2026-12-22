@@ -11,9 +11,12 @@ pub struct Edit {
     /// Unified camera model. Zero is rectilinear, one is stereographic.
     #[serde(default)]
     pub curvature: f32,
-    /// Optional row-dependent compression for wide 16:9 action footage.
+    /// Optional two-axis compression for wide 16:9 action footage.
     #[serde(default)]
     pub action_lens: bool,
+    /// Strength of automatic turn banking, as a percentage.
+    #[serde(default)]
+    pub bank: f32,
     #[serde(default)]
     pub easing: u8,
     #[serde(default)]
@@ -82,6 +85,7 @@ impl Edit {
             flow: true,
             curvature: 0.,
             action_lens: false,
+            bank: 0.,
             easing: 0,
             blur: 0,
             color: crate::color::Color::neutral(1),
@@ -109,6 +113,7 @@ impl Edit {
             self.start < self.end
                 && self.end <= frames
                 && (0.0..=1.).contains(&self.curvature)
+                && (0.0..=100.).contains(&self.bank)
                 && self.easing <= 4
                 && self.blur <= 3
                 && self.level <= 3
@@ -197,6 +202,55 @@ impl Edit {
                 cam[1] = 0.;
                 cam[2] = 0.
             }
+        }
+        cam
+    }
+    /// Physical framing for rendering and selection. Keep the automatic
+    /// roll out of editable keys, tracking offsets and saved camera paths.
+    pub fn framed(&self, rig: &crate::djmd::Rig, f: usize) -> [f32; 4] {
+        self.with_bank(rig, f, self.at(f))
+    }
+
+    /// During a live drag, maintain the turn rate of the underlying path.
+    pub fn with_bank(&self, rig: &crate::djmd::Rig, f: usize, mut cam: [f32; 4]) -> [f32; 4] {
+        if self.bank == 0. || self.format == 3 {
+            return cam;
+        }
+        // A centered velocity estimate in source time makes seeks and split
+        // shots deterministic. Unwrap each interval independently at ±180°.
+        let step = (rig.fps / 15.).round().max(1.) as usize;
+        let tracked = self.tracking_at(f);
+        let bearing = |i| {
+            let yaw = if self.easing == 4 && !tracked {
+                cam[0]
+            } else {
+                self.at(i)[0]
+            };
+            yaw + rig.bearing(i, self.level)
+        };
+        let mut speed = 0.;
+        let mut weight = 0.;
+        let mut previous = None;
+        for k in 0..=12usize {
+            let Some(i) = (f + k * step).checked_sub(6 * step) else {
+                continue;
+            };
+            if self.tracking_at(i) != tracked {
+                previous = None;
+                continue;
+            }
+            let yaw = bearing(i);
+            if let Some(last) = previous {
+                let w = (k * (13 - k)) as f32;
+                speed += w * wrap(yaw - last);
+                weight += w;
+            }
+            previous = Some(yaw);
+        }
+        if weight > 0. {
+            let rate = speed * rig.fps / (weight * step as f32);
+            let horizon = cam[1].to_radians().cos().powi(2);
+            cam[2] += 0.28 * self.bank * horizon * (rate / 22.).tanh();
         }
         cam
     }
@@ -336,13 +390,18 @@ impl Edit {
             0.
         }
     }
-    /// Relative to half the frame height. Fit a symmetric cubic to the
-    /// 0014 reference, leaving yaw and pitch to the camera path. Keep
-    /// this in sync with pixel() in stitch.wgsl.
-    pub(crate) fn row_scale(&self, y: f32) -> glam::Vec2 {
-        let t = (y * y).min(1.);
+    /// Action wide uses symmetric compression along both axes. The cross
+    /// term lets the corners retain more horizontal detail than the middle
+    /// of the top/bottom edge. Match pixel() in stitch.wgsl.
+    pub(crate) fn lens_scale(&self, x: f32, y: f32) -> glam::Vec2 {
+        let u = (x * x).min(1.);
+        let v = (y * y).min(1.);
         glam::Vec2::ONE
-            + self.action_strength() * glam::Vec2::new(0.05 - 0.165 * t, 0.025 - 0.044 * t)
+            + self.action_strength()
+                * glam::Vec2::new(
+                    0.078 - 0.258 * v + 0.034 * v * v + u * (0.112 * v - 0.041),
+                    0.040 - 0.082 * v + 0.029 * v * v + u * (0.019 * v - 0.029),
+                )
     }
     pub(crate) fn ray(&self, x: f32, z: f32) -> glam::Vec3 {
         let k = self.curvature;
@@ -479,5 +538,75 @@ fn lens_round_trip_and_legacy_documents() {
     for k in [-0.1, 1.1, f32::NAN] {
         e.curvature = k;
         assert!(e.validate(150).is_err());
+    }
+}
+
+#[cfg(test)]
+mod banking {
+    use super::*;
+    use crate::{djmd::Rig, track::Track};
+
+    fn pan(fps: usize, sign: f32) -> (Edit, Rig) {
+        let mut edit = Edit::new(2 * fps + 1);
+        edit.easing = 1;
+        edit.bank = 50.;
+        edit.keys = vec![
+            (0, [158. * sign, 0., 4., 110.]),
+            (2 * fps, [-158. * sign, 0., 4., 110.]),
+        ];
+        (edit, Rig::single_at_rate(2., fps as f32))
+    }
+
+    #[test]
+    fn bank_is_continuous_through_wrap_cuts_and_rate_changes() {
+        for fps in [24, 30, 60, 120] {
+            for sign in [-1., 1.] {
+                let (mut e, rig) = pan(fps, sign);
+                let expected = 4. + sign * 14. * 1f32.tanh();
+                for f in fps - 1..=fps + 1 {
+                    assert!((e.framed(&rig, f)[2] - expected).abs() < 0.001);
+                    assert_eq!(e.at(f)[2], 4.);
+                }
+                e.start = fps;
+                assert!((e.framed(&rig, fps)[2] - expected).abs() < 0.001);
+                e.easing = 4;
+                assert_eq!(e.framed(&rig, 2 * fps)[2], 4.);
+            }
+        }
+    }
+
+    #[test]
+    fn bank_respects_pitch_panorama_and_project_limits() {
+        let (mut e, rig) = pan(30, 1.);
+        e.format = 3;
+        assert_eq!(e.framed(&rig, 30), e.at(30));
+        e.format = 1;
+        for (_, cam) in &mut e.keys {
+            cam[1] = 90.;
+        }
+        assert_eq!(e.framed(&rig, 30), e.at(30));
+        for invalid in [-1., 100.1, f32::NAN] {
+            e.bank = invalid;
+            assert!(e.validate(61).is_err());
+        }
+    }
+
+    #[test]
+    fn bank_uses_tracking_velocity_without_inheriting_the_entry_jump() {
+        let (mut e, rig) = pan(30, 1.);
+        e.keys.clear();
+        let mut track = Track::world(
+            10,
+            (0..40).map(|i| [120. - i as f32, 0., 1., 1.]).collect(),
+            30.,
+        );
+        track.smooth = 0.;
+        track.ease_seconds = 0.;
+        e.tracking = Some(track);
+        assert_eq!(e.framed(&rig, 9)[2], 0.);
+        for f in [10, 30, 49] {
+            assert!((e.framed(&rig, f)[2] + 14. * (30f32 / 22.).tanh()).abs() < 0.001);
+        }
+        assert_eq!(e.framed(&rig, 50)[2], 0.);
     }
 }

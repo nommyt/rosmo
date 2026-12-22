@@ -78,12 +78,15 @@ fn aggregate(costs: &[Costs], reverse: bool) -> Vec<Costs> {
     let mut prev: Costs = [0.; D];
     for step in 0..N * 2 {
         let i = if reverse { N - 1 - step % N } else { step % N };
-        let mut floor = f32::INFINITY;
+        // Independent lanes avoid a serial minimum dependency across
+        // every disparity in both passes around the seam.
+        let mut minima = [f32::INFINITY; 4];
         for k in 0usize..D {
             let change = prev[k.saturating_sub(1)].min(prev[(k + 1).min(D - 1)]) + 1.25;
             out[i][k] = prev[k].min(change);
-            floor = floor.min(out[i][k] + costs[i][k]);
+            minima[k % 4] = minima[k % 4].min(out[i][k] + costs[i][k]);
         }
+        let floor = minima[0].min(minima[1]).min(minima[2].min(minima[3]));
         prev = std::array::from_fn(|k| out[i][k] + costs[i][k] - floor);
     }
     out
@@ -237,6 +240,7 @@ fn band<const DEEP: bool>(
 ) -> Vec<Patch> {
     (0..RING)
         .into_par_iter()
+        .with_min_len(128)
         .map(|i| {
             let a = i / SUB;
             let b = (a + 1) % N;
@@ -265,6 +269,7 @@ fn band<const DEEP: bool>(
 fn tangents(samples: &[Patch]) -> Vec<f32> {
     let partial: Vec<[f32; 7]> = (0..RING)
         .into_par_iter()
+        .with_min_len(128)
         .map(|i| {
             std::array::from_fn(|k| {
                 let a = samples[(i + RING + 3 - k) % RING][0];
@@ -275,6 +280,7 @@ fn tangents(samples: &[Patch]) -> Vec<f32> {
         .collect();
     let raw: Vec<_> = (0..N)
         .into_par_iter()
+        .with_min_len(32)
         .map(|i| {
             let mut cost: [f32; 7] = std::array::from_fn(|k| 0.07 * (k as f32 - 3.).powi(2));
             for j in 0..19 {
@@ -304,7 +310,8 @@ fn tangents(samples: &[Patch]) -> Vec<f32> {
 
 // The circular search and tangential search see different pixels at
 // oblique edges. Solve one joint subpixel step at the actual cut using
-// symmetric image derivatives. Only the thin high-resolution band is read.
+// symmetric image derivatives. Emphasize the cut itself and keep the
+// window short so branches do not inherit disparity from the background.
 // The ridge holds the coarse solution in untextured or ambiguous regions.
 fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f32]) {
     let patch = |i: usize, lens: usize, d: f32| {
@@ -328,9 +335,9 @@ fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
         .into_par_iter()
         .with_min_len(32)
         .map(|i| {
-            let (mut xx, mut yy, mut xy, mut xe, mut ye) = (0.004, 0.004, 0., 0., 0.);
-            for j in 0..9 {
-                let k = (i * SUB + RING + j - 4) % RING;
+            let (mut xx, mut yy, mut xy, mut xe, mut ye) = (0.0015, 0.0015, 0., 0., 0.);
+            for j in 0..7 {
+                let k = (i * SUB + RING + j - 3) % RING;
                 let [a, b] = aligned[k];
                 let up = aligned[(k + 1) % RING];
                 let down = aligned[(k + RING - 1) % RING];
@@ -338,7 +345,7 @@ fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
                     let e = a[x] - b[x] - 2. * bias[i];
                     let u = (a[x + 1] - a[x - 1] + b[x + 1] - b[x - 1]) * 0.5;
                     let v = (up[0][x] - down[0][x] + up[1][x] - down[1][x]) * 0.5;
-                    let w = (if x == 2 { 1.5 } else { 0.75 }) / (1. + (e / 0.06).powi(2));
+                    let w = (if x == 2 { 2.0 } else { 0.5 }) / (1. + (e / 0.06).powi(2));
                     xx += w * u * u;
                     yy += w * v * v;
                     xy += w * u * v;
@@ -351,7 +358,7 @@ fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
         })
         .collect();
     for i in 0..N {
-        let d = (steps[(i + N - 1) % N] + steps[i] * 4. + steps[(i + 1) % N]) / 6.;
+        let d = (steps[(i + N - 1) % N] + steps[i] * 6. + steps[(i + 1) % N]) / 8.;
         offsets[i] =
             (offsets[i] + d.x * STEP).clamp(-(ZERO as f32) * STEP, (D - ZERO - 1) as f32 * STEP);
         tangent[i] = (tangent[i] + d.y * TAU / RING as f32).clamp(-0.005, 0.005);
@@ -421,6 +428,7 @@ impl Flow {
         let points = rig.strip.get_or_init(|| {
             (0..N)
                 .into_par_iter()
+                .with_min_len(32)
                 .map(|i| coordinates(rig, i))
                 .collect()
         });
@@ -437,6 +445,7 @@ impl Flow {
             .unzip();
         let costs: Vec<_> = (0..N)
             .into_par_iter()
+            .with_min_len(32)
             .map(|i| matching_costs(&rows, i))
             .collect();
         let offsets = field(&costs);
@@ -476,7 +485,7 @@ impl Flow {
                 .map(|i| {
                     let mut value = bias[i];
                     if let Some(p) = previous {
-                        value += 0.72 * p[i].trust * (p[i].field.w - value);
+                        value += 0.55 * p[i].trust * (p[i].field.w - value);
                     }
                     [offsets[i], seam[i], tangent[i], value]
                 })

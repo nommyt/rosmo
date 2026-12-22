@@ -161,23 +161,17 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
         && !st.selecting
         && s.show_box
         && st.tab == 3
-        && let Some((i, f)) = t.locate(st.frame, st.index)
-        && let Some(track) = &t.clips[i].edit.tracking
+        && let Some([l, top, r, bottom]) = st.tracked_box
+        && r > l
+        && bottom > top
     {
-        let mut edit = (*t.clips[i].edit).clone();
-        t.output.apply(&mut edit);
-        if let Some([l, top, r, bottom]) = track.overlay(&edit, f)
-            && r > l
-            && bottom > top
-        {
-            let (vw, vh) = (a as f32 * scale, b as f32 * scale);
-            view = view.child(
-                el().absolute(vw * l, vh * top)
-                    .size(vw * (r - l), vh * (bottom - top))
-                    .border(2., c(BLUE))
-                    .radius(4.),
-            );
-        }
+        let (vw, vh) = (a as f32 * scale, b as f32 * scale);
+        view = view.child(
+            el().absolute(vw * l, vh * top)
+                .size(vw * (r - l), vh * (bottom - top))
+                .border(2., c(BLUE))
+                .radius(4.),
+        );
     }
     col()
         .size(w, h)
@@ -573,7 +567,19 @@ pub fn inspector(s: &State, h: f32) -> El {
                         |s| s.assisted = !s.assisted,
                     ));
                 }
-                pane = pane.child(controls);
+                pane = pane.child(controls).child(step(
+                    "FPV bank",
+                    format!("{:.0}%", t.clips[index].edit.bank),
+                    move |s, d| {
+                        let Some(part) = s.studio.doc.clips.get(index) else {
+                            return;
+                        };
+                        let strength = (part.edit.bank + 5. * d as f32).clamp(0., 100.);
+                        if strength != part.edit.bank {
+                            s.studio.change(Change::Bank { index, strength });
+                        }
+                    },
+                ));
             }
             if let Some((index, frame, _)) = st.camera() {
                 let part = &t.clips[index];
