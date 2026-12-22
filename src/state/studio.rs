@@ -7,6 +7,7 @@ use rosmo::{
 
 struct Draw {
     doc: Arc<Timeline>,
+    live: Option<(usize, [f32; 4])>,
     frame: usize,
     id: usize,
 }
@@ -27,6 +28,8 @@ pub struct Studio {
     pub muted: bool,
     pub ghost: Option<(f32, String)>,
     pub tab: u8,
+    live: Option<(usize, [f32; 4])>,
+    wheel: Option<(Instant, usize, usize, u64)>,
     pub zoom: usize,
     pub left: usize,
     undo: Vec<Arc<Timeline>>,
@@ -68,7 +71,7 @@ impl Studio {
                 previous = Some(req.doc.clone());
                 let dims = req.doc.output.edit().monitor(false, false);
                 let result = mixer
-                    .frame(&req.doc, req.frame, dims)
+                    .preview(&req.doc, req.frame, dims, req.live)
                     .map(|pixels| (dims, pixels));
                 if send
                     .send(Reply::Frame(req.id, req.doc.revision, result))
@@ -92,6 +95,8 @@ impl Studio {
             muted: true,
             ghost: None,
             tab: 0,
+            live: None,
+            wheel: None,
             zoom: 1,
             left: 0,
             undo: vec![],
@@ -160,6 +165,7 @@ impl Studio {
             .draw
             .send(Draw {
                 doc: self.doc.clone(),
+                live: self.live,
                 frame: self.frame,
                 id: self.id,
             })
@@ -273,6 +279,8 @@ impl Studio {
         Ok(())
     }
     fn install(&mut self, t: Timeline, index: usize, jump: bool) {
+        self.live = None;
+        self.wheel = None;
         self.stop();
         self.message.clear();
         self.index = index.min(t.clips.len().saturating_sub(1));
@@ -305,7 +313,7 @@ impl Studio {
         }
         from.pop();
         to.push(self.doc.clone());
-        self.install(t, self.index, true);
+        self.install(t, self.index, self.tab != 3);
     }
     pub fn update(&mut self, edit: impl FnOnce(&mut Timeline)) {
         let mut t = (*self.doc).clone();
@@ -315,6 +323,13 @@ impl Studio {
         }
     }
     pub fn change(&mut self, op: Change) {
+        if let Change::CameraMove { index, .. }
+        | Change::BakeTrack { index }
+        | Change::MoveKeyframe { index, .. } = op
+        {
+            self.camera_change(index, op, false);
+            return;
+        }
         let mut t = (*self.doc).clone();
         let (index, jump) = match &op {
             Change::Move { to, .. } => (*to, true),
@@ -324,6 +339,156 @@ impl Studio {
         };
         if let Err(e) = t.change(op).and_then(|_| self.commit(t, index, jump)) {
             self.message = e.to_string();
+        }
+    }
+    pub fn camera(&self) -> Option<(usize, usize, [f32; 4])> {
+        let (i, f) = self.doc.locate(self.frame, self.index)?;
+        let e = &self.doc.clips[i].edit;
+        if self.doc.output.format == 3 || e.tracking.is_some() {
+            return None;
+        }
+        let cam = if let Some((_, cam)) = self.live.filter(|l| l.0 == i) {
+            cam
+        } else if self.doc.output.format == 1 && e.format != 1 {
+            e.portrait_at(f)
+        } else {
+            e.at(f)
+        };
+        Some((i, f, cam))
+    }
+    pub fn camera_key(&mut self, fix: bool) {
+        let Some((index, frame, cam)) = self.camera() else {
+            self.message = "Choose a reframed clip without subject tracking".into();
+            return;
+        };
+        let c = &self.doc.clips[index];
+        let op = if !fix && c.edit.keys.binary_search_by_key(&frame, |k| k.0).is_ok() {
+            Change::RemoveKeyframe { index, frame }
+        } else {
+            Change::Keyframe {
+                index,
+                frame,
+                camera: Some(cam),
+                radius: fix.then_some((2. * c.fps * c.speed).round().max(1.) as usize),
+            }
+        };
+        self.camera_change(index, op, false);
+    }
+    // A camera change does not affect duration or audio. Keep the same
+    // playback clock, decoder and audio stream throughout the gesture.
+    fn camera_change(&mut self, index: usize, op: Change, merge: bool) {
+        let mut t = (*self.doc).clone();
+        self.live = None;
+        if let Err(e) = t.change(op).and_then(|_| t.save(&self.root)) {
+            self.message = e.to_string();
+            self.refresh();
+            return;
+        }
+        if !merge {
+            self.undo.push(self.doc.clone());
+            if self.undo.len() > 50 {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.wheel = None;
+        self.index = index;
+        self.tab = 3;
+        self.message.clear();
+        self.doc = Arc::new(t);
+        self.refresh();
+    }
+    pub fn cancel_view(&mut self) {
+        if self.live.take().is_some() {
+            self.refresh();
+        }
+    }
+    pub fn adjust_view(&mut self, index: usize, cam: [f32; 4], done: bool) {
+        let Some((i, frame, _)) = self.camera().filter(|p| p.0 == index) else {
+            self.cancel_view();
+            self.message = "Gesture crossed a cut. Select the next shot to reframe it.".into();
+            return;
+        };
+        if done {
+            self.camera_change(
+                i,
+                Change::Keyframe {
+                    index,
+                    frame,
+                    camera: Some(cam),
+                    radius: None,
+                },
+                false,
+            );
+        } else {
+            self.live = Some((i, cam));
+            self.refresh();
+        }
+    }
+    pub fn zoom_view(&mut self, delta: f32) {
+        if delta == 0. || self.live.is_some() {
+            return;
+        }
+        let Some((index, frame, mut cam)) = self.camera() else {
+            return;
+        };
+        let fov = (cam[3] / delta.clamp(-0.5, 0.5).exp()).clamp(35., 175.);
+        if cam[3] == fov {
+            return;
+        }
+        cam[3] = fov;
+        let merge = self.wheel.is_some_and(|(t, i, f, r)| {
+            i == index && f == frame && r == self.doc.revision && t.elapsed().as_millis() < 320
+        });
+        let old = self.doc.revision;
+        self.camera_change(
+            index,
+            Change::Keyframe {
+                index,
+                frame,
+                camera: Some(cam),
+                radius: None,
+            },
+            merge,
+        );
+        if self.doc.revision != old {
+            self.wheel = Some((Instant::now(), index, frame, self.doc.revision));
+        }
+    }
+    pub fn jump_key(&mut self, forward: bool) {
+        let mut target = None;
+        for (index, (part, s)) in self.doc.clips.iter().zip(self.doc.spans()).enumerate() {
+            if part.edit.tracking.is_some() {
+                continue;
+            }
+            let keys = part.visible_keys();
+            let at = |k: &(usize, [f32; 4])| s.start + part.local_frame(k.0, self.doc.fps);
+            let pos = keys.partition_point(|k| {
+                if forward {
+                    at(k) <= self.frame
+                } else {
+                    at(k) < self.frame
+                }
+            });
+            let key = if forward {
+                keys.get(pos)
+            } else {
+                pos.checked_sub(1).and_then(|k| keys.get(k))
+            };
+            if let Some(key) = key {
+                let f = at(key);
+                if target.is_none_or(|(_, best)| f.abs_diff(self.frame) < self.frame.abs_diff(best))
+                {
+                    target = Some((index, f));
+                }
+            }
+        }
+        if let Some((i, f)) = target {
+            self.index = i;
+            self.tab = 3;
+            self.seek(f);
+        } else {
+            self.message = "No more camera keys in this direction".into();
         }
     }
     pub fn split(&mut self) {
@@ -458,4 +623,43 @@ impl State {
             let _ = tx.send(Event::Done(result.map(|_| path)));
         });
     }
+}
+
+#[test]
+#[ignore = "Requires ROSMO_TEST_CLIP"]
+fn live_camera_edits_survive_playback_and_undo() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = std::env::var_os("ROSMO_TEST_CLIP").unwrap();
+    let clip = Clip::load(path.as_ref())?;
+    let mut st = Studio::new(dir.path().to_owned(), true);
+    let mut t = Timeline::default();
+    t.insert(0, crate::agent::segment(&clip, Edit::new(clip.frames)))?;
+    t.change(Change::Split {
+        index: 0,
+        frame: 15,
+    })?;
+    st.commit(t, 0, false)?;
+    st.toggle();
+    let clock = st.playing;
+    let cam = [30., -15., 0., 88.];
+    st.adjust_view(0, cam, false);
+    assert_eq!(st.camera().unwrap().2, cam);
+    assert!(st.doc.clips[0].edit.keys.is_empty());
+    st.frame = 4;
+    st.adjust_view(0, cam, true);
+    assert_eq!(st.playing, clock);
+    assert_eq!(st.doc.clips[0].visible_keys(), [(4, cam)]);
+    st.zoom_view(0.15);
+    assert_eq!(st.playing, clock);
+    assert!(st.camera().unwrap().2[3] < 88.);
+    st.restore(false);
+    assert_eq!(st.frame, 4);
+    assert_eq!(st.camera().unwrap().2, cam);
+    st.adjust_view(0, cam, false);
+    st.frame = 16;
+    st.adjust_view(0, cam, true);
+    assert!(st.live.is_none());
+    assert!(st.doc.clips[1].edit.keys.is_empty());
+    assert!(st.ready);
+    Ok(())
 }

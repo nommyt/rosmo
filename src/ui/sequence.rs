@@ -1,5 +1,5 @@
 use super::*;
-use rosmo::sequence::{Change, Kind};
+use rosmo::sequence::{CameraMove, Change, Kind};
 pub const HEIGHT: f32 = 246.;
 fn short(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -70,8 +70,45 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
         el().key("sequence-view")
             .size(a as f32 * scale, b as f32 * scale)
             .pixels_fit(&st.pixels, SurfaceFit::Fit)
-            .cursor(Cursor::Pointer)
+            .cursor(Cursor::Grab)
             .on_press(|s: &mut State| s.studio.toggle())
+            .on_wheel(|s: &mut State, ev, tx| {
+                if !ev.cancelled {
+                    s.studio
+                        .zoom_view(ev.ticks.map_or(ev.dy * 0.0025, |n| n * 0.075));
+                }
+                tx.instant();
+                true
+            })
+            .on_magnify(|s: &mut State, ev, tx| {
+                s.studio.zoom_view(ev.delta);
+                tx.instant();
+                true
+            })
+            .on_drag(|s: &mut State, d: &mut Drag, _| {
+                let st = &mut s.studio;
+                if d.cancelled || d.escaped {
+                    st.cancel_view();
+                    return;
+                }
+                if d.phase == Phase::Down {
+                    d.data = -1.;
+                    if let Some((index, _, cam)) = st.camera() {
+                        d.data = index as f32;
+                        d.data_rect = cam;
+                        d.data_xy = [0., 0.];
+                    }
+                    return;
+                }
+                if d.data < 0. || (d.data_xy[0] == 0. && d.dx.hypot(d.dy) <= 4.) {
+                    return;
+                }
+                d.data_xy[0] = 1.;
+                let mut cam = d.data_rect;
+                cam[0] = wrap(cam[0] - d.dx * cam[3] / d.w);
+                cam[1] = (cam[1] + d.dy * cam[3] / d.w).clamp(-90., 90.);
+                st.adjust_view(d.data as usize, cam, d.phase == Phase::Up);
+            })
     } else {
         label("Preparing sequence…", 14., 500., DIM)
     };
@@ -93,7 +130,7 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
         .child(col().size(w, h - 86.).center().child(view))
         .child(row().h(44.).px(16.).center_y().child(label(
             if st.message.is_empty() {
-                "Drag clip edges to trim   ·   S to split   ·   Space to play".into()
+                "Drag to reframe   ·   Scroll to zoom   ·   K for a key   ·   Space to play".into()
             } else {
                 abbreviated(&st.message, ((w - 32.) / 7.) as usize)
             },
@@ -313,6 +350,133 @@ pub fn inspector(s: &State, h: f32) -> El {
                 pane = pane.child(label("Music starts at the playhead.", 12., 450., DIM));
             }
         }
+        3 => {
+            if let Some((index, frame, _)) = st.camera() {
+                let part = &t.clips[index];
+                let keys = part.visible_keys();
+                let keyed = keys.binary_search_by_key(&frame, |k| k.0).is_ok();
+                pane = pane
+                    .child(
+                        row()
+                            .center_y()
+                            .child(heading(&format!(
+                                "{:02}   {}",
+                                index + 1,
+                                short(&part.source)
+                            )))
+                            .child(spacer())
+                            .child(mono(format!("{} keys", keys.len()), 11., MINT)),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(6.)
+                            .child(tool("prev-key", "Previous camera key", &BACK, |s| {
+                                s.studio.jump_key(false)
+                            }))
+                            .child(
+                                base("shot-key", "Toggle camera key")
+                                    .grow(1.)
+                                    .fill(c(if keyed { 0x234841 } else { FAINT }))
+                                    .child(icon(&KEY, 15.).color(c(MINT)))
+                                    .child(label(
+                                        if keyed { "Remove key" } else { "Add key" },
+                                        12.,
+                                        600.,
+                                        LIGHT,
+                                    ))
+                                    .on_press(|s: &mut State| s.studio.camera_key(false)),
+                            )
+                            .child(tool("next-key", "Next camera key", &NEXT, |s| {
+                                s.studio.jump_key(true)
+                            })),
+                    )
+                    .child(
+                        row()
+                            .center_y()
+                            .gap(8.)
+                            .child(btn("shot-fix", "Fix here", |s| s.studio.camera_key(true)))
+                            .child(label("Return within 2 s", 11., 450., DIM)),
+                    )
+                    .child(line());
+                for (k, (name, lo, hi)) in [
+                    ("Pan", -180., 180.),
+                    ("Tilt", -90., 90.),
+                    ("Roll", -180., 180.),
+                    ("Field of view", 35., 175.),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    pane = pane.child(slider(s, name, k, lo, hi));
+                }
+                if keys.is_empty() && part.len_at(t.fps) > 1 {
+                    pane = pane.child(line()).child(heading("Camera moves"));
+                    for pair in [
+                        [
+                            ("push", "Push in", CameraMove::PushIn),
+                            ("pull", "Pull out", CameraMove::PullOut),
+                        ],
+                        [
+                            ("left", "Pan left", CameraMove::PanLeft),
+                            ("right", "Pan right", CameraMove::PanRight),
+                        ],
+                    ] {
+                        let mut r = row().gap(6.);
+                        for (key, name, kind) in pair {
+                            r = r.child(
+                                btn(key, name, move |s| {
+                                    s.studio.change(Change::CameraMove { index, kind })
+                                })
+                                .w((TRACK - 6.) / 2.),
+                            );
+                        }
+                        pane = pane.child(r);
+                    }
+                }
+                pane = pane.child(heading("Keyframe easing")).child(segment(
+                    "camera-ease",
+                    ["Smooth", "Linear", "In", "Out", "Hold"],
+                    part.edit.easing,
+                    |s, v| {
+                        if let Some((index, _, _)) = s.studio.camera() {
+                            s.studio.change(Change::Motion {
+                                index,
+                                easing: Some(v),
+                                blur: None,
+                            });
+                        }
+                    },
+                ));
+            } else if t.output.format != 3
+                && let Some((index, _)) = t.locate(st.frame, st.index)
+            {
+                pane = pane
+                    .child(heading("Subject tracking"))
+                    .child(label(
+                        "Convert this shot to edit its camera path.",
+                        12.,
+                        450.,
+                        DIM,
+                    ))
+                    .child(btn("bake-track", "Convert track to keys", move |s| {
+                        s.studio.change(Change::BakeTrack { index })
+                    }))
+                    .child(label("The source edit keeps its track.", 12., 450., DIM));
+            } else {
+                pane = pane.child(heading("Camera keys")).child(label(
+                    if t.clips.is_empty() {
+                        "Add a clip to begin."
+                    } else {
+                        "Choose a reframed output first."
+                    },
+                    12.,
+                    450.,
+                    DIM,
+                ));
+            }
+        }
         _ => {
             let o = t.output;
             let (w, h) = o.edit().dimensions(false);
@@ -361,9 +525,9 @@ pub fn inspector(s: &State, h: f32) -> El {
         .fill(c(PANEL))
         .child(row().w_full().h(60.).center().child(segment(
             "seq-tab",
-            ["Clip", "Music", "Output"],
-            st.tab,
-            |s, n| s.studio.tab = n,
+            ["Clip", "Camera", "Music", "Output"],
+            [0, 2, 3, 1][st.tab as usize],
+            |s, n| s.studio.tab = [0, 3, 1, 2][n as usize],
         )))
         .child(line())
         .child(pane)
@@ -393,7 +557,25 @@ fn drag(s: &mut State, d: &mut Drag) {
         st.stop();
         let i = hit(f);
         d.data = 0.;
-        if (29.0..99.).contains(&d.y) {
+        if (80.0..103.).contains(&d.y) && st.doc.output.format != 3 {
+            st.tab = 3;
+            let mut best = 9.;
+            for (index, (part, p)) in st.doc.clips.iter().zip(&spans).enumerate() {
+                if part.edit.tracking.is_some() || p.end < left || p.start > left + span {
+                    continue;
+                }
+                for &(key, _) in part.visible_keys() {
+                    let x = at(p.start + part.local_frame(key, st.doc.fps));
+                    if (x - d.x).abs() < best {
+                        best = (x - d.x).abs();
+                        st.index = index;
+                        d.data = 7.;
+                        // Split the source frame over two floats for long recordings.
+                        d.data_xy = [(key >> 16) as f32, (key & 65535) as f32];
+                    }
+                }
+            }
+        } else if (29.0..80.).contains(&d.y) {
             st.index = i;
             st.tab = 0;
             let first = if i == 0 {
@@ -437,6 +619,35 @@ fn drag(s: &mut State, d: &mut Drag) {
     }
     let i = st.index;
     let c = &st.doc.clips[i];
+    if d.data == 7. {
+        let key = ((d.data_xy[0] as usize) << 16) | d.data_xy[1] as usize;
+        let old = spans[i].start + c.local_frame(key, st.doc.fps);
+        let target = if d.dx.abs() < 3. {
+            old
+        } else {
+            f.clamp(spans[i].start, spans[i].end - 1)
+        };
+        let to = c.source_frame(target - spans[i].start, st.doc.fps);
+        match d.phase {
+            Phase::Move => st.ghost = Some((d.window[0], timestamp(target, st.doc.fps))),
+            Phase::Up => {
+                st.ghost = None;
+                if target != old && to != key {
+                    st.change(Change::MoveKeyframe {
+                        index: i,
+                        frame: key,
+                        to,
+                    });
+                    if !st.message.is_empty() {
+                        return;
+                    }
+                }
+                st.seek(target);
+            }
+            _ => {}
+        }
+        return;
+    }
     let dt = d.dx as f64 / d.w as f64 * st.span() as f64 / st.doc.fps;
     let delta = (dt * c.fps * c.speed).round() as isize;
     let start = c.start.saturating_add_signed(delta).min(c.end - 1);
@@ -548,6 +759,9 @@ pub fn timeline(s: &State, w: f32) -> El {
             s.studio.seek(s.studio.frame + 1)
         }))
         .child(spacer())
+        .child(tool("sequence-key", "Toggle camera key (K)", &KEY, |s| {
+            s.studio.camera_key(false)
+        }))
         .child(btn("split", "Split  S", |s| s.studio.split()))
         .child(btn("seq-music", "+ Music", |s| s.studio.tab = 1))
         .child(btn("zoom-out", "−", |s| s.studio.scale(false)))
@@ -601,7 +815,7 @@ pub fn timeline(s: &State, w: f32) -> El {
         let selected = i == st.index;
         let accent = if selected { MINT } else { BLUE };
         let mut tile = row()
-            .size(len, 67.)
+            .size(len, 50.)
             .absolute(a, 29.)
             .radius(6.)
             .gap(9.)
@@ -613,7 +827,7 @@ pub fn timeline(s: &State, w: f32) -> El {
             && let Some(item) = s.items.iter().find(|v| v.path == cut.source)
         {
             tile = tile.child(
-                el().size(78., 45.)
+                el().size(68., 39.)
                     .radius(4.)
                     .pixels_fit(&item.cover, SurfaceFit::Fill),
             );
@@ -649,7 +863,7 @@ pub fn timeline(s: &State, w: f32) -> El {
             for pos in [x + 4., y - 9.] {
                 if pos >= 0. && pos < width - 3. {
                     bar = bar.child(
-                        el().absolute(pos, 48.)
+                        el().absolute(pos, 40.)
                             .size(3., 28.)
                             .radius(1.5)
                             .fill(c(accent)),
@@ -672,6 +886,46 @@ pub fn timeline(s: &State, w: f32) -> El {
                     .fill(c(0xf2c280))
                     .child(label(title, 10., 650., INK)),
             );
+        }
+    }
+    if total > 0 && t.output.format != 3 {
+        bar = bar.child(
+            el().size(width, 20.)
+                .absolute(0., 81.)
+                .radius(4.)
+                .fill(c(0x1e2b30)),
+        );
+        let mut count = 0;
+        for (index, (part, p)) in t.clips.iter().zip(&spans).enumerate() {
+            if part.edit.tracking.is_some() || p.end < st.left || p.start > st.left + span {
+                continue;
+            }
+            let mut last = -10.;
+            for &(key, _) in part.visible_keys() {
+                let f = p.start + part.local_frame(key, t.fps);
+                let x = at(f);
+                if !(0.0..=width).contains(&x) || (x - last < 5. && f != st.frame) {
+                    continue;
+                }
+                last = x;
+                let color = if f == st.frame {
+                    LIGHT
+                } else if index == st.index {
+                    MINT
+                } else {
+                    BLUE
+                };
+                bar = bar.child(
+                    icon(&KEY, 13.)
+                        .color(c(color))
+                        .absolute(x.clamp(6.5, width - 6.5) - 6.5, 84.),
+                );
+                count += 1;
+            }
+        }
+        if count == 0 {
+            bar = bar
+                .child(label("Camera    ·    K to add a key", 11., 500., MINT).absolute(12., 84.));
         }
     }
     bar = bar.child(
@@ -738,5 +992,5 @@ pub fn timeline(s: &State, w: f32) -> El {
                 .min(total.saturating_sub(span));
         });
     col().size(w,HEIGHT).fill(c(PANEL)).child(controls).child(col().px(20.).gap(4.).child(bar).child(pan)
-        .child(label("Drag to reorder    ·    Trim at either edge    ·    Click the ruler to seek    ·    Scroll the bottom bar when zoomed",11.,450.,DIM)))
+        .child(label("Drag clips to reorder    ·    S to split    ·    Drag diamonds to retime    ·    [  ] to jump between keys",11.,450.,DIM)))
 }

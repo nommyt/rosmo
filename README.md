@@ -1,4 +1,4 @@
-# rosmo 0.11
+# rosmo 0.12
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -19,6 +19,18 @@ The view uses the DJI orientation recorded in the OSV. A saved Lock or Off angle
 Open a 360 clip in **Clip editor → Frame** and set the in and out points. **Rider POV** sets a wide 16:9 lens aimed forward and down, with horizon stabilization. **Smooth POV** pairs the smoother gyro response with a stereographic lens, 170° horizontal field of view and −47° pitch. Auto tilt uses Smooth POV when Smooth is selected and Rider POV otherwise. Adjust the field of view up to 175° and use **Wide-angle curvature** to change edge distortion. At 0% straight lines stay straight. At 100% the lens uses stereographic projection. Older edits start at 0%. Use Rosmo 0.9 or later to reopen a curved lens edit.
 
 For dual-lens Osmo footage, **Auto tilt** starts from the same preset and analyzes just the trim. It aims to put the leading edge of a dark snowboard 71% down the image. It follows the camera’s smoothed heading through turns and adjusts only tilt. It works best with the camera facing forward, the board near the lower center and clear snow behind it. Gloves, shadows, white boards and sustained obstructions can cause misses. Check sharp bumps in the preview and drag or adjust the generated keyframes as needed. Undo removes the pass. The timeline fits dense keyframes to the trim. Use − and + to zoom. Thumbnails update after scrolling stops and show the visible range at a fixed viewing angle without grading. POV actions are available before adding camera keys or subject tracking.
+
+## Reframe a sequence shot
+
+Open **Sequence → Camera**. The inspector follows the shot under the playhead. At a transition select the clip you want to adjust. These edits belong to that occurrence of the recording. Other copies and the original clip edit stay unchanged.
+
+- Drag the picture to look around. Scroll or pinch to zoom. Use the sliders for pan, tilt, roll and field of view. A drag previews the view while the movie continues playing and writes one key at release. A drag across a cut is discarded. For a moving shot, anchor the starting view with **K** before changing the angle later. A single key holds across the shot.
+- **K** adds or removes the current key. Drag a diamond on the camera lane to move it inside its trim without crossing another key. Use **[** and **]** to jump between keys, or zoom the timeline to separate nearby diamonds. Retimed shots can skip source frames, so the lane shows each key at the closest displayed frame.
+- **Fix here** adds return points up to two seconds away. Change the middle key to reframe a short section. An existing eased move may require editing the existing keys instead.
+- On a shot without keys, choose **Push in**, **Pull out**, **Pan left** or **Pan right**. Each gives you two editable keys at the first and last displayed samples. Use the easing control to change how the camera moves.
+- For a tracked shot choose **Convert track to keys** to sample the path every five source frames. This removes tracking from the sequence snapshot. Undo restores the track. Use a flat output aspect ratio to edit camera keys.
+
+Straight splits of the same recording at the same speed share the running decoder and optical flow history. The renderer applies each shot's own camera and color settings. Camera audio runs continuously across compatible cuts at equal volume.
 
 ## Speed and camera motion
 
@@ -45,7 +57,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.11.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.12.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -59,7 +71,7 @@ Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.11.app`
 
 Open a folder, then choose **Sequence** or drag a Media tile down to the timeline. Each project has one sequence saved in `.rosmo/timeline.json`. Opening a project with a sequence restores it.
 
-1. In **Clip editor**, set the framing, tracking, grade and trim. In **Sequence**, click a Media tile to append a snapshot or drag it to an insertion point. You can use the same recording several times. Later source edits stay separate. To replace a snapshot, remove that segment and add it again.
+1. In **Clip editor**, set the framing, tracking, grade and trim. In **Sequence**, click a Media tile to append a snapshot or drag it to an insertion point. You can use the same recording several times. Later source edits stay separate. Adjust camera keys directly in **Camera**. To import a new source grade or tracking analysis, replace the snapshot by removing and adding the segment again.
 2. Drag a clip’s center to change its position. Drag either edge to trim. The inspector also moves each source boundary one frame at a time. The out frame is exclusive. Move the playhead on the ruler, then press **S** to split the selected clip. Zoom with + and − and drag the bottom bar to pan. Undo and redo are available during the editing session.
 3. Select the outgoing clip to choose **Cut**, **Fade** (cross-dissolve), **Wipe** or **Dip** (through black). Adjust overlap in frames. The music continues across joins and camera sound crossfades. Each overlap shortens the sequence. Leave at least one frame between a clip’s incoming and outgoing overlaps.
 4. In **Music**, add a track at the playhead. Drag the purple block to move it, trim its ends, and adjust gain and fades. This is one soundtrack for the whole sequence. Per-source external music stays in the clip editor. The **Clip** tab controls camera audio for each segment. **Space** plays or pauses, **M** toggles monitoring.

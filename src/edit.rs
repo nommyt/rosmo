@@ -197,9 +197,37 @@ impl Edit {
         cam
     }
     fn manual(&self, f: usize) -> [f32; 4] {
+        self.interpolate(f, |v| v)
+    }
+    /// Sample an untracked vertical crop without allocating a second path.
+    /// Convert the two endpoints before interpolation, exactly like portrait().
+    pub fn portrait_at(&self, f: usize) -> [f32; 4] {
+        if self.format == 1 {
+            return self.manual(f);
+        }
+        self.interpolate(f, Self::portrait_lens(self.format, self.curvature))
+    }
+    fn portrait_lens(format: u8, curvature: f32) -> impl Fn([f32; 4]) -> [f32; 4] {
+        // Preserve the vertical span when cropping a landscape shot.
+        let ratio = if format == 0 {
+            (9f32 / 16.).powi(2)
+        } else {
+            9. / 16.
+        };
+        move |mut cam| {
+            let half = cam[3].to_radians() * 0.5;
+            let a = (half.sin() / (half.cos() + curvature) * ratio).atan();
+            cam[3] = (2. * (a + (curvature * a.sin()).asin()))
+                .to_degrees()
+                .clamp(35., 175.);
+            cam
+        }
+    }
+    fn interpolate(&self, f: usize, convert: impl Fn([f32; 4]) -> [f32; 4]) -> [f32; 4] {
         let i = self.keys.partition_point(|k| k.0 <= f);
         match (i.checked_sub(1).map(|j| self.keys[j]), self.keys.get(i)) {
             (Some((a, x)), Some(&(b, y))) => {
+                let (x, y) = (convert(x), convert(y));
                 let t = (f - a) as f32 / (b - a) as f32;
                 let t = match self.easing {
                     1 => t,
@@ -217,8 +245,8 @@ impl Edit {
                     }
                 })
             }
-            (Some((_, v)), _) | (_, Some(&(_, v))) => v,
-            _ => self.camera,
+            (Some((_, v)), _) | (_, Some(&(_, v))) => convert(v),
+            _ => convert(self.camera),
         }
     }
     pub fn set_camera(&mut self, f: usize, mut v: [f32; 4], force_key: bool) {
@@ -317,23 +345,10 @@ impl Edit {
     }
     pub fn portrait(&mut self) {
         if self.format != 1 {
-            // Keep the vertical span of a landscape shot when cropping its sides.
-            let ratio = if self.format == 0 {
-                (9f32 / 16.).powi(2)
-            } else {
-                9. / 16.
-            };
-            let curvature = self.curvature;
-            let convert = |cam: &mut [f32; 4]| {
-                let half = cam[3].to_radians() * 0.5;
-                let a = (half.sin() / (half.cos() + curvature) * ratio).atan();
-                cam[3] = (2. * (a + (curvature * a.sin()).asin()))
-                    .to_degrees()
-                    .clamp(35., 175.);
-            };
-            convert(&mut self.camera);
+            let convert = Self::portrait_lens(self.format, self.curvature);
+            self.camera = convert(self.camera);
             for (_, cam) in &mut self.keys {
-                convert(cam)
+                *cam = convert(*cam);
             }
         }
         self.format = 1;

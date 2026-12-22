@@ -726,6 +726,7 @@ fn segment<const N: usize>(
 fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
     let m = &s.edit.sound;
     let v = match i {
+        0..=3 if s.studio.active => s.studio.camera().map_or(lo, |p| p.2[i]),
         0..=3 => s.live.unwrap_or_else(|| s.edit.at(s.frame))[i],
         4..=10 => s.edit.grade[i - 4],
         11..=15 => s.edit.tone[i - 11],
@@ -846,7 +847,14 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
                 )
                 .on_drag(move |s: &mut State, d: &mut Drag, _| {
                     if matches!(d.phase, Phase::Down) {
-                        s.begin()
+                        if s.studio.active {
+                            if let Some((index, _, cam)) = s.studio.camera() {
+                                d.data = index as f32;
+                                d.data_rect = cam;
+                            }
+                        } else {
+                            s.begin()
+                        }
                     }
                     let mut val = lo + (hi - lo) * (d.x / d.w).clamp(0., 1.);
                     if d.clicks == 2 {
@@ -857,11 +865,30 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
                             _ => 0.,
                         }
                     }
+                    if s.studio.active {
+                        if d.cancelled || d.escaped {
+                            s.studio.cancel_view();
+                            return;
+                        }
+                        let mut cam = d.data_rect;
+                        cam[i] = val;
+                        s.studio
+                            .adjust_view(d.data as usize, cam, d.phase == Phase::Up);
+                        return;
+                    }
                     update(s, val, matches!(d.phase, Phase::Up))
                 })
                 .on_step(move |s: &mut State, n, _| {
-                    s.begin();
-                    update(s, (v + (hi - lo) * n as f32 / 100.).clamp(lo, hi), true)
+                    let val = (v + (hi - lo) * n as f32 / 100.).clamp(lo, hi);
+                    if s.studio.active {
+                        if let Some((index, _, mut cam)) = s.studio.camera() {
+                            cam[i] = val;
+                            s.studio.adjust_view(index, cam, true);
+                        }
+                    } else {
+                        s.begin();
+                        update(s, val, true);
+                    }
                 }),
         )
 }

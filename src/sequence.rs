@@ -47,6 +47,47 @@ fn default_audio() -> bool {
     true
 }
 impl Segment {
+    /// A straight split has no discontinuity in source time. Camera and
+    /// grading changes affect rendering but do not interrupt decoding.
+    pub(crate) fn continues_into(&self, next: &Self) -> bool {
+        self.join.frames == 0
+            && self.end == next.start
+            && self.source == next.source
+            && self.fps == next.fps
+            && self.frames == next.frames
+            && self.speed == next.speed
+    }
+    /// First displayed sample at or past the key. At high speeds some
+    /// source frames are skipped. Place those keys on the closest sample.
+    pub fn local_frame(&self, source: usize, rate: f64) -> usize {
+        if self.fps == rate && self.speed == 1. {
+            return source.clamp(self.start, self.end - 1) - self.start;
+        }
+        let n = self.len_at(rate);
+        let mut lo = 0;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.source_frame(mid, rate) < source {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0
+            && (lo == n
+                || self.source_frame(lo - 1, rate).abs_diff(source)
+                    < self.source_frame(lo, rate).abs_diff(source))
+        {
+            lo - 1
+        } else {
+            lo
+        }
+    }
+    pub fn visible_keys(&self) -> &[(usize, [f32; 4])] {
+        let keys = &self.edit.keys;
+        &keys[keys.partition_point(|k| k.0 < self.start)..keys.partition_point(|k| k.0 < self.end)]
+    }
     // Integer decimation can happen in FFmpeg before raw frames cross
     // the process boundary. Nonuniform cadence stays in the Rust sampler.
     pub(crate) fn stride(&self, rate: f64) -> usize {
@@ -142,6 +183,15 @@ impl Default for Timeline {
         }
     }
 }
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraMove {
+    PushIn,
+    PullOut,
+    PanLeft,
+    PanRight,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
@@ -166,6 +216,28 @@ pub enum Change {
         kind: Kind,
         #[serde(default)]
         frames: usize,
+    },
+    BakeTrack {
+        index: usize,
+    },
+    CameraMove {
+        index: usize,
+        kind: CameraMove,
+    },
+    Keyframe {
+        index: usize,
+        frame: usize,
+        camera: Option<[f32; 4]>,
+        radius: Option<usize>,
+    },
+    MoveKeyframe {
+        index: usize,
+        frame: usize,
+        to: usize,
+    },
+    RemoveKeyframe {
+        index: usize,
+        frame: usize,
     },
     Motion {
         index: usize,
@@ -361,6 +433,45 @@ impl Timeline {
         self.clips.insert(index, c);
         self.validate()
     }
+    /// Resolve the preferred clip at a crossfade, otherwise follow the playhead.
+    pub fn locate(&self, frame: usize, preferred: usize) -> Option<(usize, usize)> {
+        let mut start = 0;
+        let mut hit = None;
+        for (i, c) in self.clips.iter().enumerate() {
+            if frame < start {
+                break;
+            }
+            let end = start + c.len_at(self.fps);
+            if frame < end {
+                let found = (i, c.source_frame(frame - start, self.fps));
+                if i == preferred {
+                    return Some(found);
+                }
+                hit = Some(found);
+            }
+            start = end - c.join.frames;
+        }
+        hit
+    }
+    fn camera_clip(&mut self, index: usize, frame: usize) -> Result<&mut Segment> {
+        let c = self
+            .clips
+            .get_mut(index)
+            .context("Invalid camera clip index")?;
+        ensure!(
+            (c.start..c.end).contains(&frame),
+            "Camera key outside segment trim"
+        );
+        ensure!(
+            c.edit.tracking.is_none(),
+            "Edit or convert the subject track in the clip editor first"
+        );
+        ensure!(
+            self.output.format != 3,
+            "Choose a reframed canvas for camera keys"
+        );
+        Ok(c)
+    }
     pub fn change(&mut self, op: Change) -> Result<()> {
         let clip = |i: usize| -> Result<()> {
             ensure!(i < self.clips.len(), "Invalid clip index {i}");
@@ -411,6 +522,108 @@ impl Timeline {
             } => {
                 clip(index)?;
                 self.clips[index].join = Join { kind, frames };
+            }
+            Change::BakeTrack { index } => {
+                clip(index)?;
+                let c = &mut self.clips[index];
+                ensure!(
+                    self.output.format != 3 && c.edit.tracking.is_some(),
+                    "Select a tracked shot on a reframed canvas"
+                );
+                let e = Arc::make_mut(&mut c.edit);
+                self.output.apply(e);
+                e.bake_track();
+            }
+            Change::CameraMove { index, kind } => {
+                clip(index)?;
+                let c = &self.clips[index];
+                let first = c.source_frame(0, self.fps);
+                let last = c.source_frame(c.len_at(self.fps) - 1, self.fps);
+                ensure!(
+                    first < last && c.visible_keys().is_empty(),
+                    "Use a shot with at least two samples and no camera keys inside the trim"
+                );
+                let output = self.output;
+                let c = self.camera_clip(index, first)?;
+                let e = Arc::make_mut(&mut c.edit);
+                output.apply(e);
+                let mut a = e.at(first);
+                let mut b = e.at(last);
+                match kind {
+                    CameraMove::PushIn | CameraMove::PullOut => {
+                        let zoom = if matches!(kind, CameraMove::PushIn) {
+                            &mut b
+                        } else {
+                            &mut a
+                        };
+                        zoom[3] = (zoom[3] * 0.7).max(2.);
+                    }
+                    CameraMove::PanLeft | CameraMove::PanRight => {
+                        let delta = if matches!(kind, CameraMove::PanLeft) {
+                            -30.
+                        } else {
+                            30.
+                        };
+                        a[0] = crate::edit::wrap(a[0] - delta);
+                        b[0] = crate::edit::wrap(b[0] + delta);
+                    }
+                }
+                e.easing = 0;
+                e.set_camera(first, a, true);
+                e.set_camera(last, b, true);
+            }
+            Change::Keyframe {
+                index,
+                frame,
+                camera,
+                radius,
+            } => {
+                let output = self.output;
+                let c = self.camera_clip(index, frame)?;
+                let e = Arc::make_mut(&mut c.edit);
+                // Materialize the vertical crop exactly once for this snapshot.
+                // The monitor and camera input both use the output lens.
+                output.apply(e);
+                let cam = camera.unwrap_or_else(|| e.at(frame));
+                if let Some(radius) = radius {
+                    let (start, end) = (e.start, e.end);
+                    let mut trimmed = e.clone();
+                    trimmed.start = c.start;
+                    trimmed.end = c.end;
+                    let mut fixed =
+                        crate::view::correction(&trimmed, c.frames, frame, radius, cam)?;
+                    fixed.start = start;
+                    fixed.end = end;
+                    *e = fixed;
+                } else {
+                    e.set_camera(frame, cam, true);
+                }
+            }
+            Change::RemoveKeyframe { index, frame } => {
+                let c = self.camera_clip(index, frame)?;
+                ensure!(
+                    c.edit.keys.binary_search_by_key(&frame, |k| k.0).is_ok(),
+                    "No key at source frame {frame}"
+                );
+                Arc::make_mut(&mut c.edit).toggle_key(frame);
+            }
+            Change::MoveKeyframe { index, frame, to } => {
+                let c = self.camera_clip(index, frame)?;
+                ensure!(
+                    (c.start..c.end).contains(&to),
+                    "Destination outside segment trim"
+                );
+                let e = Arc::make_mut(&mut c.edit);
+                let k = e
+                    .keys
+                    .binary_search_by_key(&frame, |k| k.0)
+                    .ok()
+                    .context("No key at source frame")?;
+                ensure!(
+                    (k == 0 || e.keys[k - 1].0 < to) && e.keys.get(k + 1).is_none_or(|v| v.0 > to),
+                    "Cannot cross another camera key"
+                );
+                e.keys[k].0 = to;
             }
             Change::Motion {
                 index,

@@ -142,6 +142,29 @@ fn sequence_cli() {
         false,
     );
     assert_eq!(run(&[], None, true), report);
+    let camera = run(&["camera", "8", "1"], None, true);
+    assert_eq!(camera["frame"], 1);
+    run(
+        &edit,
+        Some(json!({"revision":1,"ops":[
+           {"op":"camera_move","index":0,"kind":"push_in"},
+           {"op":"keyframe","index":1,"frame":1,"camera":[0,-5,0,85]},
+           {"op":"move_keyframe","index":1,"frame":1,"to":2}
+        ]})),
+        true,
+    );
+    let frame = run(&["camera", "9", "1"], None, true);
+    assert_eq!(frame["keys"][0]["frame"], 2);
+    assert_eq!(frame["camera"][3], 85.);
+    run(
+        &edit,
+        Some(json!({"revision":2,"ops":[
+            {"op":"remove_keyframe","index":1,"frame":2},
+            {"op":"keyframe","index":0,"frame":12}
+        ]})),
+        false,
+    );
+    assert_eq!(run(&["camera", "9", "1"], None, true), frame);
     run(&["still", "8", "mix.png"], None, true);
     let out = run(&["export"], None, true);
     assert_eq!(out["completed"], 37);
@@ -367,4 +390,160 @@ fn retimed_camera_audio_preserves_pitch() {
             .count();
         assert!(n.abs_diff(110) < 4, "{} Hz", n * 4);
     }
+}
+
+#[test]
+fn sequence_camera_keys_follow_source_time_and_protect_other_shots() {
+    let mut t = Timeline::default();
+    t.insert(0, segment(30., 180)).unwrap();
+    t.change(Change::Split {
+        index: 0,
+        frame: 90,
+    })
+    .unwrap();
+    t.change(Change::Speed {
+        index: 1,
+        speed: 0.5,
+    })
+    .unwrap();
+    t.change(Change::Transition {
+        index: 0,
+        kind: Kind::Dissolve,
+        frames: 10,
+    })
+    .unwrap();
+    assert_eq!(t.locate(82, 0), Some((0, 82)));
+    assert_eq!(t.locate(82, 1), Some((1, 91)));
+    assert_eq!(t.locate(260, 1), None);
+    let cam = [70., -15., 0., 85.];
+    let key = |frame, radius| Change::Keyframe {
+        index: 1,
+        frame,
+        camera: Some(cam),
+        radius,
+    };
+    t.change(key(120, Some(15))).unwrap();
+    assert!(t.clips[0].edit.keys.is_empty());
+    let shot = &t.clips[1];
+    assert_eq!(
+        shot.visible_keys().iter().map(|k| k.0).collect::<Vec<_>>(),
+        [105, 120, 135]
+    );
+    assert_eq!(shot.edit.at(120), cam);
+    assert_eq!(shot.local_frame(120, t.fps), 60);
+    assert!(t.change(key(89, None)).is_err());
+    assert!(
+        t.change(Change::MoveKeyframe {
+            index: 1,
+            frame: 120,
+            to: 135
+        })
+        .is_err()
+    );
+    t.change(Change::MoveKeyframe {
+        index: 1,
+        frame: 120,
+        to: 124,
+    })
+    .unwrap();
+    assert_eq!(t.clips[1].edit.at(124), cam);
+    t.change(Change::RemoveKeyframe {
+        index: 1,
+        frame: 124,
+    })
+    .unwrap();
+    assert_eq!(t.clips[1].edit.at(124), Edit::new(180).camera);
+    t.output.format = 3;
+    assert!(t.change(key(122, None)).is_err());
+}
+
+#[test]
+fn moves_and_camera_sampling_preserve_vertical_crop() {
+    for kind in [
+        CameraMove::PanLeft,
+        CameraMove::PanRight,
+        CameraMove::PushIn,
+        CameraMove::PullOut,
+    ] {
+        let mut t = Timeline::default();
+        let mut c = segment(60., 300);
+        c.start = 30;
+        c.speed = 2.;
+        std::sync::Arc::make_mut(&mut c.edit).smooth_pov();
+        t.insert(0, c).unwrap();
+        t.output.format = 1;
+        let original = t.clips[0].edit.clone();
+        let op = Change::CameraMove { index: 0, kind };
+        t.change(op.clone()).unwrap();
+        assert!(t.change(op).is_err());
+        assert!(original.keys.is_empty());
+        let shot = &t.clips[0];
+        let keys = shot.visible_keys();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].0, 31);
+        assert_eq!(keys[1].0, 299);
+        assert_ne!(keys[0].1, keys[1].1);
+        let mut path = (*original).clone();
+        path.set_camera(260, [10., 10., 0., 105.], true);
+        path.set_camera(35, original.camera, true);
+        let mut rendered = path.clone();
+        rendered.portrait();
+        for i in 0..300 {
+            assert_eq!(path.portrait_at(i), rendered.at(i));
+        }
+    }
+}
+
+#[test]
+fn tracked_snapshot_requires_explicit_conversion() {
+    let mut t = Timeline::default();
+    let mut c = segment(30., 60);
+    std::sync::Arc::make_mut(&mut c.edit).tracking = Some(rosmo::track::Track::world(
+        0,
+        vec![[15., 0., 1., 1.]; 60],
+        30.,
+    ));
+    let original = c.edit.clone();
+    t.insert(0, c).unwrap();
+    let op = Change::Keyframe {
+        index: 0,
+        frame: 10,
+        camera: None,
+        radius: None,
+    };
+    assert!(t.change(op.clone()).is_err());
+    t.change(Change::BakeTrack { index: 0 }).unwrap();
+    assert!(t.clips[0].edit.tracking.is_none());
+    assert_eq!(t.clips[0].edit.at(10), original.at(10));
+    assert!(original.tracking.is_some());
+    t.change(op).unwrap();
+}
+
+#[test]
+#[ignore = "Requires ROSMO_TEST_CLIP"]
+fn straight_cuts_keep_seam_history_and_apply_the_new_camera() -> anyhow::Result<()> {
+    use rosmo::{composite::Mixer, media::Clip};
+    let path = std::env::var_os("ROSMO_TEST_CLIP").unwrap();
+    let clip = Clip::load(path.as_ref())?;
+    let mut c = segment(clip.fps, clip.frames);
+    c.source = path.into();
+    let mut t = Timeline::default();
+    t.insert(0, c)?;
+    let mut split = t.clone();
+    split.change(Change::Split { index: 0, frame: 4 })?;
+    split.change(Change::Split { index: 1, frame: 8 })?;
+    split.change(Change::Keyframe {
+        index: 2,
+        frame: 8,
+        camera: Some([90., 0., 0., 95.]),
+        radius: None,
+    })?;
+    let mut whole = Mixer::default();
+    let mut cut = Mixer::default();
+    for f in 0..10 {
+        let a = whole.frame(&t, f, (640, 360))?;
+        let b = cut.frame(&split, f, (640, 360))?;
+        assert_eq!(a == b, f < 8, "frame {f}");
+    }
+    Ok(())
 }

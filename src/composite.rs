@@ -59,6 +59,7 @@ impl Reader {
 #[derive(Default)]
 pub struct Mixer {
     readers: Vec<Reader>,
+    live: Option<(usize, [f32; 4])>,
     next: Option<(usize, std::thread::JoinHandle<Result<Reader>>)>,
     previous: Option<usize>,
     deep: bool,
@@ -130,14 +131,37 @@ impl Mixer {
                 .context(PackedError)?;
             Delivery::Gpu(Box::new(job))
         } else {
-            Delivery::Bytes(
-                r.decoder
-                    .display(&r.clip, f, &r.edit, r.lut.as_deref(), dims)?,
-                None,
-            )
+            // The worker owns this reader. Swap out the path for a live
+            // drag without cloning the timeline or its key arrays per tick.
+            let saved = self.live.filter(|l| l.0 == i).map(|(_, camera)| {
+                (
+                    std::mem::replace(&mut r.edit.camera, camera),
+                    std::mem::take(&mut r.edit.keys),
+                )
+            });
+            let pixels = r
+                .decoder
+                .display(&r.clip, f, &r.edit, r.lut.as_deref(), dims)?;
+            if let Some((camera, keys)) = saved {
+                r.edit.camera = camera;
+                r.edit.keys = keys;
+            }
+            Delivery::Bytes(pixels, None)
         };
         self.readers.push(r);
         Ok(result)
+    }
+    pub fn preview(
+        &mut self,
+        t: &Timeline,
+        f: usize,
+        dims: (usize, usize),
+        live: Option<(usize, [f32; 4])>,
+    ) -> Result<Vec<u8>> {
+        self.live = live;
+        let result = self.frame(t, f, dims);
+        self.live = None;
+        result
     }
     pub fn frame(&mut self, t: &Timeline, f: usize, dims: (usize, usize)) -> Result<Vec<u8>> {
         let (Delivery::Bytes(bytes, _), _) = self.compose(t, &t.spans(), f, dims, None)? else {
@@ -156,6 +180,22 @@ impl Mixer {
         let i = spans.partition_point(|s| s.end <= f);
         ensure!(i < spans.len(), "Frame outside timeline");
         let incoming = spans.get(i + 1).filter(|next| next.start <= f);
+        // A straight split can keep the decoder, buffered source frames,
+        // and seam history. Refresh only the outgoing camera/grade snapshot.
+        if i > 0
+            && t.clips[i - 1].continues_into(&t.clips[i])
+            && let Some(r) = self.readers.iter_mut().find(|r| r.index == i - 1)
+        {
+            let part = &t.clips[i];
+            if r.edit.lut != part.edit.lut {
+                r.lut = part.edit.lut.as_deref().map(Lut::read).transpose()?;
+            }
+            r.index = i;
+            if !Arc::ptr_eq(&t.clips[i - 1].edit, &part.edit) {
+                r.edit.clone_from(&part.edit);
+                t.output.apply(&mut r.edit);
+            }
+        }
         self.readers
             .retain(|r| r.index == i || (r.index == i + 1 && incoming.is_some()));
         // During sequential playback, start the next seek before the join.
@@ -169,6 +209,7 @@ impl Mixer {
         }
         if let Some(p) = spans.get(i + 1)
             && incoming.is_none()
+            && !t.clips[i].continues_into(&t.clips[i + 1])
             && self.next.is_none()
             && self.previous.is_some_and(|last| f > last && f - last <= 4)
             && p.start - f <= (t.fps * 1.25).ceil() as usize
@@ -383,7 +424,23 @@ impl Timeline {
             Ok(())
         };
         let mut previous = 0;
-        for (c, Span { start, end }) in self.clips.iter().zip(self.spans()) {
+        // Avoid reopening the same audio stream for every blade cut.
+        // Continuous tempo processing also prevents resets at split points.
+        let spans = self.spans();
+        let mut i = 0;
+        while i < self.clips.len() {
+            let c = &self.clips[i];
+            let start = spans[i].start;
+            while let Some(next) = self.clips.get(i + 1)
+                && self.clips[i].continues_into(next)
+                && c.volume == next.volume
+                && c.has_audio == next.has_audio
+            {
+                i += 1;
+            }
+            let end = spans[i].end;
+            let outgoing = self.clips[i].join.frames;
+            i += 1;
             if c.volume > 0. {
                 add(AudioPart {
                     path: &c.source,
@@ -393,10 +450,10 @@ impl Timeline {
                     speed: c.speed,
                     gain: c.volume as f64,
                     fade_in: secs(previous),
-                    fade_out: secs(c.join.frames),
+                    fade_out: secs(outgoing),
                 })?;
             }
-            previous = c.join.frames;
+            previous = outgoing;
         }
         if let Some(m) = &self.music {
             add(AudioPart {

@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.11
+# Headless editing with rosmo 0.12
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -111,6 +111,29 @@ rosmo agent status winter-job
 - A transition follows the specified index. Use `cut` with zero frames, or `dissolve`, `wipe`, `dip` with positive output frames. Timeline `range` includes overlaps. Stills take a timeline frame. A clip needs at least one non-overlapping frame.
 - Music times are in seconds. Gain is a percentage from 0 through 200. `music` replaces the sequence soundtrack. Omit duration to use the remaining audio, or send `{"op":"clear_music"}` to remove it. `volume` sets camera gain per clip. The output fields follow the single-clip schema. Explicit document, music and destination paths resolve from the current working directory.
 - `export [OUTPUT.mp4] [--background NEW_JOB_DIRECTORY]` defaults to a fresh `Timeline-rosmo.mp4` in the project folder. A detached render uses an immutable snapshot and supports the same status and cancel commands as a single-clip job. Use a new job directory on every run.
+
+### Reframe a timeline shot
+
+Use `rosmo agent timeline DIR camera OUTPUT_FRAME [INDEX]` to resolve the playhead into an absolute source `frame`, segment `index`, current `camera`, visible keys, tracking state and timeline revision. At overlaps, specify the segment index or the incoming clip wins. At high speeds a key can land between displayed samples. Use its reported source frame for exact edits.
+
+For a clean 120-frame shot starting at source frame 0, at normal speed with matching frame rates, the following adds an editable push-in, adjusts an intermediate key and moves it. Substitute the actual revision and frame numbers.
+
+```sh
+rosmo agent timeline "$dir" camera 45 0
+rosmo agent timeline "$dir" edit - <<'JSON'
+{"revision":1,"ops":[
+  {"op":"camera_move","index":0,"kind":"push_in"},
+  {"op":"keyframe","index":0,"frame":45,"camera":[12,-28,0,95]},
+  {"op":"move_keyframe","index":0,"frame":45,"to":52}
+]}
+JSON
+rosmo agent timeline "$dir" still 52 preview.png
+```
+
+- `camera_move` supports `push_in`, `pull_out`, `pan_left` and `pan_right`. It creates two smooth keys and rejects a shot with existing keys in its trim.
+- `keyframe` inserts or replaces a source frame. Omit `camera` to hold the interpolated view. A camera array contains pan, tilt, roll and horizontal field of view in degrees using the output lens. Add a positive `radius` in source frames for local return keys. On a portrait timeline the snapshot adopts the converted portrait lens on first insertion.
+- `move_keyframe` uses absolute source frames for both `frame` and `to`. Crossing another key or leaving the trim fails the batch. `remove_keyframe` requires `index` and an existing source `frame`.
+- On a tracked segment explicitly request `{"op":"bake_track","index":0}` before editing. This replaces tracking with sampled camera keys on that snapshot. Choose a reframed output before editing a 360° panorama.
 
 ## Make and review a portrait cut
 
