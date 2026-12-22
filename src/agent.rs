@@ -27,7 +27,7 @@ fn schema() -> Value {
             "guide [TOPIC]","diff PROJECT [redo]","timeline DIRECTORY diff [redo]","history PROJECT","undo PROJECT REVISION","redo PROJECT REVISION","timeline DIRECTORY history","timeline DIRECTORY undo REVISION","timeline DIRECTORY redo REVISION",
             "new NAME","folder DIRECTORY [VIDEO ...]","recent","cut DIRECTORY VIDEO PROJECT.rosmo","apply-cut DIRECTORY PROJECT.rosmo",
             "init INPUT.OSV PROJECT","inspect PROJECT","summary PROJECT [FRAME]","validate PROJECT","edit PROJECT PATCH.json|-",
-            "seams PROJECT [START_FRAME] [COUNT]",
+            "seams PROJECT [START_FRAME] [COUNT] [--summary]","playback PROJECT [START_FRAME] [COUNT]",
             "board PROJECT REVISION [TARGET_Y]",
             "save-view PROJECT FRAME OUTPUT.rosmoview","load-view PROJECT REVISION PRESET.rosmoview [angle|path]",
             "fix-view PROJECT REVISION FRAME RADIUS_FRAMES PAN TILT ROLL FOV",
@@ -40,7 +40,7 @@ fn schema() -> Value {
         "patch_example":{"revision":0,"preset":"reels","set":{"start":0,"end":60,"color":{"profile":1,"mix":65},"hardware":true},"keyframe":{"frame":0,"camera":[0,0,0,48]}},
         "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama","pov","smooth-pov"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt] on active track","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
         "edit":Edit::new(120),"units":{"start":"inclusive frame","end":"exclusive frame","camera":["yaw degrees","pitch degrees","roll degrees","horizontal field of view degrees"],"track":"normalized XY corners in the uncropped monitor","audio":"seconds","file_paths":"resolved from current working directory"},
-        "fields":{"curvature":"0 rectilinear to 1 stereographic","easing":["smooth","linear","ease-in","ease-out","hold"],"blur":["off","90°","180°","360°"],"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock","smooth"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
+        "fields":{"action_lens":"boolean, 16:9 action projection scaled by curvature","curvature":"0 rectilinear to 1 stereographic","easing":["smooth","linear","ease-in","ease-out","hold"],"blur":["off","90°","180°","360°"],"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock","smooth"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
         "background":"Use a new job directory. Status contains state, completed and total. Terminal states are done, canceled and failed. Jobs use a snapshot of the edit.",
     })
 }
@@ -331,6 +331,7 @@ pub fn run(a: &[String]) -> Result<Value> {
             v["keys"] = e.keys.len().into();
             v["level"] = e.level.into();
             v["curvature"] = e.curvature.into();
+            v["action_lens"] = e.action_lens.into();
             v["color"] = json!(e.color);
             v["tracking"]=e.tracking.as_ref().map_or(Value::Null,|t|{
                 let estimated=(t.start.max(e.start)..t.end.min(e.end)).filter(|&i|t.estimated(i)).count();
@@ -338,7 +339,50 @@ pub fn run(a: &[String]) -> Result<Value> {
             });
             Ok(v)
         }
-        (Some("seams"), 2..=4) => {
+        (Some("playback"), 2..=4) => {
+            let doc = Project::open(p(1))?;
+            let e = &doc.edit;
+            let first = a.get(2).map(|v| v.parse()).transpose()?.unwrap_or(e.start);
+            ensure!((e.start..e.end).contains(&first), "Start outside trim");
+            let count = a
+                .get(3)
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or((e.end - first).min(121));
+            ensure!(
+                (2..=1800).contains(&count) && count <= e.end - first,
+                "Choose 2–1800 frames within the trim"
+            );
+            let c = doc.clip()?;
+            let lut = doc.lut()?;
+            let dims = e.monitor(false, false);
+            let seek = Instant::now();
+            let mut decoder = media::Decoder::monitor(&c, first)?;
+            let mut draw = |i| decoder.display(&c, i, e, lut.as_deref(), dims).map(drop);
+            draw(first)?;
+            let first_ms = seek.elapsed().as_secs_f64() * 1000.;
+            let mut times = Vec::with_capacity(count - 1);
+            let start = Instant::now();
+            for i in first + 1..first + count {
+                let t = Instant::now();
+                draw(i)?;
+                times.push(t.elapsed().as_secs_f64() * 1000.);
+            }
+            let fps = times.len() as f64 / start.elapsed().as_secs_f64();
+            times.sort_unstable_by(f64::total_cmp);
+            Ok(
+                json!({"revision":doc.revision,"start":first,"count":count,"dimensions":dims,"adapter":rosmo::gpu::label(),
+            "parallel_lenses":decoder.parallel_lenses(),"flow":e.flow,"level":e.level,"source_fps":c.fps,
+            "first_ms":first_ms,"steady_fps":fps,"median_ms":times[times.len()/2],"p95_ms":times[times.len()*95/100]}),
+            )
+        }
+        (Some("seams"), 2..=5) => {
+            let compact = a.last().is_some_and(|s| s == "--summary");
+            let a = &a[..a.len() - usize::from(compact)];
+            ensure!(
+                (2..=4).contains(&a.len()),
+                "Expected seams PROJECT [START_FRAME] [COUNT] [--summary]"
+            );
             let doc = Project::open(p(1))?;
             let e = &doc.edit;
             let first = a.get(2).map(|v| v.parse()).transpose()?.unwrap_or(e.start);
@@ -348,9 +392,10 @@ pub fn run(a: &[String]) -> Result<Value> {
                 .map(|v| v.parse())
                 .transpose()?
                 .unwrap_or((e.end - first).min(18));
+            let max = if compact { 1800 } else { 120 };
             ensure!(
-                (1..=120).contains(&count) && count <= e.end - first,
-                "Choose 1–120 frames within the trim"
+                (1..=max).contains(&count) && count <= e.end - first,
+                "Choose 1–{max} frames within the trim"
             );
             let clip = doc.clip()?;
             ensure!(clip.rig.projection == 0., "Select a dual-lens recording");
@@ -370,12 +415,15 @@ pub fn run(a: &[String]) -> Result<Value> {
                 .max_by(|a, b| a.1.balanced_mae.total_cmp(&b.1.balanced_mae))
                 .unwrap()
                 .0;
-            Ok(json!({
+            let mut report = json!({
                 "revision":doc.revision, "start":first, "count":count, "flow":e.flow,
                 "units":"absolute luma difference scaled by 255", "worst_frame":first+worst,
-                "mean":{"raw_mae":mean(|m|m.raw_mae), "warped_mae":mean(|m|m.warped_mae), "balanced_mae":mean(|m|m.balanced_mae)},
-                "frames":rows
-            }))
+                "mean":{"raw_mae":mean(|m|m.raw_mae), "warped_mae":mean(|m|m.warped_mae), "balanced_mae":mean(|m|m.balanced_mae),"p95":mean(|m|m.p95)}
+            });
+            if !compact {
+                report["frames"] = json!(rows);
+            }
+            Ok(report)
         }
         (Some("validate"), 2) => {
             let doc = Project::open(p(1))?;

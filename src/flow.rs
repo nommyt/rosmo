@@ -40,13 +40,15 @@ type Costs = [f32; D];
 fn partial([a, b]: &Row) -> (Costs, Costs) {
     let mut errors = [0.; D];
     let mut texture = [0.; D];
-    for (k, score) in errors.iter_mut().enumerate() {
-        for x in HALF - 6..=HALF + 6 {
+    // Traverse candidate disparities together, keeping the reduction
+    // order within each patch while allowing SIMD across candidates.
+    for x in HALF - 6..=HALF + 6 {
+        for k in 0..D {
             let (u, v) = (x + ZERO - k, x + k - ZERO);
             let da = a[u + 1] - a[u - 1];
             let db = b[v + 1] - b[v - 1];
             texture[k] += da.abs().min(db.abs()).min(0.1);
-            *score += (a[u] - b[v]).abs().min(0.16) + 0.35 * (da - db).abs().min(0.12);
+            errors[k] += (a[u] - b[v]).abs().min(0.16) + 0.35 * (da - db).abs().min(0.12);
         }
     }
     (errors, texture)
@@ -126,16 +128,22 @@ fn refine(strip: &[Row], offsets: &[f32]) -> Vec<f32> {
                 let delta = k as f32 * 0.5;
                 let d = shift + delta;
                 let mut cost = 0.014 * delta * delta;
+                // Each candidate has constant interpolation weights over
+                // its entire 7x3 support. Reject candidates by their lower bound.
+                if cost >= best {
+                    continue;
+                }
+                let p = (HALF - 3) as f32;
+                let (l, r) = (p - d, p + d);
+                let (a, b) = (l.fract(), r.fract());
                 for j in 0..3 {
                     let row = &strip[(i + N + j - 1) % N];
-                    for x in -3..=3 {
-                        let p = HALF as f32 + x as f32;
-                        let sample = |a: &[f32; W], pos: f32| {
-                            let n = pos as usize;
-                            a[n] + (a[n + 1] - a[n]) * pos.fract()
-                        };
-                        let r = (sample(&row[0], p - d) - sample(&row[1], p + d)).abs();
-                        cost += r.min(0.13) * (1. - 0.15 * (x as f32).abs());
+                    let left = &row[0][l as usize..][..8];
+                    let right = &row[1][r as usize..][..8];
+                    for x in 0usize..7 {
+                        let u = left[x] + a * (left[x + 1] - left[x]);
+                        let v = right[x] + b * (right[x + 1] - right[x]);
+                        cost += (u - v).abs().min(0.13) * (1. - 0.15 * x.abs_diff(3) as f32);
                     }
                 }
                 if cost < best {
@@ -294,6 +302,62 @@ fn tangents(samples: &[Patch]) -> Vec<f32> {
         .collect()
 }
 
+// The circular search and tangential search see different pixels at
+// oblique edges. Solve one joint subpixel step at the actual cut using
+// symmetric image derivatives. Only the thin high-resolution band is read.
+// The ridge holds the coarse solution in untextured or ambiguous regions.
+fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f32]) {
+    let patch = |i: usize, lens: usize, d: f32| {
+        let p = (RING + i).wrapping_add_signed(d.floor() as isize) % RING;
+        let a = samples[p][lens];
+        let b = samples[(p + 1) % RING][lens];
+        let t = d - d.floor();
+        std::array::from_fn::<_, 5, _>(|x| a[x] + (b[x] - a[x]) * t)
+    };
+    let aligned: Vec<_> = (0..RING)
+        .into_par_iter()
+        .with_min_len(128)
+        .map(|i| {
+            let j = i / SUB;
+            let t = (i % SUB) as f32 / SUB as f32;
+            let d = (tangent[j] + (tangent[(j + 1) % N] - tangent[j]) * t) * RING as f32 / TAU;
+            [patch(i, 0, -d), patch(i, 1, d)]
+        })
+        .collect();
+    let steps: Vec<_> = (0..N)
+        .into_par_iter()
+        .with_min_len(32)
+        .map(|i| {
+            let (mut xx, mut yy, mut xy, mut xe, mut ye) = (0.004, 0.004, 0., 0., 0.);
+            for j in 0..9 {
+                let k = (i * SUB + RING + j - 4) % RING;
+                let [a, b] = aligned[k];
+                let up = aligned[(k + 1) % RING];
+                let down = aligned[(k + RING - 1) % RING];
+                for x in 1..4 {
+                    let e = a[x] - b[x] - 2. * bias[i];
+                    let u = (a[x + 1] - a[x - 1] + b[x + 1] - b[x - 1]) * 0.5;
+                    let v = (up[0][x] - down[0][x] + up[1][x] - down[1][x]) * 0.5;
+                    let w = (if x == 2 { 1.5 } else { 0.75 }) / (1. + (e / 0.06).powi(2));
+                    xx += w * u * u;
+                    yy += w * v * v;
+                    xy += w * u * v;
+                    xe += w * u * e;
+                    ye += w * v * e;
+                }
+            }
+            let denom = xx * yy - xy * xy;
+            (Vec2::new(yy * xe - xy * ye, xx * ye - xy * xe) / denom).clamp_length_max(0.8)
+        })
+        .collect();
+    for i in 0..N {
+        let d = (steps[(i + N - 1) % N] + steps[i] * 4. + steps[(i + 1) % N]) / 6.;
+        offsets[i] =
+            (offsets[i] + d.x * STEP).clamp(-(ZERO as f32) * STEP, (D - ZERO - 1) as f32 * STEP);
+        tangent[i] = (tangent[i] + d.y * TAU / RING as f32).clamp(-0.005, 0.005);
+    }
+}
+
 // Low frequency brightness differences in flat snow or sky show up as
 // a hard exposure step. Suppress outliers at occlusions and split the
 // correction between lenses. Do not shift chroma or the body of the image.
@@ -406,6 +470,7 @@ impl Flow {
             }
         }
         let bias = balance(&samples, &tangent);
+        polish(&samples, &mut offsets, &mut tangent, &bias);
         Self(
             (0..N)
                 .map(|i| {
@@ -601,4 +666,34 @@ fn flat_regions_limit_luma_and_avoid_motion() {
     let moved = transport(&flow, glam::Quat::from_rotation_z(0.1));
     assert_eq!(moved[0].trust, 0.);
     assert!(moved[N / 4].trust > 0.999);
+}
+
+#[test]
+fn joint_step_aligns_diagonal_detail_and_ignores_flat_snow() {
+    let mut offsets = vec![0.; N];
+    let mut tangent = vec![0.; N];
+    let bias = vec![0.01; N];
+    let flat = vec![[[0.42; 5], [0.4; 5]]; RING];
+    polish(&flat, &mut offsets, &mut tangent, &bias);
+    assert!(offsets.iter().chain(&tangent).all(|&v| v == 0.));
+    // Two slopes avoid the aperture ambiguity of a single straight edge.
+    let texture = |x: f32, y: f32| {
+        0.4 + 0.15 * (0.8 * x + TAU * 311. * y / RING as f32).sin()
+            + 0.12 * (0.65 * x - TAU * 503. * y / RING as f32).sin()
+    };
+    let patches: Vec<Patch> = (0..RING)
+        .map(|i| {
+            std::array::from_fn(|lens| {
+                let sign = if lens == 0 { 1. } else { -1. };
+                std::array::from_fn(|x| {
+                    texture(x as f32 + sign * 0.25, i as f32 - sign * 0.18) + sign * 0.01
+                })
+            })
+        })
+        .collect();
+    polish(&patches, &mut offsets, &mut tangent, &bias);
+    for (u, v) in offsets.iter().zip(&tangent) {
+        assert!((u / STEP - 0.25).abs() < 0.10);
+        assert!((v * RING as f32 / TAU + 0.18).abs() < 0.10);
+    }
 }

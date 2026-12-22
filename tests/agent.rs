@@ -65,6 +65,12 @@ fn agent_workflow() {
     let report = run(&["seams", "ride.rosmo", "1", "2"], None, true);
     assert_eq!(report["frames"].as_array().unwrap().len(), 2);
     assert!(report["mean"]["balanced_mae"].is_number());
+    let brief = run(&["seams", "ride.rosmo", "1", "2", "--summary"], None, true);
+    assert_eq!(brief["mean"], report["mean"]);
+    assert!(brief.get("frames").is_none());
+    let rate = run(&["playback", "ride.rosmo", "0", "4"], None, true);
+    assert!(rate["steady_fps"].as_f64().unwrap() > 0.);
+    run(&["playback", "ride.rosmo", "3", "2"], None, false);
     let original = fs::read(cwd.join("ride.rosmo")).unwrap();
     for bad in [
         &["seams", "ride.rosmo", "3", "2"][..],

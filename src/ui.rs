@@ -1081,6 +1081,14 @@ fn reframe(s: &State) -> El {
             );
         }
         p = p.child(slider(s, "Wide-angle curvature", 32, 0., 100.));
+        if s.edit.format == 0 && s.edit.curvature > 0. {
+            p = p.child(segment(
+                "lens-shape",
+                ["Standard", "Action wide"],
+                s.edit.action_lens as u8,
+                |s, i| s.change(|e| e.action_lens = i == 1),
+            ));
+        }
     }
     if s.edit.format != 3 && s.clip.as_ref().is_some_and(|c| c.rig.has_gyro()) {
         p = p.child(line()).child(view_controls(s));

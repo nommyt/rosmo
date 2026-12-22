@@ -809,6 +809,7 @@ impl State {
         let (left, span) = self.strip_window;
         let camera = self.edit.at(self.frame);
         let curvature = self.edit.curvature;
+        let action_lens = self.edit.action_lens;
         let level = self.edit.level;
         thread::spawn(move || {
             // Lightweight, ungraded reference at the current camera angle.
@@ -816,6 +817,7 @@ impl State {
             view.camera = camera;
             view.level = level;
             view.curvature = curvature;
+            view.action_lens = action_lens;
             view.flow = false;
             media::filmstrip_window(&c, &view, left..left + span, |i, pix| {
                 !stop.load(Ordering::Relaxed) && tx.send(Event::Tile(id, i, pix)).is_ok()
@@ -1645,7 +1647,7 @@ fn preview_pipeline() -> Result<()> {
     let c = Clip::load(Path::new(&std::env::var_os("ROSMO_TEST_CLIP").unwrap()))?;
     let (input, requests) = mpsc::channel();
     let (out, events) = mpsc::channel();
-    thread::spawn(move || worker(requests, out));
+    let render_thread = thread::spawn(move || worker(requests, out));
     let draw = |hq: bool, frame: usize| -> Result<_> {
         let mut e = Edit::new(c.frames);
         e.color.profile = 1;
@@ -1700,6 +1702,8 @@ fn preview_pipeline() -> Result<()> {
         )
     }
     assert!(draw(true, 90)?.1 == hq.1);
+    drop(input);
+    render_thread.join().unwrap();
     Ok(())
 }
 

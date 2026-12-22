@@ -719,5 +719,10 @@ fn live_camera_edits_survive_playback_and_undo() -> Result<()> {
     assert!(st.live.is_none());
     assert!(st.doc.clips[1].edit.keys.is_empty());
     assert!(st.ready);
+    // Wait for the render worker to release the decoder before the
+    // test process exits with the child's stdout still open.
+    drop(st.draw);
+    drop(st.tx);
+    while st.rx.recv().is_ok() {}
     Ok(())
 }

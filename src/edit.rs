@@ -11,6 +11,9 @@ pub struct Edit {
     /// Unified camera model. Zero is rectilinear, one is stereographic.
     #[serde(default)]
     pub curvature: f32,
+    /// Optional row-dependent compression for wide 16:9 action footage.
+    #[serde(default)]
+    pub action_lens: bool,
     #[serde(default)]
     pub easing: u8,
     #[serde(default)]
@@ -78,6 +81,7 @@ impl Edit {
         Self {
             flow: true,
             curvature: 0.,
+            action_lens: false,
             easing: 0,
             blur: 0,
             color: crate::color::Color::neutral(1),
@@ -319,6 +323,21 @@ impl Edit {
         } else {
             a.sin() / (a.cos() + self.curvature)
         }
+    }
+    pub(crate) fn action_strength(&self) -> f32 {
+        if self.action_lens && self.format == 0 {
+            self.curvature * self.curvature
+        } else {
+            0.
+        }
+    }
+    /// Relative to half the frame height. Fit a symmetric cubic to the
+    /// 0014 reference, leaving yaw and pitch to the camera path. Keep
+    /// this in sync with pixel() in stitch.wgsl.
+    pub(crate) fn row_scale(&self, y: f32) -> glam::Vec2 {
+        let t = (y * y).min(1.);
+        glam::Vec2::ONE
+            + self.action_strength() * glam::Vec2::new(0.05 - 0.165 * t, 0.025 - 0.044 * t)
     }
     pub(crate) fn ray(&self, x: f32, z: f32) -> glam::Vec3 {
         let k = self.curvature;

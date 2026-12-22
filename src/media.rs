@@ -35,7 +35,7 @@ fn probe(path: &Path) -> Result<Vec<Value>> {
             "-select_streams",
             "V",
             "-show_entries",
-            "stream=width,height,duration,r_frame_rate,color_range,color_space,chroma_location",
+            "stream=width,height,duration,r_frame_rate,avg_frame_rate,start_time,nb_frames,color_range,color_space,chroma_location",
             "-of",
             "json",
         ])
@@ -62,6 +62,7 @@ pub struct Clip {
     pub side: usize,
     rate: String,
     native_709: bool,
+    matched_tracks: bool,
     pub has_audio: bool,
     pub rig: Rig,
 }
@@ -150,6 +151,19 @@ impl Clip {
             frames,
             fps,
             has_audio,
+            // Only split constant-rate, co-timed DJI tracks. Retain
+            // FFmpeg framesync for ambiguous timestamps or unequal lengths.
+            matched_tracks: !single
+                && streams.iter().all(|v| {
+                    v["start_time"] == "0.000000"
+                        && v["r_frame_rate"] == rate
+                        && v["avg_frame_rate"] == rate
+                        && duration(v) == secs
+                        && v["nb_frames"]
+                            .as_str()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            == Some(frames)
+                }),
             native_709: (!single || (width == 2 * side && height == side))
                 && side.is_multiple_of(4)
                 && streams.iter().all(|v| {
@@ -249,8 +263,10 @@ pub struct Decoder {
     history: std::collections::VecDeque<(Frame, crate::flow::History)>,
     retain: usize,
     stride: usize,
-    prefetch: Option<Prefetch>,
+    // Stop the producer before disconnecting its reader on a seek.
     child: Process,
+    prefetch: Option<Prefetch>,
+    right: Option<(Process, Prefetch)>,
     pub next: usize,
     pub frame: Frame,
     pub motion: crate::flow::History,
@@ -271,8 +287,11 @@ impl Decoder {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(160)
             .min(1024);
-        d.retain = (mb * 1024 * 1024 / d.frame.data.len()).min(12);
+        d.retain = (mb * 1024 * 1024 / d.frame.bytes()).min(12);
         Ok(d)
+    }
+    pub fn parallel_lenses(&self) -> bool {
+        self.right.is_some()
     }
     pub fn can_display(&self, f: usize) -> bool {
         f + self.stride * (usize::from(self.frame.id != 0) + self.history.len()) >= self.next
@@ -319,69 +338,95 @@ impl Decoder {
         let proxy = !original && c.proxy.is_some();
         let path = if proxy { c.preview_path() } else { &c.path };
         let side = if original { c.side } else { 1024 };
-        let mut cmd = ffmpeg();
-        if cfg!(target_os = "macos") && !proxy && std::env::var_os("ROSMO_CPU").is_none() {
-            cmd.args(["-hwaccel", "videotoolbox"]);
-        }
-        cmd.args([
-            "-threads",
-            "2",
-            "-filter_complex_threads",
-            "2",
-            "-ss",
-            &format!("{:.9}", c.seconds(start)),
-            "-i",
-        ])
-        .arg(path);
-        let mut filter = if proxy || c.rig.projection != 0. {
-            "[0:v:0]".to_string()
-        } else {
-            "[0:v:0][0:v:1]hstack=inputs=2:shortest=1,".into()
-        };
         let p010 = original && c.native_709 && std::env::var_os("ROSMO_RGB").is_none();
-        let pix = if deep { "rgb48le" } else { "rgb24" };
-        filter += &format!("fps={},", c.rate);
-        if stride > 1 {
-            filter += &format!("select='not(mod(n,{stride}))',");
-            cmd.args(["-fps_mode", "passthrough"]);
-        }
-        if p010 {
-            filter += "format=p010le[out]";
-        } else {
-            filter += &format!(
-                "scale={}:{}:in_color_matrix=bt709:flags=bicubic,format={pix}[out]",
-                side * 2,
-                side
-            );
-        }
-        // An idle high-resolution seek only needs one frame. Do not buffer
-        // two more full fisheyes behind a stopped playhead.
-        if still {
-            cmd.args(["-frames:v", "1"]);
-        }
-        let mut child = cmd
-            .args([
-                "-filter_complex",
-                &filter,
-                "-map",
-                "[out]",
-                "-threads:v",
-                "1",
-                "-f",
-                "rawvideo",
-                "pipe:1",
+        let dual =
+            p010 && !still && c.matched_tracks && std::env::var_os("ROSMO_SERIAL_LENSES").is_none();
+        let spawn = |lens: Option<usize>| -> Result<Process> {
+            let mut cmd = ffmpeg();
+            if cfg!(target_os = "macos") && !proxy && std::env::var_os("ROSMO_CPU").is_none() {
+                cmd.args(["-hwaccel", "videotoolbox"]);
+            }
+            cmd.args([
+                "-threads",
+                "2",
+                "-filter_complex_threads",
+                "2",
+                "-ss",
+                &format!("{:.9}", c.seconds(start)),
+                "-i",
             ])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let bytes = side * side * if p010 || !deep { 6 } else { 12 };
+            .arg(path);
+            let mut filter = if let Some(i) = lens {
+                format!("[0:v:{i}]")
+            } else if proxy || c.rig.projection != 0. {
+                "[0:v:0]".to_string()
+            } else {
+                "[0:v:0][0:v:1]hstack=inputs=2:shortest=1,".into()
+            };
+            let pix = if deep { "rgb48le" } else { "rgb24" };
+            filter += &format!("fps={},", c.rate);
+            if stride > 1 {
+                filter += &format!("select='not(mod(n,{stride}))',");
+                cmd.args(["-fps_mode", "passthrough"]);
+            }
+            if p010 {
+                filter += "format=p010le[out]";
+            } else {
+                filter += &format!(
+                    "scale={}:{}:in_color_matrix=bt709:flags=bicubic,format={pix}[out]",
+                    side * 2,
+                    side
+                );
+            }
+            // An idle high-resolution seek only needs one frame. Do not buffer
+            // two more full fisheyes behind a stopped playhead.
+            if still {
+                cmd.args(["-frames:v", "1"]);
+            }
+            let child = cmd
+                .args([
+                    "-filter_complex",
+                    &filter,
+                    "-map",
+                    "[out]",
+                    "-threads:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .stdout(Stdio::piped())
+                .spawn()?;
+            Ok(Process(child))
+        };
+        // Pair the two bounded readers in advance(), avoiding the CPU
+        // hstack and retaining the same total frame allocation.
+        let bytes = side
+            * side
+            * if dual {
+                3
+            } else if p010 || !deep {
+                6
+            } else {
+                12
+            };
+        let mut child = spawn(dual.then_some(0))?;
         let prefetch =
-            (original && !still).then(|| Prefetch::start(child.stdout.take().unwrap(), bytes));
+            (original && !still).then(|| Prefetch::start(child.0.stdout.take().unwrap(), bytes));
+        let right = if dual {
+            let mut other = spawn(Some(1))?;
+            let input = Prefetch::start(other.0.stdout.take().unwrap(), bytes);
+            Some((other, input))
+        } else {
+            None
+        };
         Ok(Self {
             history: Default::default(),
             retain: 0,
             stride,
             prefetch,
-            child: Process(child),
+            child,
+            right,
             next: start,
             motion: Default::default(),
             frame: Frame {
@@ -389,6 +434,7 @@ impl Decoder {
                 id: 0,
                 p010,
                 data: vec![0; bytes],
+                right: if dual { vec![0; bytes] } else { vec![] },
                 deep,
             },
         })
@@ -399,31 +445,44 @@ impl Decoder {
             "Decoder needs a seek"
         );
         while self.next <= f {
-            let result = if let Some(p) = &self.prefetch {
+            let receive = |p: &Prefetch| -> Result<Vec<u8>> {
                 p.ready
                     .recv()
                     .context("Frame reader disconnected")?
-                    .map(|mut data| {
-                        std::mem::swap(&mut self.frame.data, &mut data);
-                        // Hand the reader the oldest allocation instead of copying 54 MB.
-                        if self.retain > 0 && self.frame.id != 0 {
-                            let recycled = if self.history.len() == self.retain {
-                                self.history.pop_back().unwrap().0.data
-                            } else {
-                                vec![0; data.len()]
-                            };
-                            let old = Frame {
-                                data,
-                                id: self.frame.id,
-                                side: self.frame.side,
-                                deep: self.frame.deep,
-                                p010: self.frame.p010,
-                            };
-                            self.history.push_front((old, self.motion.clone()));
-                            data = recycled;
-                        }
-                        let _ = p.spare.send(data);
-                    })
+                    .with_context(|| format!("Cannot decode frame {}", self.next))
+            };
+            if let Some(p) = &self.prefetch {
+                let data = receive(p)?;
+                let right = if let Some((_, r)) = &self.right {
+                    receive(r).context("Right lens")?
+                } else {
+                    vec![]
+                };
+                // Swap the pair only after both reads succeeded. Recycle
+                // allocations together so rewind never mixes two instants.
+                let mut old = std::mem::replace(&mut self.frame.data, data);
+                let mut other = std::mem::replace(&mut self.frame.right, right);
+                if self.retain > 0 && self.frame.id != 0 {
+                    let recycle = if self.history.len() == self.retain {
+                        let frame = self.history.pop_back().unwrap().0;
+                        (frame.data, frame.right)
+                    } else {
+                        (vec![0; old.len()], vec![0; other.len()])
+                    };
+                    self.history.push_front((
+                        Frame {
+                            data: old,
+                            right: other,
+                            ..self.frame
+                        },
+                        self.motion.clone(),
+                    ));
+                    (old, other) = recycle;
+                }
+                let _ = p.spare.send(old);
+                if let Some((_, r)) = &self.right {
+                    let _ = r.spare.send(other);
+                }
             } else {
                 self.child
                     .0
@@ -431,8 +490,8 @@ impl Decoder {
                     .as_mut()
                     .unwrap()
                     .read_exact(&mut self.frame.data)
-            };
-            result.with_context(|| format!("Cannot decode frame {}", self.next))?;
+                    .with_context(|| format!("Cannot decode frame {}", self.next))?;
+            }
             self.frame.fresh();
             self.next += self.stride;
         }
@@ -812,7 +871,7 @@ pub fn encode(
     } else {
         Decoder::new(c, edit.start, true)?
     };
-    let packed = crate::gpu::can_encode(dec.frame.data.len(), (w, h), edit.hevc, lut);
+    let packed = crate::gpu::can_encode(dec.frame.bytes(), (w, h), edit.hevc, lut);
     let mut enc = encoder(edit, preview, packed, &c.rate, c.fps, |enc| {
         crate::audio::mix(enc, c, edit, edit.start, false)
     })?;
@@ -928,6 +987,102 @@ pub(crate) fn tag_panorama(mut file: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Compare final YUV planes before lossy compression. Set
+    /// ROSMO_TEST_PROJECT to audit a whole real edit on a GPU.
+    #[test]
+    #[ignore = "Optional full GPU check with ROSMO_TEST_PROJECT"]
+    fn parallel_delivery_matches_framesync() -> Result<()> {
+        let Some(path) = std::env::var_os("ROSMO_TEST_PROJECT") else {
+            return Ok(());
+        };
+        let doc = crate::project::Project::open(Path::new(&path))?;
+        let e = &doc.edit;
+        let lut = doc.lut()?;
+        let mut c = doc.clip()?;
+        let c = Arc::get_mut(&mut c).unwrap();
+        let mut split = Decoder::new(c, e.start, true)?;
+        assert!(split.parallel_lenses());
+        c.matched_tracks = false;
+        let mut joined = Decoder::new(c, e.start, true)?;
+        let (mut a, mut b) = (VideoSlot::empty(), VideoSlot::empty());
+        let mut reference = vec![];
+        for f in e.start..e.end {
+            let render = |d: &mut Decoder, slot: VideoSlot| -> Result<Packet> {
+                d.advance(f)?;
+                let flow = d.motion.at(&d.frame, &c.rig, f, e.flow);
+                slot.submit(&crate::video::Render {
+                    frame: &d.frame,
+                    rig: &c.rig,
+                    f,
+                    e,
+                    lut: lut.as_deref(),
+                    dims: e.dimensions(false),
+                    flow,
+                })
+            };
+            let left = render(&mut split, a)?;
+            let right = render(&mut joined, b)?;
+            a = left.consume(|bytes| {
+                reference.clear();
+                reference.extend_from_slice(bytes);
+                Ok(())
+            })?;
+            b = right.consume(|bytes| {
+                ensure!(
+                    bytes == reference,
+                    "Mismatched GPU delivery at source frame {f}"
+                );
+                Ok(())
+            })?;
+        }
+        eprintln!("Matched {} pre-encode frames", e.end - e.start);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires ROSMO_TEST_CLIP with matched P010 tracks"]
+    fn parallel_lenses_match_framesync() -> Result<()> {
+        let path = PathBuf::from(std::env::var_os("ROSMO_TEST_CLIP").unwrap());
+        let mut c = Clip::load(&path)?;
+        let clip = Arc::get_mut(&mut c).unwrap();
+        assert!(clip.matched_tracks && clip.native_709);
+        let start = clip.frames / 2;
+        if std::env::var_os("ROSMO_RGB").is_some()
+            || std::env::var_os("ROSMO_SERIAL_LENSES").is_some()
+        {
+            return Ok(());
+        }
+        let mut split = Decoder::monitor_stride(clip, start, 2)?;
+        assert!(split.right.is_some());
+        clip.matched_tracks = false;
+        let mut packed = Decoder::monitor_stride(clip, start, 2)?;
+        let e = Edit::new(clip.frames);
+        let dims = (324, 182);
+        let mut first = None;
+        for f in [start, start + 2, start + 4] {
+            split.advance(f)?;
+            packed.advance(f)?;
+            let row_bytes = clip.side * 2;
+            for ((l, r), both) in split
+                .frame
+                .data
+                .chunks_exact(row_bytes)
+                .zip(split.frame.right.chunks_exact(row_bytes))
+                .zip(packed.frame.data.chunks_exact(2 * row_bytes))
+            {
+                assert!(l == &both[..row_bytes] && r == &both[row_bytes..]);
+            }
+            let pixels = split.display(clip, f, &e, None, dims)?;
+            assert!(pixels == packed.display(clip, f, &e, None, dims)?);
+            assert!(pixels == packed.display(clip, f, &e, None, dims)?);
+            first.get_or_insert(pixels);
+        }
+        if split.can_display(start) {
+            assert!(first.unwrap() == split.display(clip, start, &e, None, dims)?);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Requires ROSMO_TEST_CLIP"]
     fn native_djmd_matches_ffmpeg() -> Result<()> {
@@ -961,7 +1116,7 @@ mod tests {
         for f in [2, 6, 10] {
             full.advance(f)?;
             fast.advance(f)?;
-            assert!(full.frame.data == fast.frame.data);
+            assert!(full.frame.data == fast.frame.data && full.frame.right == fast.frame.right);
             monitor.advance(f)?;
             assert!(!monitor.can_display(f + 1));
             if f > 2 && monitor.retain > 0 {
@@ -1013,6 +1168,7 @@ mod tests {
             let mut view = Edit::new(video.frames);
             if projection < 0. {
                 view.curvature = 0.92;
+                view.action_lens = true;
             }
             view.blur = 2;
             view.keys = vec![(0, [0., 0., 0., 90.]), (1, [5., 0., 0., 95.])];

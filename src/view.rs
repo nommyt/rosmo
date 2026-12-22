@@ -14,6 +14,8 @@ pub struct View {
     smooth: bool,
     camera: [f32; 4],
     curvature: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    action_lens: bool,
     format: u8,
     easing: u8,
     // Integer offsets in the source trim, including its two endpoints.
@@ -65,6 +67,7 @@ impl View {
             smooth: e.level == 3,
             camera: angle(frame),
             curvature: e.curvature,
+            action_lens: e.action_lens,
             format: e.format,
             easing: e.easing,
             frames: e.end - e.start,
@@ -115,6 +118,7 @@ impl View {
         out.camera = self.camera;
         out.format = self.format;
         out.curvature = self.curvature;
+        out.action_lens = self.action_lens;
         out.level = if self.smooth { 3 } else { 1 };
         out.easing = 0;
         if path_mode {
@@ -233,11 +237,16 @@ mod tests {
             camera: cam,
             format: 0,
             curvature: 0.92,
+            action_lens: true,
             easing: 1,
             frames: 11,
             keys: vec![(0, cam), (4, [0., -12., 0., 140.]), (10, cam)],
         };
         let result = preset.apply(&e, 200, true).unwrap();
+        assert!(result.action_lens);
+        let mut legacy = serde_json::to_value(&preset).unwrap();
+        legacy.as_object_mut().unwrap().remove("action_lens");
+        assert!(!serde_json::from_value::<View>(legacy).unwrap().action_lens);
         assert_eq!(
             result.keys.iter().map(|k| k.0).collect::<Vec<_>>(),
             vec![20, 60, 120]

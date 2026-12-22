@@ -30,13 +30,18 @@ fn uv10(j:u32)->vec2f {
 // Limited-range BT.709, 10-bit, left-sited 4:2:0. Sample luma and
 // interleaved chroma independently before converting to RGB.
 fn p010(pt:vec2f,j:u32,n:u32)->vec3f {
-    let i=u32(pt.x)+n*(j+2u*u32(pt.y));
-    let k=i+2u*n;
+    // One packed image or two consecutive P010 lens images. Address
+    // luma in 16-bit samples and interleaved UV in 32-bit words.
+    let separate=p[23].x>1.;
+    let pitch=select(2u*n,n,separate);
+    let origin=select(j*n,j*(n*n*3u/2u),separate);
+    let i=origin+u32(pt.x)+pitch*u32(pt.y);
+    let k=i+pitch;
     let f=fract(pt);
     let y=(mix(mix(y10(i),y10(i+1u),f.x),mix(y10(k),y10(k+1u),f.x),f.y)-64.)/876.;
     let cp=clamp((pt-vec2f(0.,0.5))*0.5,vec2f(0.),vec2f(f32(n)*0.5-1.001));
-    let a=n*n+u32(cp.x)+(n/2u)*j+n*u32(cp.y);
-    let b=a+n;
+    let a=(origin+pitch*n)/2u+u32(cp.x)+(pitch/2u)*u32(cp.y);
+    let b=a+pitch/2u;
     let t=fract(cp);
     let uv=(mix(mix(uv10(a),uv10(a+1u),t.x),mix(uv10(b),uv10(b+1u),t.x),t.y)-512.)/896.;
     return vec3f(y+1.5748*uv.y,y-0.187324*uv.x-0.468124*uv.y,y+1.8556*uv.x);
@@ -96,6 +101,11 @@ fn pixel(x:u32,y:u32)->vec3f{
         ray=vec3f(sin(a)*cos(b),cos(a)*cos(b),sin(b));
     } else if p[18].w>0. {
         let k=p[18].w;
+        if p[20].z>0. {
+            let v=2.*pt.y/wh.y;
+            let scale=1.+p[20].z*(vec2f(0.05,0.025)-vec2f(0.165,0.044)*(v*v));
+            ray=vec3f(ray.x*scale.x,1.,ray.z*scale.y);
+        }
         let r2=dot(ray.xz,ray.xz);
         let d=(k+sqrt(1.+(1.-k*k)*r2))/(1.+r2);
         ray=vec3f(ray.x*d,d-k,ray.z*d);
@@ -163,14 +173,14 @@ fn render(@builtin(global_invocation_id) id:vec3u){
     }
 }
 
-// Left-sited 4:2:0. A halo column supplies the left neighbor for a
+// Each group covers 64 x 2 pixels. A halo column supplies the left neighbor for a
 // horizontal [1 2 1] prefilter. Average the two rows vertically.
-var<workgroup> yuv:array<vec3f,136>;
+var<workgroup> yuv:array<vec3f,130>;
 fn horizontal(i:u32)->vec2f{
     return yuv[i-1u].yz+2.*yuv[i].yz+yuv[i+1u].yz;
 }
 fn chroma(i:u32)->vec2f{
-    return (horizontal(i)+horizontal(i+17u))*0.125;
+    return (horizontal(i)+horizontal(i+65u))*0.125;
 }
 fn pack10(v:vec2f)->u32{
     let q=vec2u(round(v*4.));
@@ -179,9 +189,9 @@ fn pack10(v:vec2f)->u32{
 fn pack8(v:vec4f)->u32{
     return pack4x8unorm(v/255.);
 }
-@compute @workgroup_size(17,8)
+@compute @workgroup_size(65,2)
 fn video(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local:vec3u,@builtin(local_invocation_index) k:u32){
-    let id=vec2u(max(group.x*16u+local.x,1u)-1u,group.y*8u+local.y);
+    let id=vec2u(max(group.x*64u+local.x,1u)-1u,group.y*2u+local.y);
     let w=u32(p[0].x);
     let h=u32(p[0].y);
     let valid=id.x<w && id.y<h;

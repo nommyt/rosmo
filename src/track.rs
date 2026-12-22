@@ -234,6 +234,8 @@ impl Track {
             return None;
         }
         let scale = viewport(e, cam);
+        let plane = Vec2::new(p.x, -p.z) / (denom * scale);
+        let scale = scale * inverse_scale(e, plane.y);
         let center = Vec2::splat(0.5) + Vec2::new(p.x, -p.z) / (denom * scale);
         let half = Vec2::from_array(self.extent) * s * 0.5 / (scale * denom);
         Some(rect(center - half, center + half))
@@ -244,6 +246,41 @@ pub fn rect(a: Vec2, b: Vec2) -> [f32; 4] {
     let lo = a.min(b).clamp(Vec2::ZERO, Vec2::ONE);
     let hi = a.max(b).clamp(Vec2::ZERO, Vec2::ONE);
     [lo.x, lo.y, hi.x, hi.y]
+}
+// Invert the monotone vertical map for the overlay, then recover the
+// horizontal scale at that row. Relative coordinates are centered on 0.
+fn inverse_scale(e: &Edit, v: f32) -> Vec2 {
+    if e.action_strength() == 0. {
+        return Vec2::ONE;
+    }
+    let mut y = 2. * v;
+    for _ in 0..5 {
+        y = 2. * v / e.row_scale(y).y;
+    }
+    e.row_scale(y)
+}
+#[test]
+fn action_lens_rows_round_trip() {
+    let mut e = Edit::new(24);
+    e.smooth_pov();
+    assert_eq!(e.row_scale(0.), Vec2::ONE);
+    e.action_lens = true;
+    for curvature in [0., 0.25, 0.9, 1.] {
+        e.curvature = curvature;
+        let mut last = -2.;
+        for i in -100..=100 {
+            let y = i as f32 / 100.;
+            let scale = e.row_scale(y);
+            let v = y * scale.y;
+            assert!(v > last);
+            last = v;
+            assert!(inverse_scale(&e, v * 0.5).abs_diff_eq(scale, 1e-5));
+        }
+    }
+    for format in 1..=3 {
+        e.format = format;
+        assert_eq!(e.row_scale(0.9), Vec2::ONE);
+    }
 }
 fn viewport(e: &Edit, cam: [f32; 4]) -> Vec2 {
     let (w, h) = e.dimensions(true);
@@ -575,6 +612,7 @@ pub fn follow(
     );
     let cam = e.at(seed);
     let size = viewport(e, cam);
+    let size = size * e.row_scale(y + v - 1.);
     let center = Vec2::new((x + u - 1.) / 2., (y + v - 1.) / 2.) * size;
     let (view, extent) = if e.format == 3 {
         let lat = (1. - y - v) * 90.;

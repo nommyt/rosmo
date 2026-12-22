@@ -1,4 +1,4 @@
-# rosmo 0.13
+# rosmo 0.15
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -22,6 +22,10 @@ The sequence and each agent project file have independent local history beside t
 
 In **Clip editor → Frame**, choose **Optical flow** and **Smooth** for a ride with broad changes in direction. Use **Horizon** for a more immediate response to steering or **Lock** for a fixed compass direction relative to the first frame. Choose **Smooth** before saving a gyro view to reuse that response on the next ride. Check tree edges and nearby subjects in a short full-resolution export. Use **Fixed** to compare a difficult seam. Existing Horizon projects keep their original heading behavior.
 
+Smooth uses a raised cosine window over unwrapped heading. Rapid glances get less weight in the long window so they have less effect on travel direction. It follows turns with about 0.47 seconds of delay and limits lag in fast spins. Gravity correction still uses the current frame. Smooth edits and saved views from earlier versions pick up the new response when rendered again. Recheck the board position and any local fixes before delivery. The other stabilization modes keep their previous paths.
+
+At the moving lens boundary Rosmo refines both components of displacement together. This helps when a branch, sleeve or board edge crosses the cut diagonally. It cannot recover a surface hidden from both lenses. Check the original-resolution result and compare Fixed if an object passes very close to the camera.
+
 ## Reuse a view on the next ride
 
 1. In **Clip editor → Frame**, park the playhead on a good frame of a reframed Osmo recording. Use **Gyro view → Save…** to make a `.rosmoview` file. It holds the camera angles, field of view, lens curvature, aspect ratio and any manual camera keys within the trim. It contains no video, source paths, color grade or gyro samples.
@@ -31,6 +35,8 @@ In **Clip editor → Frame**, choose **Optical flow** and **Smooth** for a ride 
 The view uses the DJI orientation recorded in the OSV. A saved Lock or Off angle is converted relative to the stabilized forward direction at capture. Loading restores Smooth for a view saved in Smooth mode. Other views use Horizon on the destination. Use a separate color preset for LUTs and grading.
 
 ## Snowboard POV
+
+For the 0014 framing, select **Smooth POV → Action wide** before **Auto tilt**. Action wide is an optional 16:9 lens shape calibrated against the 0014 Studio export. It widens the center row and compresses the corners. The field of view control shows the base angle before that adjustment. The effect fades to zero at zero curvature. **Standard** restores the original projection. The setting travels with saved views and stays inactive in portrait, square and panoramic exports.
 
 Open a 360 clip in **Clip editor → Frame** and set the in and out points. **Rider POV** sets a wide 16:9 lens aimed forward and down, with horizon stabilization. **Smooth POV** pairs the smoother gyro response with a stereographic lens, 170° horizontal field of view and −47° pitch. Auto tilt uses Smooth POV when Smooth is selected and Rider POV otherwise. Adjust the field of view up to 175° and use **Wide-angle curvature** to change edge distortion. At 0% straight lines stay straight. At 100% the lens uses stereographic projection. Older edits start at 0%. Use Rosmo 0.9 or later to reopen a curved lens edit.
 
@@ -75,7 +81,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.13.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.15.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -116,6 +122,8 @@ The **Source** button switches between original-lens playback and a lighter prox
 | 9:16 | 1440 × 2560 | 2160 × 3840 | 720 × 1280 |
 | 1:1 | 2048 × 2048 | 2880 × 2880 | 864 × 864 |
 | 360° | 3072 × 1536 | 4096 × 2048 | 1536 × 768 |
+
+Rosmo decodes matched, constant-rate, limited-range BT.709 Osmo lenses in parallel during source playback and export. Two bounded readers feed the GPU without joining the images on the CPU. This uses two FFmpeg processes per active source. On systems with limited decoding resources, launch with `ROSMO_SERIAL_LENSES=1 rosmo` to use one process per source. Proxy, single-frame, unmatched and RGB inputs retain their existing decode paths.
 
 Large timeline drags temporarily use a matching LRF. Source playback and detail share a decoder. The sequence monitor retains unchanged readers across volume, soundtrack and trim edits. Each active reader keeps a bounded window for recent frames. Set `ROSMO_REWIND_MB=0` to disable this window or specify a budget up to 1024 MiB. The default is 160 MiB for frame data, separate from decoder and GPU buffers.
 

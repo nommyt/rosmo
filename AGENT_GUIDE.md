@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.13
+# Headless editing with rosmo 0.15
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -73,13 +73,21 @@ An edit with `{"revision":0,"set":{"level":3,"flow":true}}` selects gyro-smoothe
 
 ```sh
 rosmo agent seams ride.rosmo 7912 18
+rosmo agent seams ride.rosmo 7912 633 --summary
+rosmo agent playback ride.rosmo 7912 121
 ```
 
 Use `seams PROJECT [START_FRAME] [COUNT]` on a dual-lens recording. The read-only check defaults to the first 18 frames within the trim, or fewer at the end. Choose 1–120 consecutive frames inside the trim. The first frame starts fresh seam history. Each subsequent frame reuses the previous frame where the gyro indicates overlap.
 
-The report samples 4096 directions on the selected cut in the full-resolution source. The three mean absolute differences compare lens brightness before alignment (`raw_mae`), after geometric correction (`warped_mae`) and after local brightness compensation (`balanced_mae`), scaled by 255. Per-frame `p95` gives the 95th percentile after compensation. The array starts at the requested source frame. Use `worst_frame` for a visual check of the largest mean residual. Uniform areas can score well even with incorrect geometry. Check a moving export for ghosting or flicker. The measurements are internal to Rosmo and do not require a DJI render.
+Append `--summary` to omit per-frame rows and check up to 1800 consecutive frames. The mean p95 field averages the individual frame percentiles. Compare identical trims, start frames, sample counts and source files. Use the same version for judging two edits.
+
+The read-only `playback PROJECT [START_FRAME] [COUNT]` command runs the full-source monitor with the saved framing, stabilization, flow and color settings. It times the first frame separately, then reports steady throughput and frame times including decode waits, rendering and readback. The first frame is included in count (2–1800, default up to 121). Audio, display refresh and interactive UI work are excluded. The adapter and parallel_lenses fields identify the selected device and decoder path. Use `ROSMO_SERIAL_LENSES=1` before the command to compare the combined decoder.
+
+The seams report samples 4096 directions on the selected cut in the full-resolution source. The three mean absolute differences compare lens brightness before alignment (`raw_mae`), after geometric correction (`warped_mae`) and after local brightness compensation (`balanced_mae`), scaled by 255. Per-frame `p95` gives the 95th percentile after compensation. The array starts at the requested source frame. Use `worst_frame` for a visual check of the largest mean residual. Uniform areas can score well even with incorrect geometry. Check a moving export for ghosting or flicker. The measurements are internal to Rosmo and do not require a DJI render.
 
 ## Frame a snowboard run
+
+Set `action_lens` to true for Action wide or false for Standard. It applies to 16:9 with positive curvature, including board analysis and saved gyro views. The field of view is the base angle before reshaping. Existing edits default to Standard.
 
 Choose a trim on a forward-mounted dual-lens recording. These example source frames require at least 8545 frames. Use a fresh folder with the source linked. The preset alone works for a fixed tilt. Skip the board command for that workflow.
 
@@ -88,7 +96,7 @@ dir="$HOME/Documents/Rosmo/Winter edits"
 ride="$dir/ride.rosmo"
 rosmo agent init "/path/to/camera.OSV" "$ride"
 rosmo agent edit "$ride" - <<'JSON'
-{"revision":0,"preset":"smooth-pov","set":{"start":7912,"end":8545,"size":2,"hevc":true}}
+{"revision":0,"preset":"smooth-pov","set":{"action_lens":true,"start":7912,"end":8545,"size":2,"hevc":true}}
 JSON
 rosmo agent board "$ride" 1 0.71
 rosmo agent summary "$ride" 8000

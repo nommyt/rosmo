@@ -14,6 +14,9 @@ pub struct Frame {
     pub(crate) id: u64,
     pub(crate) p010: bool,
     pub(crate) data: Vec<u8>,
+    // For independently decoded P010 tracks, each lens owns a full set
+    // of planes. Otherwise data contains the original side-by-side image.
+    pub(crate) right: Vec<u8>,
     pub side: usize,
     pub deep: bool,
 }
@@ -23,24 +26,30 @@ impl Frame {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.id = NEXT.fetch_add(1, Ordering::Relaxed);
     }
-    fn word(&self, i: usize) -> f32 {
-        (u16::from_le_bytes([self.data[i * 2], self.data[i * 2 + 1]]) >> 6) as f32
+    pub(crate) fn bytes(&self) -> usize {
+        self.data.len() + self.right.len()
     }
     fn plane(&self, p: Vec2, lens: usize, channel: Option<usize>) -> f32 {
         let n = self.side;
+        let (data, pitch, origin) = if self.right.is_empty() {
+            (&self.data, 2 * n, lens * n)
+        } else {
+            (if lens == 0 { &self.data } else { &self.right }, n, 0)
+        };
+        let word = |i: usize| (u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]) >> 6) as f32;
         let (pt, offset, step) = if let Some(k) = channel {
             // Left-sited 4:2:0 samples share a column with every other luma
             // sample and lie between two rows. Never sample the other lens.
             let q = ((p - Vec2::new(0., 0.5)) * 0.5)
                 .clamp(Vec2::ZERO, Vec2::splat(n as f32 * 0.5 - 1.001));
-            (q, 2 * n * n + k, 2)
+            (q, pitch * n + k, 2)
         } else {
             (p, 0, 1)
         };
-        let base = offset + step * pt.x as usize + n * (lens + 2 * pt.y as usize);
+        let base = origin + offset + step * pt.x as usize + pitch * pt.y as usize;
         let f = pt.fract();
-        let row = |i| self.word(i) * (1. - f.x) + self.word(i + step) * f.x;
-        row(base) * (1. - f.y) + row(base + 2 * n) * f.y
+        let row = |i| word(i) * (1. - f.x) + word(i + step) * f.x;
+        row(base) * (1. - f.y) + row(base + pitch) * f.y
     }
     pub(crate) fn luma<const DEEP: bool>(&self, uv: Vec2, lens: usize) -> f32 {
         if self.p010 {
@@ -210,12 +219,13 @@ impl Render<'_> {
             .for_each(|(y, row)| {
                 let v = h as f32 * 0.5 - y as f32 - 0.5;
                 let (z, r) = (v * PI / h as f32).sin_cos();
+                let scale = e.row_scale(2. * v / h as f32) * zoom;
                 for (x, dst) in row.chunks_exact_mut(stride).enumerate() {
                     let ray = if pano {
                         let (s, c) = meridians[x];
                         Vec3::new(s * r, c * r, z)
                     } else {
-                        e.ray((x as f32 + 0.5 - w as f32 * 0.5) * zoom, v * zoom)
+                        e.ray((x as f32 + 0.5 - w as f32 * 0.5) * scale.x, v * scale.y)
                     };
                     let sample = |body: Vec3| {
                         let mut pixel = Vec3::ZERO;
@@ -302,6 +312,7 @@ mod tests {
         }
         let f = Frame {
             data,
+            right: vec![],
             side: 4,
             p010: true,
             deep: false,

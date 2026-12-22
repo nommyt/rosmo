@@ -19,6 +19,9 @@ struct Engine {
 }
 struct Buffers {
     src: Buffer,
+    // After submission the next write mapping is queued alongside readback.
+    // The buffer remains owned by this slot until its last render completes.
+    remap: Option<std::sync::mpsc::Receiver<Result<(), BufferAsyncError>>>,
     out: Buffer,
     params: Buffer,
     lut: Buffer,
@@ -209,7 +212,16 @@ impl Engine {
             })
         };
         let upload = BufferUsages::STORAGE | BufferUsages::COPY_DST;
-        let src = make(sizes[0], upload);
+        let src = if self.shared {
+            self.device.create_buffer(&BufferDescriptor {
+                label: Some("Rosmo unified source"),
+                size: sizes[0] as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::MAP_WRITE,
+                mapped_at_creation: true,
+            })
+        } else {
+            make(sizes[0], upload)
+        };
         let (out, read) = if self.shared {
             let out = make(sizes[1], BufferUsages::STORAGE | BufferUsages::MAP_READ);
             (out.clone(), out)
@@ -237,6 +249,7 @@ impl Engine {
         });
         Buffers {
             src,
+            remap: None,
             out,
             read,
             lut,
@@ -260,7 +273,7 @@ impl Engine {
         let compiled = crate::color::compiled(r.e, r.lut);
         let lut = compiled.as_deref().or(r.lut);
         let sizes = [
-            r.frame.data.len(),
+            r.frame.bytes(),
             if !video && !deep && bytes >= 2560 * 1440 * 4 && self.limit >= 3840 * 2160 * 4 {
                 bytes.max(3840 * 2160 * 4)
             } else {
@@ -327,7 +340,7 @@ impl Engine {
             e.tone[3] * 0.01,
         ];
         let (s, c) = e.tone[4].to_radians().sin_cos();
-        p[20] = [s, c, 0., 0.];
+        p[20] = [s, c, e.action_strength(), 0.];
         if let Some(l) = lut {
             p[21] = l.min.extend(l.size as f32).to_array();
             p[22] = l.scale.extend(0.).to_array();
@@ -351,11 +364,38 @@ impl Engine {
         p[23][3] = r.rig.projection;
         p[23][2] = e.hevc as u8 as f32;
         p[23][1] = compiled.is_some() as u8 as f32;
-        p[23][0] = r.frame.p010 as u8 as f32;
-        if b.frame_id != r.frame.id || r.frame.id == 0 {
+        p[23][0] = if r.frame.right.is_empty() {
+            r.frame.p010 as u8 as f32
+        } else {
+            2.
+        };
+        let changed = b.frame_id != r.frame.id || r.frame.id == 0;
+        if self.shared {
+            // Integrated GPUs share DRAM with the decoder. Write straight
+            // into reusable storage instead of allocating a 54 MB staging
+            // buffer and scheduling an extra full-frame GPU copy per frame.
+            if let Some(ready) = b.remap.take() {
+                self.device.poll(PollType::Poll)?;
+                ready.recv()??;
+            }
+            if changed {
+                let mut dst = b.src.get_mapped_range_mut(..sizes[0] as u64)?;
+                dst.slice(..r.frame.data.len())
+                    .copy_from_slice(&r.frame.data);
+                if !r.frame.right.is_empty() {
+                    dst.slice(r.frame.data.len()..)
+                        .copy_from_slice(&r.frame.right);
+                }
+            }
+            b.src.unmap();
+        } else if changed {
             self.queue.write_buffer(&b.src, 0, &r.frame.data);
-            b.frame_id = r.frame.id;
+            if !r.frame.right.is_empty() {
+                self.queue
+                    .write_buffer(&b.src, r.frame.data.len() as u64, &r.frame.right);
+            }
         }
+        b.frame_id = r.frame.id;
         self.queue
             .write_buffer(&b.params, 0, bytemuck::cast_slice(&p));
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -363,12 +403,22 @@ impl Engine {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &b.bind, &[]);
-            pass.dispatch_workgroups((w as u32).div_ceil(16), (h as u32).div_ceil(8), 1);
+            // Video groups cover one chroma row with a single halo
+            // column shared across 64 output pixels.
+            let (tw, th) = if video { (64, 2) } else { (16, 8) };
+            pass.dispatch_workgroups((w as u32).div_ceil(tw), (h as u32).div_ceil(th), 1);
         }
         if !self.shared {
             encoder.copy_buffer_to_buffer(&b.out, 0, &b.read, 0, bytes as u64);
         }
         let index = self.queue.submit([encoder.finish()]);
+        if self.shared {
+            let (tx, rx) = std::sync::mpsc::channel();
+            b.src.map_async(MapMode::Write, .., move |result| {
+                let _ = tx.send(result);
+            });
+            b.remap = Some(rx);
+        }
         let (tx, ready) = std::sync::mpsc::channel();
         b.read
             .slice(..bytes as u64)
