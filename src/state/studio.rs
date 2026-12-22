@@ -28,6 +28,8 @@ pub struct Studio {
     pub playing: Option<(Instant, usize)>,
     pub muted: bool,
     pub ghost: Option<(f32, String)>,
+    pub selecting: bool,
+    pub selection: Option<[f32; 4]>,
     pub tab: u8,
     pub history: Option<(u64, rosmo::history::Log)>,
     live: Option<(usize, [f32; 4])>,
@@ -35,7 +37,8 @@ pub struct Studio {
     pub zoom: usize,
     pub left: usize,
     audio: Vec<Process>,
-    draw: Sender<Draw>,
+    draw: Option<Sender<Draw>>,
+    worker: Option<thread::JoinHandle<()>>,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
     id: usize,
@@ -43,12 +46,24 @@ pub struct Studio {
     adding: bool,
     headless: bool,
 }
+impl Drop for Studio {
+    fn drop(&mut self) {
+        // Let interactive workspace switches proceed immediately. Headless
+        // runs can exit the process as soon as the last frame is captured.
+        self.draw.take();
+        if self.headless
+            && let Some(worker) = self.worker.take()
+        {
+            let _ = worker.join();
+        }
+    }
+}
 impl Studio {
     pub fn new(root: PathBuf, headless: bool) -> Self {
         let (draw, jobs) = mpsc::channel::<Draw>();
         let (tx, rx) = mpsc::channel();
         let send = tx.clone();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let mut mixer = Mixer::default();
             let mut previous: Option<Arc<Timeline>> = None;
             loop {
@@ -94,6 +109,8 @@ impl Studio {
             playing: None,
             muted: true,
             ghost: None,
+            selecting: false,
+            selection: None,
             tab: 0,
             history: None,
             live: None,
@@ -101,7 +118,8 @@ impl Studio {
             zoom: 1,
             left: 0,
             audio: vec![],
-            draw,
+            draw: Some(draw),
+            worker: Some(worker),
             tx,
             rx,
             id: 0,
@@ -166,6 +184,7 @@ impl Studio {
         self.show(false)
     }
     fn show(&mut self, repeated: bool) {
+        self.cancel_selection();
         let total = self.doc.total();
         if total == 0 {
             self.frame = 0;
@@ -190,6 +209,8 @@ impl Studio {
         self.id += 1;
         self.pending = self
             .draw
+            .as_ref()
+            .expect("active studio")
             .send(Draw {
                 doc: self.doc.clone(),
                 live: self.live,
@@ -268,7 +289,38 @@ impl Studio {
         self.audio.clear();
         self.playing = None;
     }
+    pub fn cancel_selection(&mut self) {
+        if self.selecting {
+            self.message.clear();
+        }
+        self.selecting = false;
+        self.selection = None;
+    }
+    pub fn arm_subject(&mut self, index: usize) {
+        if self.selecting {
+            self.cancel_selection();
+            return;
+        }
+        self.stop();
+        if let Err(e) = self.doc.track_seed(index, self.frame) {
+            self.message = e.to_string();
+            return;
+        }
+        self.index = index;
+        self.selecting = true;
+        self.message = "Drag a box around the subject · Esc to cancel".into();
+    }
+    pub(super) fn finish_track(&mut self, mut t: Timeline, index: usize) -> Result<()> {
+        t.save_action(&self.root, Action::Edit("Track subject"))?;
+        self.tab = 3;
+        self.install(t, index, false);
+        self.message = "Subject tracked · Drag the blue handles to set the range".into();
+        Ok(())
+    }
     pub fn toggle(&mut self) {
+        if self.selecting {
+            return;
+        }
         if self.playing.is_some() || self.doc.clips.is_empty() {
             self.stop();
             return;
@@ -338,6 +390,7 @@ impl Studio {
     }
     pub fn change(&mut self, op: Change) {
         if let Change::CameraMove { index, .. }
+        | Change::Follow { index, .. }
         | Change::BakeTrack { index }
         | Change::MoveKeyframe { index, .. } = op
         {
@@ -589,7 +642,53 @@ impl Studio {
     }
 }
 impl State {
+    pub fn track_shot(&mut self, bounds: [f32; 4]) {
+        let st = &mut self.studio;
+        if !st.selecting || self.job.is_some() {
+            return;
+        }
+        st.cancel_selection();
+        let (old, index, frame) = (st.doc.clone(), st.index, st.frame);
+        let Some(part) = old.clips.get(index) else {
+            return;
+        };
+        let stop = Arc::<AtomicBool>::default();
+        self.job = Some(Job {
+            started: Instant::now(),
+            done: 0,
+            total: part.end - part.start,
+            cancel: stop.clone(),
+            still: false,
+        });
+        let tx = self.tx.clone();
+        let model = self.model.clone().filter(|_| self.assisted);
+        st.message = if model.is_some() {
+            "Tracking shot with local AI…"
+        } else {
+            "Tracking shot…"
+        }
+        .into();
+        thread::spawn(move || {
+            let mut t = Box::new((*old).clone());
+            let result = t
+                .track_shot(index, frame, bounds, model, |i| {
+                    !stop.load(Ordering::Relaxed)
+                        && (!i.is_multiple_of(4) || tx.send(Event::Progress(i)).is_ok())
+                })
+                .map(|_| t);
+            let _ = tx.send(Event::ShotTrack(old, index, result));
+        });
+        if self.headless {
+            while self.job.is_some() {
+                match self.rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(event) => self.apply(event),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
     pub fn workspace(&mut self, on: bool) {
+        self.studio.cancel_selection();
         self.pause();
         self.flush();
         self.menu = None;
@@ -719,10 +818,6 @@ fn live_camera_edits_survive_playback_and_undo() -> Result<()> {
     assert!(st.live.is_none());
     assert!(st.doc.clips[1].edit.keys.is_empty());
     assert!(st.ready);
-    // Wait for the render worker to release the decoder before the
-    // test process exits with the child's stdout still open.
-    drop(st.draw);
-    drop(st.tx);
-    while st.rx.recv().is_ok() {}
+    drop(st);
     Ok(())
 }

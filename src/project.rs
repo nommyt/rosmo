@@ -28,16 +28,45 @@ pub struct Patch {
     pub look: Option<PathBuf>,
     pub track_file: Option<PathBuf>,
     pub follow: Option<Follow>,
+    pub camera_move: Option<crate::sequence::CameraMove>,
     pub set: Option<Value>,
     pub keyframe: Option<Keyframe>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Follow {
-    start: Option<usize>,
-    end: Option<usize>,
-    smooth: Option<f32>,
-    offset: Option<[f32; 2]>,
+    pub start: Option<usize>,
+    pub end: Option<usize>,
+    pub smooth: Option<f32>,
+    pub offset: Option<[f32; 2]>,
+    pub mode: Option<track::FollowMode>,
+    pub ease_seconds: Option<f32>,
+}
+impl Follow {
+    pub fn apply(self, e: &mut Edit, frames: usize) -> Result<()> {
+        let mut t = e.tracking.clone().context("No subject track")?;
+        if let Some(x) = self.start {
+            t.start = x;
+        }
+        if let Some(x) = self.end {
+            t.end = x;
+        }
+        if let Some(x) = self.smooth {
+            t.smooth = x;
+        }
+        if let Some(x) = self.offset {
+            t.offset = x;
+        }
+        if let Some(x) = self.mode {
+            t.mode = x;
+        }
+        if let Some(x) = self.ease_seconds {
+            t.ease_seconds = x;
+        }
+        ensure!(t.valid(frames), "Invalid subject follow settings");
+        e.tracking = Some(t);
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,20 +216,16 @@ impl Project {
             e.tracking = Some(load_track(&path, c, e.level)?)
         }
         if let Some(f) = patch.follow {
-            let t = e.tracking.as_mut().context("No subject track")?;
-            if let Some(x) = f.start {
-                t.start = x
-            }
-            if let Some(x) = f.end {
-                t.end = x
-            }
-            if let Some(x) = f.smooth {
-                t.smooth = x
-            }
-            if let Some(x) = f.offset {
-                t.offset = x
-            }
-            ensure!(t.valid(c.frames), "Invalid subject follow settings");
+            f.apply(&mut e, c.frames)?;
+        }
+        if let Some(kind) = patch.camera_move {
+            ensure!(
+                patch.keyframe.is_none(),
+                "Apply a camera move and a keyframe in separate edits"
+            );
+            e.validate(c.frames)?;
+            let (first, last) = (e.start, e.end - 1);
+            kind.apply(&mut e, first, last)?;
         }
         if let Some(k) = patch.keyframe {
             ensure!(

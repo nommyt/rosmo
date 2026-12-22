@@ -20,6 +20,21 @@ pub struct File {
     pub track: Track,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowMode {
+    #[default]
+    Both,
+    Pan,
+    Tilt,
+}
+impl FollowMode {
+    pub const ALL: [Self; 3] = [Self::Both, Self::Pan, Self::Tilt];
+}
+fn default_ease() -> f32 {
+    0.32
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Track {
     // The available samples stay intact when the active interval is trimmed.
@@ -27,6 +42,10 @@ pub struct Track {
     pub start: usize,
     pub end: usize,
     pub smooth: f32,
+    #[serde(default)]
+    pub mode: FollowMode,
+    #[serde(default = "default_ease")]
+    pub ease_seconds: f32,
     #[serde(default)]
     pub offset: [f32; 2],
     pub fps: f32,
@@ -45,6 +64,8 @@ impl Track {
             fps,
             smooth: 80.,
             offset: [0.; 2],
+            mode: FollowMode::Both,
+            ease_seconds: default_ease(),
             bearing: Arc::new(vec![0.; samples.len()]),
             extent: [0.63f32.to_radians(), 1f32.to_radians()],
             samples: Arc::new(samples),
@@ -52,6 +73,24 @@ impl Track {
     }
     pub fn estimated(&self, f: usize) -> bool {
         self.contains(f) && self.samples[f - self.first][3] == 0.
+    }
+    /// Contiguous low-confidence spans, clipped to the active follow range.
+    pub fn gaps(&self, start: usize, end: usize) -> Vec<[usize; 2]> {
+        let mut gaps = Vec::new();
+        let end = end.min(self.end);
+        let mut i = start.max(self.start);
+        while i < end {
+            if !self.estimated(i) {
+                i += 1;
+                continue;
+            }
+            let from = i;
+            while i < end && self.estimated(i) {
+                i += 1;
+            }
+            gaps.push([from, i]);
+        }
+        gaps
     }
     pub fn join(&self, other: &Self, c: &Clip, level: u8) -> Self {
         let (a, b) = if other.start < self.start {
@@ -105,6 +144,8 @@ impl Track {
         }
         let mut out = Self::world(first, points, self.fps);
         out.smooth = self.smooth;
+        out.mode = self.mode;
+        out.ease_seconds = self.ease_seconds;
         out.offset = self.offset;
         out.extent[0] = out.extent[1] * self.extent[0] / self.extent[1];
         if matches!(level, 1 | 3) {
@@ -122,6 +163,7 @@ impl Track {
             && self.samples.len() <= frames - self.first
             && self.end <= self.limit()
             && (0.0..=100.).contains(&self.smooth)
+            && (0.0..=5.).contains(&self.ease_seconds)
             && (1.0..=240.).contains(&self.fps)
             && self.bearing.len() == self.samples.len()
             && self.bearing.iter().all(|a| a.is_finite())
@@ -195,7 +237,7 @@ impl Track {
         let [yaw, pitch] = self.center(f);
         // Ease back into manual framing at internal cuts. Leave the clip
         // boundaries fully tracked, even on the first and last frames.
-        let ramp = (self.fps * 0.32)
+        let ramp = (self.fps * self.ease_seconds)
             .min((self.end - self.start) as f32 / 3.)
             .max(1.);
         let mut t = 1f32;
@@ -206,8 +248,12 @@ impl Track {
             t = t.min((self.end - f) as f32 / ramp)
         }
         let weight = t * t * (3. - 2. * t);
-        camera[0] = wrap(camera[0] + weight * wrap(yaw + self.offset[0] - camera[0]));
-        camera[1] += weight * ((pitch + self.offset[1]).clamp(-90., 90.) - camera[1]);
+        if self.mode != FollowMode::Tilt {
+            camera[0] = wrap(camera[0] + weight * wrap(yaw + self.offset[0] - camera[0]));
+        }
+        if self.mode != FollowMode::Pan {
+            camera[1] += weight * ((pitch + self.offset[1]).clamp(-90., 90.) - camera[1]);
+        }
     }
     pub fn overlay(&self, e: &Edit, f: usize) -> Option<[f32; 4]> {
         if !self.contains(f) {
@@ -756,6 +802,8 @@ pub fn follow(
         fps: c.fps as f32,
         smooth: 65.,
         offset: [0.; 2],
+        mode: FollowMode::Both,
+        ease_seconds: default_ease(),
         extent: extent.to_array(),
         samples: Arc::new(points),
     })
@@ -773,6 +821,8 @@ mod tests {
             smooth: 65.,
             fps: 30.,
             offset: [0.; 2],
+            mode: FollowMode::Both,
+            ease_seconds: default_ease(),
             extent: [0.3, 0.4],
             samples: Arc::new(
                 (0..100)

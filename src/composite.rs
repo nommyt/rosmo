@@ -281,11 +281,56 @@ impl std::fmt::Display for PackedError {
     }
 }
 fn weights(kind: Kind, mix: f32) -> (f32, f32) {
-    if kind == Kind::Dip {
+    if matches!(kind, Kind::Dip | Kind::DipWhite) {
         ((1. - 2. * mix).max(0.), (2. * mix - 1.).max(0.))
     } else {
         (1. - mix, mix)
     }
+}
+// Run once per scanline. For 4:2:0, work on pairs and use the same
+// mask for both luma rows and their interleaved chroma row. Sliding uses
+// an in-place move, without a second full-size scratch image.
+fn spatial(
+    row: &mut [u8],
+    right: &[u8],
+    unit: usize,
+    y: f32,
+    aspect: f32,
+    kind: Kind,
+    mix: f32,
+) -> bool {
+    let width = row.len() / unit;
+    let edge = |t: f32| (t.clamp(0., 1.) * width as f32).round() as usize * unit;
+    let n = edge(mix);
+    let len = row.len();
+    let span = match kind {
+        Kind::Wipe => 0..n,
+        Kind::WipeRight => len - n..len,
+        Kind::WipeDown => 0..if y < mix { len } else { 0 },
+        Kind::Diagonal => 0..edge(mix * 2. - y),
+        Kind::Split => edge(0.5 - 0.5 * mix)..edge(0.5 + 0.5 * mix),
+        Kind::Iris => {
+            // Radius relative to half the width. The farthest corner
+            // is included on the last frame, even for vertical output.
+            let r2 = mix * mix * (1. + aspect * aspect);
+            let dy = (2. * y - 1.) * aspect;
+            let d = 0.5 * (r2 - dy * dy).max(0.).sqrt();
+            edge(0.5 - d)..edge(0.5 + d)
+        }
+        Kind::SlideLeft => {
+            row.copy_within(n.., 0);
+            row[len - n..].copy_from_slice(&right[..n]);
+            return true;
+        }
+        Kind::SlideRight => {
+            row.copy_within(..len - n, n);
+            row[..n].copy_from_slice(&right[len - n..]);
+            return true;
+        }
+        _ => return false,
+    };
+    row[span.clone()].copy_from_slice(&right[span]);
+    true
 }
 fn blend_video(a: &mut [u8], b: &[u8], (w, h): (usize, usize), hevc: bool, kind: Kind, mix: f32) {
     let stride = if hevc { 2 } else { 1 };
@@ -294,13 +339,26 @@ fn blend_video(a: &mut [u8], b: &[u8], (w, h): (usize, usize), hevc: bool, kind:
         .zip(b.par_chunks_exact(w * stride))
         .enumerate()
         .for_each(|(row, (left, right))| {
-            if kind == Kind::Wipe {
-                let n = (mix * w as f32 * 0.5).round() as usize * 2 * stride;
-                left[..n].copy_from_slice(&right[..n]);
+            let line = if row < h { row / 2 } else { row - h };
+            if spatial(
+                left,
+                right,
+                2 * stride,
+                (line * 2 + 1) as f32 / h as f32,
+                h as f32 / w as f32,
+                kind,
+                mix,
+            ) {
                 return;
             }
-            // Limited-range black is 16 Y and 128 Cb/Cr, scaled fourfold for P010.
-            let black = (1. - x - y) * if row < h { 16. } else { 128. };
+            let neutral = if row >= h {
+                128.
+            } else if kind == Kind::DipWhite {
+                235.
+            } else {
+                16.
+            };
+            let black = (1. - x - y) * neutral;
             if hevc {
                 for (p, q) in left
                     .as_chunks_mut::<2>()
@@ -322,15 +380,28 @@ fn blend_video(a: &mut [u8], b: &[u8], (w, h): (usize, usize), hevc: bool, kind:
 }
 fn blend(a: &mut [u8], b: &[u8], w: usize, deep: bool, kind: Kind, mix: f32) {
     let stride = if deep { 6 } else { 4 };
+    let h = a.len() / (w * stride);
+    let (x, y) = weights(kind, mix);
+    let white = if kind == Kind::DipWhite {
+        1. - x - y
+    } else {
+        0.
+    };
     a.par_chunks_exact_mut(w * stride)
         .zip(b.par_chunks_exact(w * stride))
-        .for_each(|(row, right)| {
-            if kind == Kind::Wipe {
-                let n = (mix * w as f32).round() as usize * stride;
-                row[..n].copy_from_slice(&right[..n]);
+        .enumerate()
+        .for_each(|(line, (row, right))| {
+            if spatial(
+                row,
+                right,
+                stride,
+                (line as f32 + 0.5) / h as f32,
+                h as f32 / w as f32,
+                kind,
+                mix,
+            ) {
                 return;
             }
-            let (x, y) = weights(kind, mix);
             if deep {
                 for (p, q) in row
                     .as_chunks_mut::<2>()
@@ -338,7 +409,9 @@ fn blend(a: &mut [u8], b: &[u8], w: usize, deep: bool, kind: Kind, mix: f32) {
                     .iter_mut()
                     .zip(right.as_chunks::<2>().0)
                 {
-                    let z = u16::from_le_bytes(*p) as f32 * x + u16::from_le_bytes(*q) as f32 * y;
+                    let z = u16::from_le_bytes(*p) as f32 * x
+                        + u16::from_le_bytes(*q) as f32 * y
+                        + white * 65535.;
                     *p = ((z + 0.5) as u16).to_le_bytes();
                 }
             } else {
@@ -349,7 +422,7 @@ fn blend(a: &mut [u8], b: &[u8], w: usize, deep: bool, kind: Kind, mix: f32) {
                     .zip(right.as_chunks::<4>().0)
                 {
                     for j in 0..3 {
-                        p[j] = (p[j] as f32 * x + q[j] as f32 * y + 0.5) as u8;
+                        p[j] = (p[j] as f32 * x + q[j] as f32 * y + white * 255. + 0.5) as u8;
                     }
                 }
             }
@@ -590,6 +663,62 @@ mod tests {
             {
                 assert_eq!(&l[..2 * stride], &r[..2 * stride]);
                 assert_eq!(&l[2 * stride..], &black[2 * stride..]);
+            }
+        }
+    }
+}
+
+#[test]
+fn transitions_agree_in_rgb_and_subsampled_delivery() {
+    for kind in Kind::GRID.into_iter().flatten().filter(|&k| k != Kind::Cut) {
+        for mix in [0., 0.25, 0.5, 0.75, 1.] {
+            // The RGB reference uses one pixel per 2×2 block. Spatial
+            // masks and Cb/Cr pairs must all choose the same input block.
+            let mut rgb = [20, 20, 20, 255].repeat(24);
+            let next = [200, 200, 200, 255].repeat(24);
+            blend(&mut rgb, &next, 6, false, kind, mix);
+            let mut deep = vec![20; 24 * 6];
+            blend(&mut deep, &[200; 24 * 6], 6, true, kind, mix);
+            for hevc in [false, true] {
+                let plane = |y: u8, uv: u8| {
+                    let bytes = [vec![y; 96], vec![uv; 48]].concat();
+                    if hevc {
+                        bytes.into_iter().flat_map(|v| [0, v]).collect::<Vec<_>>()
+                    } else {
+                        bytes
+                    }
+                };
+                let mut left = plane(20, 96);
+                blend_video(&mut left, &plane(200, 160), (12, 8), hevc, kind, mix);
+                let get = |i| if hevc { left[2 * i + 1] } else { left[i] };
+                for k in 0..24 {
+                    let y = (k / 6) * 24 + (k % 6) * 2;
+                    let uv = 96 + k * 2;
+                    let v = rgb[k * 4];
+                    assert_eq!(rgb[k * 4 + 3], 255);
+                    assert!(deep[k * 6 + 1].abs_diff(v) <= 1);
+                    if mix == 0. || mix == 1. {
+                        assert_eq!(v, if mix == 0. { 20 } else { 200 });
+                    }
+                    if matches!(kind, Kind::Dip | Kind::DipWhite | Kind::Dissolve) {
+                        if mix == 0.5 {
+                            let (value, luma) = match kind {
+                                Kind::Dip => (0, 16),
+                                Kind::DipWhite => (255, 235),
+                                _ => (110, 110),
+                            };
+                            assert_eq!(v, value);
+                            assert_eq!(get(y), luma);
+                            assert_eq!(get(uv), 128);
+                        }
+                    } else {
+                        for j in [0, 1, 12, 13] {
+                            assert_eq!(get(y + j), v);
+                        }
+                        assert_eq!(get(uv), if v == 20 { 96 } else { 160 });
+                        assert_eq!(get(uv), get(uv + 1));
+                    }
+                }
             }
         }
     }

@@ -35,6 +35,11 @@ pub struct Job {
 type Preview = ((usize, usize), Vec<u8>);
 type History = (Edit, Option<Arc<Lut>>);
 enum Event {
+    ShotTrack(
+        Arc<rosmo::sequence::Timeline>,
+        usize,
+        Result<Box<rosmo::sequence::Timeline>>,
+    ),
     Board(usize, Box<Edit>, Result<Box<Edit>>),
     Tracking(usize, Box<Edit>, Result<crate::track::Track>),
     Music(usize, PathBuf, Option<f32>, Result<f32>),
@@ -151,6 +156,7 @@ pub struct State {
     pub assisted: bool,
     pub selection: Option<[f32; 4]>,
     pub show_box: bool,
+    pub moves_open: bool,
     pub zoom: usize,
     pub left: usize,
     pub live: Option<[f32; 4]>,
@@ -298,6 +304,7 @@ impl State {
             assisted: true,
             selection: None,
             show_box: false,
+            moves_open: false,
             zoom: 1,
             left: 0,
             live: None,
@@ -594,6 +601,22 @@ impl State {
                     }
                     Ok(_) => self.status = "Edit changed during board analysis".into(),
                     Err(err) => self.status = err.to_string(),
+                }
+            }
+            Event::ShotTrack(old, index, result) => {
+                let canceled = self
+                    .job
+                    .take()
+                    .is_some_and(|j| j.cancel.load(Ordering::Relaxed));
+                if !self.studio.active || !Arc::ptr_eq(&self.studio.doc, &old) {
+                    self.studio.message = "Timeline changed · Tracking result discarded".into();
+                } else if canceled {
+                    self.studio.message = "Tracking canceled".into();
+                } else {
+                    match result.and_then(|t| self.studio.finish_track(*t, index)) {
+                        Ok(()) => self.show_box = true,
+                        Err(e) => self.studio.message = e.to_string(),
+                    }
                 }
             }
             Event::Tracking(id, old, result) => {
@@ -1055,6 +1078,18 @@ impl State {
             Err(e) => self.status = e.to_string(),
         }
     }
+    pub fn camera_move(&mut self, kind: rosmo::sequence::CameraMove) {
+        let mut e = self.edit.clone();
+        let (first, last) = (e.start, e.end - 1);
+        match kind.apply(&mut e, first, last) {
+            Ok(()) => {
+                self.apply_pov(|edit| *edit = e);
+                self.fit_keys();
+                self.status = "Camera move applied · Drag keys to retime".into();
+            }
+            Err(err) => self.status = err.to_string(),
+        }
+    }
     pub fn apply_pov(&mut self, update: impl FnOnce(&mut Edit)) {
         self.armed = false;
         self.selection = None;
@@ -1428,6 +1463,10 @@ impl State {
         }
         if multi && k.is_command('h') && k.mods.shift {
             self.studio.toggle_history();
+            return true;
+        }
+        if multi && k.key == Key::Escape && self.studio.selecting {
+            self.studio.cancel_selection();
             return true;
         }
         if multi && k.key == Key::Escape && self.studio.history.take().is_some() {

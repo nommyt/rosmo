@@ -15,7 +15,12 @@ fn machine_contract() {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         if args[1] == "schema" {
             assert!(out.status.success());
-            assert_eq!(v["api"], 1)
+            assert_eq!(v["api"], 1);
+            for (key, required) in [("camera_moves", "sky_flip_cw"), ("transitions", "iris")] {
+                let catalog = v["timeline"][key].as_array().unwrap();
+                assert!(catalog.contains(&json!(required)));
+                assert_eq!(catalog.len(), 12);
+            }
         } else {
             assert!(!out.status.success());
             assert!(v["error"].is_string())
@@ -71,6 +76,20 @@ fn agent_workflow() {
     let rate = run(&["playback", "ride.rosmo", "0", "4"], None, true);
     assert!(rate["steady_fps"].as_f64().unwrap() > 0.);
     run(&["playback", "ride.rosmo", "3", "2"], None, false);
+    run(&["init", source, "move.rosmo"], None, true);
+    run(
+        &["edit", "move.rosmo", "-"],
+        Some(json!({"revision":0,"set":{"start":2,"end":32},"camera_move":"tilt_up"})),
+        true,
+    );
+    let moved = run(&["summary", "move.rosmo", "2"], None, true);
+    assert_eq!(moved["camera"][1], -90.);
+    assert_eq!(moved["keys"], 2);
+    run(
+        &["edit", "move.rosmo", "-"],
+        Some(json!({"revision":1,"camera_move":"tilt_down"})),
+        false,
+    );
     let original = fs::read(cwd.join("ride.rosmo")).unwrap();
     for bad in [
         &["seams", "ride.rosmo", "3", "2"][..],

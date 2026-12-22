@@ -258,12 +258,17 @@ impl Edit {
             let manual = self.manual(f);
             let shown = self.at(f);
             let t = self.tracking.as_mut().unwrap();
-            t.offset[0] = wrap(t.offset[0] + wrap(v[0] - shown[0]));
-            t.offset[1] = (t.offset[1] + v[1] - shown[1]).clamp(-180., 180.);
-            if v[2..] == manual[2..] {
+            if t.mode != crate::track::FollowMode::Tilt {
+                t.offset[0] = wrap(t.offset[0] + wrap(v[0] - shown[0]));
+                v[0] = manual[0];
+            }
+            if t.mode != crate::track::FollowMode::Pan {
+                t.offset[1] = (t.offset[1] + v[1] - shown[1]).clamp(-180., 180.);
+                v[1] = manual[1];
+            }
+            if v == manual {
                 return;
             }
-            v[..2].copy_from_slice(&manual[..2]);
         }
         if self.keys.is_empty() && !force_key {
             self.camera = v;

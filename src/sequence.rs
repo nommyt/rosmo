@@ -17,6 +17,42 @@ pub enum Kind {
     Dissolve,
     Wipe,
     Dip,
+    DipWhite,
+    SlideLeft,
+    SlideRight,
+    Iris,
+    WipeRight,
+    WipeDown,
+    Split,
+    Diagonal,
+}
+impl Kind {
+    pub const GRID: [[Self; 4]; 3] = [
+        [Self::Cut, Self::Dissolve, Self::Wipe, Self::Dip],
+        [
+            Self::DipWhite,
+            Self::SlideLeft,
+            Self::SlideRight,
+            Self::Iris,
+        ],
+        [Self::WipeRight, Self::WipeDown, Self::Split, Self::Diagonal],
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cut => "Cut",
+            Self::Dissolve => "Fade",
+            Self::Wipe => "Wipe",
+            Self::Dip => "Black",
+            Self::DipWhite => "White",
+            Self::SlideLeft => "Slide ←",
+            Self::SlideRight => "Slide →",
+            Self::Iris => "Iris",
+            Self::WipeRight => "Right",
+            Self::WipeDown => "Down",
+            Self::Split => "Split",
+            Self::Diagonal => "Slant",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +141,25 @@ impl Segment {
         } else {
             lo
         }
+    }
+    // A key can snap to its nearest sample. A tracking interval needs exact
+    // half-open boundaries so retimed, repeated and skipped frames agree.
+    pub fn follow_range(&self, rate: f64) -> Option<std::ops::Range<usize>> {
+        let track = self.edit.tracking.as_ref()?;
+        let lower = |frame| {
+            let (mut lo, mut hi) = (0, self.len_at(rate));
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.source_frame(mid, rate) < frame {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let range = lower(track.start)..lower(track.end);
+        (!range.is_empty()).then_some(range)
     }
     pub fn visible_keys(&self) -> &[(usize, [f32; 4])] {
         let keys = &self.edit.keys;
@@ -205,13 +260,105 @@ impl Default for Timeline {
         }
     }
 }
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CameraMove {
     PushIn,
     PullOut,
     PanLeft,
     PanRight,
+    TiltUp,
+    TiltDown,
+    SkyFlipCw,
+    SkyFlipCcw,
+    RollCw,
+    RollCcw,
+    OrbitCw,
+    OrbitCcw,
+}
+impl CameraMove {
+    pub const GRID: [[(&'static str, Self); 2]; 6] = [
+        [("Push in", Self::PushIn), ("Pull out", Self::PullOut)],
+        [("Pan left", Self::PanLeft), ("Pan right", Self::PanRight)],
+        [("Tilt up", Self::TiltUp), ("Tilt down", Self::TiltDown)],
+        [
+            ("CW sky flip", Self::SkyFlipCw),
+            ("CCW sky flip", Self::SkyFlipCcw),
+        ],
+        [("CW roll", Self::RollCw), ("CCW roll", Self::RollCcw)],
+        [("CW orbit", Self::OrbitCw), ("CCW orbit", Self::OrbitCcw)],
+    ];
+    // Both clip and sequence editors materialize ordinary, editable keys.
+    // Sample long rotations in arcs under 180 degrees so longitude wrapping
+    // cannot take a shortcut. Roll is deliberately unwrapped.
+    pub fn apply(self, e: &mut Edit, first: usize, last: usize) -> Result<()> {
+        use crate::edit::wrap;
+        ensure!(
+            e.format != 3 && e.tracking.is_none(),
+            "Choose a reframed view without a subject track"
+        );
+        ensure!(
+            first < last && !e.keys.iter().any(|k| (first..=last).contains(&k.0)),
+            "Choose at least two samples without keys inside the range"
+        );
+        let mut a = e.at(first);
+        let mut b = e.at(last);
+        let sign = if matches!(self, Self::SkyFlipCcw | Self::RollCcw | Self::OrbitCcw) {
+            -1.
+        } else {
+            1.
+        };
+        match self {
+            Self::PushIn => b[3] = (b[3] * 0.7).max(2.),
+            Self::PullOut => a[3] = (a[3] * 0.7).max(2.),
+            Self::PanLeft | Self::PanRight => {
+                let delta = if matches!(self, Self::PanLeft) {
+                    -30.
+                } else {
+                    30.
+                };
+                a[0] = wrap(a[0] - delta);
+                b[0] = wrap(b[0] + delta);
+            }
+            Self::TiltUp => {
+                a[1] = -90.;
+                b[1] = 0.;
+            }
+            Self::TiltDown => {
+                a[1] = 0.;
+                b[1] = -90.;
+            }
+            Self::RollCw | Self::RollCcw => b[2] = a[2] + sign * 360.,
+            Self::SkyFlipCw | Self::SkyFlipCcw | Self::OrbitCw | Self::OrbitCcw => {
+                ensure!(
+                    last - first >= 4,
+                    "Sky flips and orbits require at least five source frames"
+                );
+                let sky = matches!(self, Self::SkyFlipCw | Self::SkyFlipCcw);
+                let count = (last - first).min(12);
+                e.easing = 1;
+                for i in 0..=count {
+                    let frame = first + ((last - first) * i + count / 2) / count;
+                    let t = (frame - first) as f32 / (last - first) as f32;
+                    let phase = t * t * (3. - 2. * t);
+                    let mut v = a;
+                    if sky {
+                        v[0] = wrap(a[0] + sign * 180. * phase);
+                        v[1] = a[1] + (90. - a[1]) * 4. * phase * (1. - phase);
+                        v[2] = a[2] + sign * 360. * phase;
+                    } else {
+                        v[0] = wrap(a[0] + sign * 360. * phase);
+                    }
+                    e.set_camera(frame, v, true);
+                }
+                return Ok(());
+            }
+        }
+        e.easing = 0;
+        e.set_camera(first, a, true);
+        e.set_camera(last, b, true);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -256,6 +403,10 @@ pub enum Change {
         kind: Kind,
         #[serde(default)]
         frames: usize,
+    },
+    Follow {
+        index: usize,
+        settings: project::Follow,
     },
     BakeTrack {
         index: usize,
@@ -496,6 +647,53 @@ impl Timeline {
         }
         hit
     }
+    /// Selection coordinates belong to the output lens. Use source frames for
+    /// analysis, including frames skipped by the timeline speed sampler.
+    pub fn track_seed(&self, index: usize, frame: usize) -> Result<usize> {
+        let part = self.clips.get(index).context("Unknown shot")?;
+        let span = self.spans()[index];
+        let incoming = index
+            .checked_sub(1)
+            .map_or(0, |i| self.clips[i].join.frames);
+        ensure!(
+            (span.start + incoming..span.end - part.join.frames).contains(&frame),
+            "Select a frame inside the shot, outside its transitions"
+        );
+        ensure!(
+            self.output.format != 3,
+            "Choose a reframed view to track a subject"
+        );
+        Ok(part.source_frame(frame - span.start, self.fps))
+    }
+    pub fn track_shot(
+        &mut self,
+        index: usize,
+        frame: usize,
+        bounds: [f32; 4],
+        model: Option<Arc<crate::extensions::Model>>,
+        keep: impl FnMut(usize) -> bool,
+    ) -> Result<()> {
+        let seed = self.track_seed(index, frame)?;
+        let part = &mut self.clips[index];
+        let clip = crate::media::Clip::load(&part.source)?;
+        ensure!(
+            clip.frames == part.frames && (clip.fps - part.fps).abs() < 0.001,
+            "Shot timing has changed"
+        );
+        let mut view = (*part.edit).clone();
+        self.output.apply(&mut view);
+        // Resolve the box before changing the follow ramp or removing a
+        // previous track. The source snapshot's keys stay intact.
+        view.camera = view.at(seed);
+        view.tracking = None;
+        view.keys.clear();
+        view.start = part.start;
+        view.end = part.end;
+        let track = crate::track::follow(&clip, &view, seed, bounds, model, keep)?;
+        ensure!(track.valid(part.frames), "Invalid tracking result");
+        Arc::make_mut(&mut part.edit).tracking = Some(track);
+        Ok(())
+    }
     fn camera_clip(&mut self, index: usize, frame: usize) -> Result<&mut Segment> {
         let c = self
             .clips
@@ -614,6 +812,11 @@ impl Timeline {
                 clip(index)?;
                 self.clips[index].join = Join { kind, frames };
             }
+            Change::Follow { index, settings } => {
+                clip(index)?;
+                let c = &mut self.clips[index];
+                settings.apply(Arc::make_mut(&mut c.edit), c.frames)?;
+            }
             Change::BakeTrack { index } => {
                 clip(index)?;
                 let c = &mut self.clips[index];
@@ -638,30 +841,7 @@ impl Timeline {
                 let c = self.camera_clip(index, first)?;
                 let e = Arc::make_mut(&mut c.edit);
                 output.apply(e);
-                let mut a = e.at(first);
-                let mut b = e.at(last);
-                match kind {
-                    CameraMove::PushIn | CameraMove::PullOut => {
-                        let zoom = if matches!(kind, CameraMove::PushIn) {
-                            &mut b
-                        } else {
-                            &mut a
-                        };
-                        zoom[3] = (zoom[3] * 0.7).max(2.);
-                    }
-                    CameraMove::PanLeft | CameraMove::PanRight => {
-                        let delta = if matches!(kind, CameraMove::PanLeft) {
-                            -30.
-                        } else {
-                            30.
-                        };
-                        a[0] = crate::edit::wrap(a[0] - delta);
-                        b[0] = crate::edit::wrap(b[0] + delta);
-                    }
-                }
-                e.easing = 0;
-                e.set_camera(first, a, true);
-                e.set_camera(last, b, true);
+                kind.apply(e, first, last)?;
             }
             Change::Keyframe {
                 index,

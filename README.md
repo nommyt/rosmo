@@ -1,4 +1,4 @@
-# rosmo 0.15
+# rosmo 0.16
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -49,7 +49,10 @@ Open **Sequence → Camera**. The inspector follows the shot under the playhead.
 - Drag the picture to look around. Scroll or pinch to zoom. Use the sliders for pan, tilt, roll and field of view. A drag previews the view while the movie continues playing and writes one key at release. A drag across a cut is discarded. For a moving shot, anchor the starting view with **K** before changing the angle later. A single key holds across the shot.
 - **K** adds or removes the current key. Drag a diamond on the camera lane to move it inside its trim without crossing another key. Use **[** and **]** to jump between keys, or zoom the timeline to separate nearby diamonds. Retimed shots can skip source frames, so the lane shows each key at the closest displayed frame.
 - **Fix here** adds return points up to two seconds away. Change the middle key to reframe a short section. An existing eased move may require editing the existing keys instead.
-- On a shot without keys, choose **Push in**, **Pull out**, **Pan left** or **Pan right**. Each gives you two editable keys at the first and last displayed samples. Use the easing control to change how the camera moves.
+- Open **Camera moves** to push in, pull out, pan, tilt, roll, orbit or flip over the sky. Tilt up rises from the ground to level. Sky flips look up, spin and finish facing back. CW and CCW choose direction. Orbit and sky flip use several linear keys to preserve a continuous turn through 360°. Leave easing on Linear for these moves to avoid a pause at each key. Adjust the diamonds to retime the effect.
+- In **Clip editor → Frame → Camera moves**, the same presets cover the current trim. Begin with a clean camera path and a reframed output. Use a 360 source for full rotations. A flat video can show black outside its recorded view.
+- To start tracking from the sequence, pause on a clear frame outside a transition. In **Camera** choose **Track subject** and draw a box in the monitor. Analysis runs in both directions across the shot trim. Use **AI on** if you have installed an extension. **Replace track** starts over from a new box. Undo restores the previous track. Other timeline edits during analysis discard the pending result.
+- For a tracked shot, choose **Both**, **Pan only** or **Tilt only**. Pan only holds the manual tilt, useful when someone moves over bumps. Tilt only leaves the manual heading intact. Drag the ends of the blue Subject track lane or trim the follow range at the playhead and adjust smoothing and the time spent easing into and out of the range. **Next estimate** jumps to a span where the tracker filled in motion. Show the box for a visual check. The source clip retains its original track.
 - For a tracked shot choose **Convert track to keys** to sample the path every five source frames. This removes tracking from the sequence snapshot. Undo restores the track. Use a flat output aspect ratio to edit camera keys.
 
 Straight splits of the same recording at the same speed share the running decoder and optical flow history. The renderer applies each shot's own camera and color settings. Camera audio runs continuously across compatible cuts at equal volume.
@@ -81,7 +84,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.15.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.16.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -97,7 +100,7 @@ Open a folder, then choose **Sequence** or drag a Media tile down to the timelin
 
 1. In **Clip editor**, set the framing, tracking, grade and trim. In **Sequence**, click a Media tile to append a snapshot or drag it to an insertion point. You can use the same recording several times. Later source edits stay separate. Adjust camera keys directly in **Camera**. To import a new source grade or tracking analysis, replace the snapshot by removing and adding the segment again.
 2. Drag a clip’s center to change its position. Drag either edge to trim. The inspector also moves each source boundary one frame at a time. The out frame is exclusive. Move the playhead on the ruler, then press **S** to split the selected clip. Zoom with + and − and drag the bottom bar to pan. Undo and redo are available during the editing session.
-3. Select the outgoing clip to choose **Cut**, **Fade** (cross-dissolve), **Wipe** or **Dip** (through black). Adjust overlap in frames. The music continues across joins and camera sound crossfades. Each overlap shortens the sequence. Leave at least one frame between a clip’s incoming and outgoing overlaps.
+3. Select the outgoing clip and choose a transition. Cut keeps every frame. Fade crosses between images. Black and White dip through a solid color. Slide moves both pictures horizontally. Wipe and Right reveal the next shot from opposite sides. Down, Split, Slant and Iris reveal it from above, from the center, diagonally or through a growing circle. Set overlap in output frames. Music continues across joins and camera audio crossfades. Leave at least one frame between incoming and outgoing overlaps.
 4. In **Music**, add a track at the playhead. Drag the purple block to move it, trim its ends, and adjust gain and fades. This is one soundtrack for the whole sequence. Per-source external music stays in the clip editor. The **Clip** tab controls camera audio for each segment. **Space** plays or pauses, **M** toggles monitoring.
 5. Pick the canvas, resolution, codec, encoder and quality in **Output**. **Export sequence** creates one numbered MP4 in the project directory. The first clip sets the frame rate. Each clip plays at its chosen speed and is sampled at the timeline frame rate. The 1440p landscape monitor and full-resolution export use the same frame map. Export renders directly from the originals and encodes the result once. It requires the original videos, LUTs and music to remain accessible.
 

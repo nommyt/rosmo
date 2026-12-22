@@ -747,8 +747,24 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
         28 => s.edit.color.high,
         29..=31 => s.edit.color.bands[s.band][i - 29],
         32 => s.edit.curvature * 100.,
+        33 => s.edit.tracking.as_ref().map_or(0.32, |t| t.ease_seconds),
         24 => s.edit.tracking.as_ref().map_or(65., |t| t.smooth),
         _ => unreachable!(),
+    };
+    // Keep the unwrapped endpoint of a full roll adjustable.
+    let (lo, hi) = if i == 2 {
+        let saved = if s.studio.active {
+            s.studio
+                .doc
+                .locate(s.studio.frame, s.studio.index)
+                .map_or(v, |(index, f)| s.studio.doc.clips[index].edit.at(f)[2])
+        } else {
+            s.edit.at(s.frame)[2]
+        };
+        let limit = (saved.abs() / 180.).ceil().max(1.) * 180.;
+        (-limit, limit)
+    } else {
+        (lo, hi)
     };
     let x = ((v - lo) / (hi - lo)).clamp(0., 1.) * TRACK;
     let origin = if lo < 0. { -lo / (hi - lo) * TRACK } else { 0. };
@@ -756,7 +772,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
         0..=3 | 15 | 29 => format!("{v:.1}°"),
         4 => format!("{v:+.2} EV"),
         16..=18 | 24..=26 | 32 => format!("{v:.0}%"),
-        19..=23 => format!("{v:.2} s"),
+        19..=23 | 33 => format!("{v:.2} s"),
         _ => format!("{v:+.0}"),
     };
     let tint = match i {
@@ -794,9 +810,13 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
             28 => s.edit.color.high = v,
             29..=31 => s.edit.color.bands[s.band][i - 29] = v,
             32 => s.edit.curvature = v / 100.,
-            24 => {
+            24 | 33 => {
                 if let Some(t) = &mut s.edit.tracking {
-                    t.smooth = v;
+                    if i == 24 {
+                        t.smooth = v;
+                    } else {
+                        t.ease_seconds = v;
+                    }
                     s.changed()
                 }
                 return;
@@ -864,6 +884,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
                         val = match i {
                             3 | 16 | 17 | 25 => 100.,
                             18 | 24 => 65.,
+                            33 => 0.32,
                             21 => hi,
                             _ => 0.,
                         }
@@ -1009,6 +1030,61 @@ fn view_controls(s: &State) -> El {
     panel
 }
 
+fn moves(index: Option<usize>) -> El {
+    let mut panel = col().gap(6.);
+    for pair in rosmo::sequence::CameraMove::GRID {
+        let mut r = row().gap(6.);
+        for (name, kind) in pair {
+            r = r.child(
+                btn(&format!("move-{name}"), name, move |s| {
+                    if let Some(index) = index {
+                        s.studio
+                            .change(rosmo::sequence::Change::CameraMove { index, kind });
+                    } else {
+                        s.camera_move(kind)
+                    }
+                })
+                .w((TRACK - 6.) / 2.),
+            );
+        }
+        panel = panel.child(r);
+    }
+    panel
+}
+fn follow_axes(mode: rosmo::track::FollowMode, index: Option<usize>) -> El {
+    let mut r = row().gap(6.);
+    for (name, axis) in ["Both", "Pan only", "Tilt only"]
+        .into_iter()
+        .zip(rosmo::track::FollowMode::ALL)
+    {
+        let on = mode == axis;
+        r = r.child(
+            base(&format!("axis-{name}"), name)
+                .w((TRACK - 12.) / 3.)
+                .fill(c(if on { BLUE } else { FAINT }))
+                .hover(c(if on { 0x99ccff } else { LINE }))
+                .child(label(name, 12., 550., if on { INK } else { LIGHT }))
+                .on_press(move |s: &mut State| {
+                    if let Some(index) = index {
+                        s.studio.change(rosmo::sequence::Change::Follow {
+                            index,
+                            settings: rosmo::project::Follow {
+                                mode: Some(axis),
+                                ..Default::default()
+                            },
+                        });
+                    } else {
+                        s.change(|e| {
+                            if let Some(t) = &mut e.tracking {
+                                t.mode = axis;
+                            }
+                        });
+                    }
+                }),
+        );
+    }
+    r
+}
 fn reframe(s: &State) -> El {
     let f = s.frame;
     let keyed = s.edit.keys.iter().any(|k| k.0 == f);
@@ -1131,6 +1207,31 @@ fn reframe(s: &State) -> El {
             500.,
             DIM,
         ));
+    }
+    if s.edit.format != 3
+        && s.edit.tracking.is_none()
+        && s.edit.end > s.edit.start + 1
+        && s.edit.keys.is_empty()
+    {
+        p = p.child(line()).child(
+            row()
+                .center_y()
+                .child(heading("Camera moves"))
+                .child(spacer())
+                .child(btn(
+                    "camera-moves",
+                    if s.moves_open { "Hide" } else { "Browse 12" },
+                    |s| s.moves_open = !s.moves_open,
+                )),
+        );
+        if s.moves_open {
+            p = p.child(moves(None)).child(label(
+                "Applies to trim · Editable keys",
+                11.,
+                450.,
+                DIM,
+            ));
+        }
     }
     p = p.child(line()).child(
         row()
@@ -1257,7 +1358,20 @@ fn reframe(s: &State) -> El {
                         },
                     )),
             )
+            .child(follow_axes(t.mode, None))
             .child(slider(s, "Camera smoothing", 24, 0., 100.))
+            .child(slider(s, "Ease into and out of track", 33, 0., 5.))
+            .child(btn("next-gap", "Review next estimated span", |s| {
+                if let Some(t) = &s.edit.tracking {
+                    let gaps = t.gaps(s.edit.start, s.edit.end);
+                    if let Some(&[f, _]) = gaps.iter().find(|g| g[0] > s.frame).or(gaps.first()) {
+                        s.seek(f);
+                        s.status = "Estimated position · Reacquire subject here".into();
+                    } else {
+                        s.status = "No estimated spans inside this trim".into();
+                    }
+                }
+            }))
             .child(
                 row()
                     .gap(6.)

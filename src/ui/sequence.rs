@@ -1,5 +1,8 @@
 use super::*;
-use rosmo::sequence::{CameraMove, Change, Kind};
+use rosmo::{
+    project::Follow,
+    sequence::{Change, Kind},
+};
 pub const HEIGHT: f32 = 246.;
 fn short(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -54,7 +57,7 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
     let t = &st.doc;
     let (a, b) = t.output.edit().monitor(false, false);
     let scale = ((w - 30.) / a as f32).min((h - 86.) / b as f32);
-    let view = if t.clips.is_empty() {
+    let mut view = if t.clips.is_empty() {
         col()
             .center()
             .gap(15.)
@@ -70,7 +73,11 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
         el().key("sequence-view")
             .size(a as f32 * scale, b as f32 * scale)
             .pixels_fit(&st.pixels, SurfaceFit::Fit)
-            .cursor(Cursor::Grab)
+            .cursor(if st.selecting {
+                Cursor::Pointer
+            } else {
+                Cursor::Grab
+            })
             .on_press(|s: &mut State| s.studio.toggle())
             .on_wheel(|s: &mut State, ev, tx| {
                 if !ev.cancelled {
@@ -85,8 +92,37 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
                 tx.instant();
                 true
             })
-            .on_drag(|s: &mut State, d: &mut Drag, _| {
+            .on_drag(|s: &mut State, d: &mut Drag, tx| {
                 let st = &mut s.studio;
+                if st.selecting || d.data == -2. {
+                    if !st.selecting || d.cancelled || d.escaped {
+                        st.cancel_selection();
+                        return;
+                    }
+                    let point = glam::Vec2::new(d.x / d.w, d.y / d.h);
+                    if d.phase == Phase::Down {
+                        if tx.button() != rune::PointerButton::Primary {
+                            return;
+                        }
+                        d.data = -2.;
+                        d.data_xy = point.to_array();
+                    }
+                    if d.data != -2. {
+                        return;
+                    }
+                    let bounds = rosmo::track::rect(glam::Vec2::from_array(d.data_xy), point);
+                    st.selection = Some(bounds);
+                    if d.phase == Phase::Up {
+                        if (bounds[2] - bounds[0]) * d.w < 6. || (bounds[3] - bounds[1]) * d.h < 6.
+                        {
+                            st.selection = None;
+                            st.message = "Drag a larger box around the subject".into();
+                        } else {
+                            s.track_shot(bounds);
+                        }
+                    }
+                    return;
+                }
                 if d.cancelled || d.escaped {
                     st.cancel_view();
                     return;
@@ -112,6 +148,37 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
     } else {
         label("Preparing sequence…", 14., 500., DIM)
     };
+    if let Some([l, top, r, bottom]) = st.selection {
+        let (vw, vh) = (a as f32 * scale, b as f32 * scale);
+        view = view.child(
+            el().absolute(vw * l, vh * top)
+                .size(vw * (r - l), vh * (bottom - top))
+                .border(2., c(BLUE))
+                .radius(4.)
+                .fill(c(BLUE).alpha(0.12)),
+        );
+    } else if st.ready
+        && !st.selecting
+        && s.show_box
+        && st.tab == 3
+        && let Some((i, f)) = t.locate(st.frame, st.index)
+        && let Some(track) = &t.clips[i].edit.tracking
+    {
+        let mut edit = (*t.clips[i].edit).clone();
+        t.output.apply(&mut edit);
+        if let Some([l, top, r, bottom]) = track.overlay(&edit, f)
+            && r > l
+            && bottom > top
+        {
+            let (vw, vh) = (a as f32 * scale, b as f32 * scale);
+            view = view.child(
+                el().absolute(vw * l, vh * top)
+                    .size(vw * (r - l), vh * (bottom - top))
+                    .border(2., c(BLUE))
+                    .radius(4.),
+            );
+        }
+    }
     col()
         .size(w, h)
         .fill(c(BG))
@@ -130,7 +197,14 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
         .child(col().size(w, h - 86.).center().child(view))
         .child(row().h(44.).px(16.).center_y().child(label(
             if st.message.is_empty() {
-                "Drag to reframe   ·   Scroll to zoom   ·   K for a key   ·   Space to play".into()
+                if t.locate(st.frame, st.index)
+                    .is_some_and(|(i, _)| t.clips[i].edit.tracking.is_some())
+                {
+                    "Drag the blue track ends to trim   ·   Camera for follow settings".into()
+                } else {
+                    "Drag to reframe   ·   Scroll to zoom   ·   K for a key   ·   Space to play"
+                        .into()
+                }
             } else {
                 abbreviated(&st.message, ((w - 32.) / 7.) as usize)
             },
@@ -276,31 +350,42 @@ pub fn inspector(s: &State, h: f32) -> El {
                     ))
                     .child(line());
                 if i + 1 < t.clips.len() {
-                    pane = pane
-                        .child(heading("Transition to next clip"))
-                        .child(segment(
-                            "join",
-                            ["Cut", "Fade", "Wipe", "Dip"],
-                            part.join.kind as u8,
-                            |s, k| {
-                                let st = &mut s.studio;
-                                let i = st.index;
-                                let Some(c) = st.doc.clips.get(i) else { return };
-                                let Some(next) = st.doc.clips.get(i + 1) else {
-                                    return;
-                                };
-                                let len = c.len_at(st.doc.fps).min(next.len_at(st.doc.fps));
-                                let frames = if c.join.frames > 0 {
-                                    c.join.frames
-                                } else {
-                                    ((st.doc.fps * 0.5).round() as usize).min(len / 3).max(1)
-                                };
-                                st.transition(
-                                    [Kind::Cut, Kind::Dissolve, Kind::Wipe, Kind::Dip][k as usize],
-                                    frames,
-                                );
-                            },
-                        ));
+                    pane = pane.child(heading("Transition to next clip"));
+                    let incoming = i.checked_sub(1).map_or(0, |prev| t.clips[prev].join.frames);
+                    let next = &t.clips[i + 1];
+                    let limit = (part.len_at(t.fps) - incoming)
+                        .min(next.len_at(t.fps) - next.join.frames)
+                        - 1;
+                    let default = ((t.fps * 0.5).round() as usize).min(limit / 3).max(1);
+                    let frames = if part.join.frames > 0 {
+                        part.join.frames
+                    } else {
+                        default
+                    };
+                    let mut grid = col().gap(4.);
+                    for choices in Kind::GRID {
+                        let mut r = row().gap(4.);
+                        for kind in choices {
+                            let on = kind == part.join.kind;
+                            r = r.child(
+                                base(&format!("join-{}", kind.label()), kind.label())
+                                    .w((TRACK - 12.) / 4.)
+                                    .fill(c(if on { MINT } else { FAINT }))
+                                    .hover(c(if on { 0xa2ffe6 } else { LINE }))
+                                    .child(label(
+                                        kind.label(),
+                                        11.,
+                                        550.,
+                                        if on { INK } else { LIGHT },
+                                    ))
+                                    .on_press(move |s: &mut State| {
+                                        s.studio.transition(kind, frames)
+                                    }),
+                            );
+                        }
+                        grid = grid.child(r);
+                    }
+                    pane = pane.child(grid);
                     if part.join.kind != Kind::Cut {
                         pane = pane.child(step(
                             "Overlap",
@@ -467,6 +552,29 @@ pub fn inspector(s: &State, h: f32) -> El {
             }
         }
         3 => {
+            if let Some((index, _)) = t.locate(st.frame, st.index)
+                && s.job.is_none()
+                && t.output.format != 3
+            {
+                let title = if st.selecting {
+                    "Cancel selection"
+                } else if t.clips[index].edit.tracking.is_some() {
+                    "Replace track"
+                } else {
+                    "Track subject"
+                };
+                let mut controls = row().gap(6.).child(btn("shot-track", title, move |s| {
+                    s.studio.arm_subject(index)
+                }));
+                if s.model.is_some() {
+                    controls = controls.child(btn(
+                        "shot-assist",
+                        if s.assisted { "AI on" } else { "AI off" },
+                        |s| s.assisted = !s.assisted,
+                    ));
+                }
+                pane = pane.child(controls);
+            }
             if let Some((index, frame, _)) = st.camera() {
                 let part = &t.clips[index];
                 let keys = part.visible_keys();
@@ -529,27 +637,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                 }
                 if keys.is_empty() && part.len_at(t.fps) > 1 {
                     pane = pane.child(line()).child(heading("Camera moves"));
-                    for pair in [
-                        [
-                            ("push", "Push in", CameraMove::PushIn),
-                            ("pull", "Pull out", CameraMove::PullOut),
-                        ],
-                        [
-                            ("left", "Pan left", CameraMove::PanLeft),
-                            ("right", "Pan right", CameraMove::PanRight),
-                        ],
-                    ] {
-                        let mut r = row().gap(6.);
-                        for (key, name, kind) in pair {
-                            r = r.child(
-                                btn(key, name, move |s| {
-                                    s.studio.change(Change::CameraMove { index, kind })
-                                })
-                                .w((TRACK - 6.) / 2.),
-                            );
-                        }
-                        pane = pane.child(r);
-                    }
+                    pane = pane.child(moves(Some(index)));
                 }
                 pane = pane.child(heading("Keyframe easing")).child(segment(
                     "camera-ease",
@@ -566,16 +654,134 @@ pub fn inspector(s: &State, h: f32) -> El {
                     },
                 ));
             } else if t.output.format != 3
-                && let Some((index, _)) = t.locate(st.frame, st.index)
+                && let Some((index, frame)) = t.locate(st.frame, st.index)
+                && let Some(track) = &t.clips[index].edit.tracking
             {
+                let cut = &t.clips[index];
+                let active = track.contains(frame);
+                let apply = move |s: &mut State, settings| {
+                    s.studio.change(Change::Follow { index, settings })
+                };
+                let (smooth, ease) = (track.smooth, track.ease_seconds);
+                let (first, limit) = (track.first, track.limit());
                 pane = pane
                     .child(heading("Subject tracking"))
                     .child(label(
-                        "Convert this shot to edit its camera path.",
+                        if track.estimated(frame) {
+                            "Estimated position"
+                        } else if active {
+                            "Following subject"
+                        } else {
+                            "Outside tracking range"
+                        },
                         12.,
-                        450.,
+                        550.,
+                        if active && !track.estimated(frame) {
+                            MINT
+                        } else {
+                            0xffbf75
+                        },
+                    ))
+                    .child(mono(
+                        cut.follow_range(t.fps).map_or_else(
+                            || "No overlap with this shot".into(),
+                            |range| {
+                                let first = t.spans()[index].start;
+                                format!(
+                                    "{}  –  {}",
+                                    timestamp(first + range.start, t.fps),
+                                    timestamp(first + range.end - 1, t.fps)
+                                )
+                            },
+                        ),
+                        11.,
                         DIM,
                     ))
+                    .child(follow_axes(track.mode, Some(index)))
+                    .child(
+                        row()
+                            .gap(6.)
+                            .child(btn("follow-from", "Start here", move |s| {
+                                apply(
+                                    s,
+                                    Follow {
+                                        start: Some(frame),
+                                        ..Default::default()
+                                    },
+                                )
+                            }))
+                            .child(btn("follow-until", "End here", move |s| {
+                                apply(
+                                    s,
+                                    Follow {
+                                        end: Some(frame + 1),
+                                        ..Default::default()
+                                    },
+                                )
+                            }))
+                            .child(tool(
+                                "follow-reset",
+                                "Restore tracking range",
+                                &RESET,
+                                move |s| {
+                                    apply(
+                                        s,
+                                        Follow {
+                                            start: Some(first),
+                                            end: Some(limit),
+                                            ..Default::default()
+                                        },
+                                    )
+                                },
+                            )),
+                    )
+                    .child(step("Smoothing", format!("{smooth:.0}%"), move |s, d| {
+                        apply(
+                            s,
+                            Follow {
+                                smooth: Some((smooth + d as f32 * 5.).clamp(0., 100.)),
+                                ..Default::default()
+                            },
+                        )
+                    }))
+                    .child(step("Ease", format!("{ease:.2} s"), move |s, d| {
+                        apply(
+                            s,
+                            Follow {
+                                ease_seconds: Some((ease + d as f32 * 0.1).clamp(0., 5.)),
+                                ..Default::default()
+                            },
+                        )
+                    }))
+                    .child(
+                        row()
+                            .gap(6.)
+                            .child(btn(
+                                "show-track-box",
+                                if s.show_box { "Hide box" } else { "Show box" },
+                                |s| s.show_box = !s.show_box,
+                            ))
+                            .child(btn("track-gap", "Next estimate", move |s| {
+                                let st = &mut s.studio;
+                                let Some(cut) = st.doc.clips.get(index) else {
+                                    return;
+                                };
+                                let Some(track) = &cut.edit.tracking else {
+                                    return;
+                                };
+                                let gaps = track.gaps(cut.start, cut.end);
+                                if let Some(&[source, _]) =
+                                    gaps.iter().find(|g| g[0] > frame).or(gaps.first())
+                                {
+                                    let f = st.doc.spans()[index].start
+                                        + cut.local_frame(source, st.doc.fps);
+                                    st.index = index;
+                                    st.seek(f);
+                                } else {
+                                    st.message = "No estimated spans inside this shot".into();
+                                }
+                            })),
+                    )
                     .child(btn("bake-track", "Convert track to keys", move |s| {
                         s.studio.change(Change::BakeTrack { index })
                     }))
@@ -643,7 +849,10 @@ pub fn inspector(s: &State, h: f32) -> El {
             "seq-tab",
             ["Clip", "Camera", "Music", "Output"],
             [0, 2, 3, 1][st.tab as usize],
-            |s, n| s.studio.tab = [0, 3, 1, 2][n as usize],
+            |s, n| {
+                s.studio.cancel_selection();
+                s.studio.tab = [0, 3, 1, 2][n as usize];
+            },
         )))
         .child(line())
         .child(pane)
@@ -659,7 +868,8 @@ fn drag(s: &mut State, d: &mut Drag) {
         return;
     }
     let to_frame = |x: f32| st.left + (x.clamp(0., d.w) / d.w * st.span() as f32) as usize;
-    let f = to_frame(d.x).min(st.doc.total() - 1);
+    let edge_frame = to_frame(d.x);
+    let f = edge_frame.min(st.doc.total() - 1);
     let span = st.span();
     let left = st.left;
     let at = |f: usize| (f as f32 - left as f32) / span as f32 * d.w;
@@ -677,7 +887,20 @@ fn drag(s: &mut State, d: &mut Drag) {
             st.tab = 3;
             let mut best = 9.;
             for (index, (part, p)) in st.doc.clips.iter().zip(&spans).enumerate() {
-                if part.edit.tracking.is_some() || p.end < left || p.start > left + span {
+                if p.end < left || p.start > left + span {
+                    continue;
+                }
+                if part.edit.tracking.is_some() {
+                    if let Some(range) = part.follow_range(st.doc.fps) {
+                        for (mode, edge) in [(8., range.start), (9., range.end)] {
+                            let distance = (d.x - at(p.start + edge)).abs();
+                            if distance < best {
+                                best = distance;
+                                st.index = index;
+                                d.data = mode;
+                            }
+                        }
+                    }
                     continue;
                 }
                 for &(key, _) in part.visible_keys() {
@@ -735,6 +958,45 @@ fn drag(s: &mut State, d: &mut Drag) {
     }
     let i = st.index;
     let c = &st.doc.clips[i];
+    if d.data == 8. || d.data == 9. {
+        let Some(track) = &c.edit.tracking else {
+            return;
+        };
+        let start = d.data == 8.;
+        let p = spans[i];
+        let edge = edge_frame.clamp(p.start, p.end);
+        let target = if start {
+            edge.min(p.end - 1)
+        } else {
+            edge.saturating_sub(1).max(p.start)
+        };
+        let source = c.source_frame(target - p.start, st.doc.fps);
+        let bound = if start {
+            source.clamp(track.first, track.end - 1)
+        } else {
+            (source + 1).clamp(track.start + 1, track.limit())
+        };
+        if d.phase == Phase::Move {
+            st.ghost = Some((
+                d.window[0],
+                format!("Track  {}", timestamp(target, st.doc.fps)),
+            ));
+        } else if d.phase == Phase::Up {
+            st.ghost = None;
+            if d.dx.abs() >= 3. {
+                st.change(Change::Follow {
+                    index: i,
+                    settings: Follow {
+                        start: start.then_some(bound),
+                        end: (!start).then_some(bound),
+                        ..Default::default()
+                    },
+                });
+            }
+            st.seek(target);
+        }
+        return;
+    }
     if d.data == 7. {
         let key = ((d.data_xy[0] as usize) << 16) | d.data_xy[1] as usize;
         let old = spans[i].start + c.local_frame(key, st.doc.fps);
@@ -988,11 +1250,7 @@ pub fn timeline(s: &State, w: f32) -> El {
             }
         }
         if cut.join.frames > 0 && y > 20. && y < width - 20. {
-            let title = match cut.join.kind {
-                Kind::Dissolve => "Fade",
-                Kind::Wipe => "Wipe",
-                _ => "Dip",
-            };
+            let title = cut.join.kind.label();
             bar = bar.child(
                 row()
                     .size(42., 19.)
@@ -1013,7 +1271,40 @@ pub fn timeline(s: &State, w: f32) -> El {
         );
         let mut count = 0;
         for (index, (part, p)) in t.clips.iter().zip(&spans).enumerate() {
-            if part.edit.tracking.is_some() || p.end < st.left || p.start > st.left + span {
+            if p.end < st.left || p.start > st.left + span {
+                continue;
+            }
+            if part.edit.tracking.is_some() {
+                count += 1;
+                if let Some(range) = part.follow_range(t.fps) {
+                    let l = at(p.start + range.start);
+                    let r = at(p.start + range.end);
+                    let x = l.max(0.);
+                    let len = r.min(width) - x;
+                    if len > 0. {
+                        bar = bar.child(
+                            el().size(len, 18.)
+                                .absolute(x, 82.)
+                                .radius(4.)
+                                .fill(c(0x254975)),
+                        );
+                        if len > 112. {
+                            bar = bar.child(
+                                label("Subject track", 11., 550., LIGHT).absolute(x + 10., 84.),
+                            );
+                        }
+                        for pos in [l, r - 4.] {
+                            if (0.0..=width - 4.).contains(&pos) {
+                                bar = bar.child(
+                                    el().size(4., 14.)
+                                        .absolute(pos, 84.)
+                                        .radius(2.)
+                                        .fill(c(BLUE)),
+                                );
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let mut last = -10.;

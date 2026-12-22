@@ -666,3 +666,119 @@ fn undo_is_revisioned_bounded_and_checks_snapshot_integrity() -> anyhow::Result<
     assert!(t.save_action(root, Action::Redo).is_err());
     Ok(())
 }
+
+#[test]
+fn camera_move_catalog_is_editable_and_crosses_longitude() {
+    for (_, kind) in CameraMove::GRID.into_iter().flatten() {
+        let mut t = Timeline::default();
+        let mut c = segment(30., 200);
+        c.start = 30;
+        c.end = 151;
+        std::sync::Arc::make_mut(&mut c.edit).camera = [179., -30., 5., 110.];
+        t.insert(0, c).unwrap();
+        let op = json!({"op":"camera_move","index":0,"kind":kind});
+        t.change(serde_json::from_value(op.clone()).unwrap())
+            .unwrap();
+        let e = &t.clips[0].edit;
+        assert_eq!(e.keys.first().unwrap().0, 30);
+        assert_eq!(e.keys.last().unwrap().0, 150);
+        let (a, m, b) = (e.at(30), e.at(90), e.at(150));
+        let yaw: f32 = (30..150)
+            .map(|i| rosmo::edit::wrap(e.at(i + 1)[0] - e.at(i)[0]))
+            .sum();
+        match kind {
+            CameraMove::OrbitCw => assert!((yaw - 360.).abs() < 0.01),
+            CameraMove::OrbitCcw => assert!((yaw + 360.).abs() < 0.01),
+            CameraMove::SkyFlipCw | CameraMove::SkyFlipCcw => {
+                assert!((m[1] - 90.).abs() < 0.001);
+                assert!((yaw.abs() - 180.).abs() < 0.01);
+                assert_eq!(b[2] - a[2], yaw.signum() * 360.);
+            }
+            CameraMove::TiltUp => assert_eq!([a[1], b[1]], [-90., 0.]),
+            CameraMove::TiltDown => assert_eq!([a[1], b[1]], [0., -90.]),
+            CameraMove::RollCw => assert_eq!(b[2] - a[2], 360.),
+            CameraMove::RollCcw => assert_eq!(b[2] - a[2], -360.),
+            CameraMove::PanRight | CameraMove::PanLeft => assert!((yaw.abs() - 60.).abs() < 0.01),
+            CameraMove::PushIn => assert!(a[3] > b[3]),
+            CameraMove::PullOut => assert!(a[3] < b[3]),
+        }
+        assert!(t.change(serde_json::from_value(op).unwrap()).is_err());
+    }
+}
+#[test]
+fn follow_trim_and_axes_are_isolated_in_retimed_shots() {
+    use rosmo::track::{FollowMode, Track};
+    let mut t = Timeline::default();
+    let mut c = segment(30., 100);
+    c.start = 20;
+    c.end = 80;
+    let mut samples = vec![[35., 26., 1., 1.]; 100];
+    for i in [22, 31, 32, 44, 69] {
+        samples[i][3] = 0.;
+    }
+    let e = std::sync::Arc::make_mut(&mut c.edit);
+    e.camera = [3., 7., 0., 92.];
+    e.tracking = Some(Track::world(0, samples, 30.));
+    let original = c.edit.clone();
+    t.insert(0, c).unwrap();
+    let set = |settings: Value| {
+        serde_json::from_value(json!({"op":"follow","index":0,"settings":settings})).unwrap()
+    };
+    t.change(set(
+        json!({"mode":"pan","start":30,"end":67,"ease_seconds":0.0,"smooth":0}),
+    ))
+    .unwrap();
+    let e = &t.clips[0].edit;
+    let track = e.tracking.as_ref().unwrap();
+    assert_eq!(track.gaps(20, 80), [[31, 33], [44, 45]]);
+    assert_eq!(track.gaps(32, 44), [[32, 33]]);
+    assert_eq!(track.mode, FollowMode::Pan);
+    assert_eq!(original.tracking.as_ref().unwrap().mode, FollowMode::Both);
+    assert_eq!(e.at(29), e.camera);
+    assert_eq!(e.at(30), [35., 7., 0., 92.]);
+    assert_eq!(e.at(67), e.camera);
+    assert!(t.change(set(json!({"mode":"both","end":30}))).is_err());
+    assert!(t.change(set(json!({"ease_seconds":6}))).is_err());
+    assert_eq!(t.clips[0].edit.at(30)[1], 7.);
+    t.change(set(json!({"mode":"tilt"}))).unwrap();
+    assert_eq!(t.clips[0].edit.at(30), [3., 26., 0., 92.]);
+    for speed in [0.25, 1., 1.5, 3., 8.] {
+        let c = &mut t.clips[0];
+        c.speed = speed;
+        let range = c.follow_range(24.).unwrap();
+        for i in 0..c.len_at(24.) {
+            assert_eq!(
+                range.contains(&i),
+                c.edit.tracking_at(c.source_frame(i, 24.))
+            );
+        }
+    }
+}
+
+#[test]
+fn tracking_seeds_match_output_and_reject_blends() {
+    let mut t = Timeline::default();
+    let mut a = segment(30., 180);
+    a.start = 30;
+    a.speed = 2.;
+    let mut b = segment(60., 180);
+    b.start = 20;
+    t.insert(0, a).unwrap();
+    t.insert(1, b).unwrap();
+    t.change(Change::Transition {
+        index: 0,
+        kind: Kind::Iris,
+        frames: 10,
+    })
+    .unwrap();
+    for (i, span) in t.spans().into_iter().enumerate() {
+        for frame in span.start..span.end {
+            let source = t.clips[i].source_frame(frame - span.start, t.fps);
+            let solo = t.locate(frame, 0) == t.locate(frame, 1);
+            assert_eq!(t.track_seed(i, frame).ok(), solo.then_some(source));
+        }
+    }
+    t.output.format = 3;
+    assert!(t.track_seed(0, 0).is_err());
+    assert!(t.track_seed(2, 0).is_err());
+}
