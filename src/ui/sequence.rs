@@ -158,6 +158,53 @@ pub fn inspector(s: &State, h: f32) -> El {
     let st = &s.studio;
     let t = &st.doc;
     let i = st.index;
+    if let Some((rev, log)) = &st.history {
+        let mut list = col()
+            .key(format!("revisions-{rev}"))
+            .scroll(ScrollSpec::default())
+            .w(RIGHT)
+            .h(h - 64.)
+            .px(PAD)
+            .py(10.)
+            .gap(12.);
+        for (title, entries, redo) in [("Undo", &log.undo, false), ("Redo", &log.redo, true)] {
+            list = list.child(heading(&format!("{title}   ·   {}", entries.len())));
+            if let Some(last) = entries.last() {
+                list = list.child(btn(
+                    &format!("history-{title}"),
+                    &format!("{title}  {}", abbreviated(&last.action, 21)),
+                    move |s| s.studio.restore(redo),
+                ));
+                for e in entries.iter().rev().skip(1) {
+                    list = list.child(
+                        row()
+                            .w_full()
+                            .gap(10.)
+                            .center_y()
+                            .child(mono(format!("r{}", e.revision), 12., DIM))
+                            .child(label(abbreviated(&e.action, 25), 13., 500., LIGHT)),
+                    );
+                }
+            } else {
+                list = list.child(label("No changes", 13., 450., DIM));
+            }
+        }
+        return col()
+            .size(RIGHT, h)
+            .fill(c(PANEL))
+            .child(
+                row()
+                    .w_full()
+                    .px(PAD)
+                    .h(63.)
+                    .center_y()
+                    .child(label(format!("History   ·   r{rev}"), 15., 600., MINT))
+                    .child(spacer())
+                    .child(btn("history-close", "Done", |s| s.studio.history = None)),
+            )
+            .child(line())
+            .child(list);
+    }
     let mut pane = col()
         .key(format!("seq-tools{}", st.tab))
         .scroll(ScrollSpec::default())
@@ -268,6 +315,71 @@ pub fn inspector(s: &State, h: f32) -> El {
                 } else {
                     pane = pane.child(label("Add another clip for a transition.", 12., 450., DIM));
                 }
+                pane = pane.child(heading("Shot color"));
+                if i > 0 {
+                    pane = pane.child(btn("match-color", "Copy color from previous", move |s| {
+                        s.studio.change(Change::CopyColor {
+                            index: i,
+                            from: i - 1,
+                        })
+                    }));
+                }
+                for (j, name) in [
+                    "Exposure EV",
+                    "Contrast",
+                    "Saturation",
+                    "Warmth",
+                    "Tint",
+                    "Shadows",
+                    "Highlights",
+                    "LUT %",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if j == 7 && part.edit.lut.is_none() {
+                        continue;
+                    }
+                    let value = part
+                        .edit
+                        .grade
+                        .get(j)
+                        .copied()
+                        .unwrap_or(part.edit.lut_strength);
+                    pane = pane.child(step(name, format!("{value:+.1}"), move |s, d| {
+                        let Some(shot) = s.studio.doc.clips.get(i) else {
+                            return;
+                        };
+                        let current = shot
+                            .edit
+                            .grade
+                            .get(j)
+                            .copied()
+                            .unwrap_or(shot.edit.lut_strength);
+                        let (lo, hi, unit) = match j {
+                            0 => (-3., 3., 0.1),
+                            7 => (0., 100., 5.),
+                            _ => (-100., 100., 2.),
+                        };
+                        let v = ((current + unit * d as f32) * 10.).round() / 10.;
+                        let v = v.clamp(lo, hi);
+                        if current == v {
+                            return;
+                        }
+                        let field = |n| (j == n).then_some(v);
+                        s.studio.change(Change::Grade {
+                            index: i,
+                            exposure: field(0),
+                            contrast: field(1),
+                            saturation: field(2),
+                            warmth: field(3),
+                            tint: field(4),
+                            shadows: field(5),
+                            highlights: field(6),
+                            strength: field(7),
+                        })
+                    }));
+                }
                 pane = pane
                     .child(heading("Keyframe easing"))
                     .child(segment(
@@ -295,9 +407,13 @@ pub fn inspector(s: &State, h: f32) -> El {
                             })
                         },
                     ));
-                pane = pane.child(btn("remove-part", "Remove from timeline", move |s| {
-                    s.studio.change(Change::Remove { index: i })
-                }));
+                pane = pane
+                    .child(btn("duplicate-part", "Duplicate shot", move |s| {
+                        s.studio.change(Change::Duplicate { index: i })
+                    }))
+                    .child(btn("remove-part", "Remove from timeline", move |s| {
+                        s.studio.change(Change::Remove { index: i })
+                    }));
             } else {
                 pane = pane.child(heading("No clips yet")).child(label(
                     "Select a video in Media to begin.",

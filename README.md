@@ -1,6 +1,22 @@
-# rosmo 0.12
+# rosmo 0.13
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
+
+## Find a tool
+
+Choose **Help → Rosmo Guide** or **Help → Keyboard Shortcuts** in the macOS menu bar. Use **Guide** on the toolbar, F1 or Command + / on Mac and Ctrl + / on Linux. Search chapter names and text, select a result and scroll the article. Escape returns to your edit. The built-in chapters include the editor manual and the headless workflow. Use `rosmo agent guide` in a terminal to list them.
+
+## Match color between shots
+
+In Sequence, select the destination shot and open **Clip → Shot color**. Use **Copy color from previous** or Command + G on Mac and Ctrl + G on Linux. This copies color management, LUT reference and strength, grade and tone. The camera, tracking, speed, trim and sound stay independent. Check that both recordings use the same input profile. Adjust exposure in tenths of a stop, the six remaining controls in steps of two and LUT strength in steps of five percent. Play the join to check both sides.
+
+Use Command or Ctrl + D to duplicate a shot. The new copy follows the original and keeps its outgoing transition. Move, reframe or grade the copy separately. Up and Down navigate shots. Press S at the playhead to split. Press Delete to remove the selected shot from the sequence.
+
+## History and recovery
+
+In Sequence, open **History** or press Command or Ctrl + Shift + H. The top action in each stack is the next change. Select Undo or Redo, or use Command or Ctrl + Z with Shift for Redo. Done or Escape closes the panel. Use Reload after an agent edits the timeline. Editing after Undo clears the redo branch.
+
+The sequence and each agent project file have independent local history beside their documents. Save the hidden history directories with the project to retain up to 50 changes within 256 MiB per document. Snapshots contain edits and references. Keep the original files, songs and LUTs available. Changes from before this upgrade appear as the starting state when you first edit. The single-clip editor has its own session undo and autosave. Save a .rosmo copy for a separate agent workflow.
 
 ## Stitch and stabilize a ride
 
@@ -44,6 +60,8 @@ Run `rosmo agent schema` for the headless JSON interface. See the [agent guide](
 
 ## Run
 
+Choose the installation chapter for your platform. Open a folder from Projects or pass its path on the command line. Press F1 for this offline guide, or choose Help → Rosmo Guide on macOS.
+
 ### Omarchy and Arch Linux on x86-64
 
 The archive contains the executable, a desktop entry, an icon and an optional user-local installer. Extract it, open the directory and run the following.
@@ -57,7 +75,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.12.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.13.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

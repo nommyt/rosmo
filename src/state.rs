@@ -105,6 +105,7 @@ fn worker(rx: Receiver<Request>, tx: Sender<Event>) {
 }
 
 pub struct State {
+    pub guide: Option<crate::ui::guide::Guide>,
     pub studio: studio::Studio,
     pub project: Option<PathBuf>,
     pub projects: bool,
@@ -214,10 +215,7 @@ fn save(root: Option<&Path>, path: &Path, e: &Edit) -> Result<()> {
     };
     let dir = dest.parent().unwrap();
     fs::create_dir_all(dir)?;
-    let tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&tmp, e)?;
-    tmp.persist(dest)?;
-    Ok(())
+    rosmo::project::write(&dest, e, true)
 }
 
 impl Drop for State {
@@ -258,6 +256,7 @@ impl State {
             project: None,
             projects: true,
             recent: library::recent(),
+            guide: None,
             project_name: rune::TextEdit::new(""),
             project_parent: None,
             project_error: String::new(),
@@ -1394,6 +1393,18 @@ impl State {
         });
     }
     pub fn key(&mut self, k: &KeyEvent, _: &mut Tx) -> bool {
+        use rosmo::sequence::Change;
+        if k.key == Key::Function(1) || k.is_command('/') {
+            crate::ui::guide::open(self, 0);
+            return true;
+        }
+        if self.guide.is_some() {
+            if k.key == Key::Escape {
+                self.guide = None;
+                return true;
+            }
+            return false;
+        }
         if self.projects {
             if k.key == Key::Escape && self.project.is_some() {
                 self.projects = false;
@@ -1401,44 +1412,157 @@ impl State {
             }
             return false;
         }
-        if self.studio.active {
-            match &k.key {
-                _ if k.is_command('z') => self.studio.restore(k.mods.shift),
-                Key::Text(t) if t == " " => self.studio.toggle(),
-                Key::Text(t) if t == "s" && !k.mods.cmd => self.studio.split(),
-                Key::Text(t) if t == "k" && !k.mods.cmd => self.studio.camera_key(false),
-                Key::Text(t) if t == "[" && !k.mods.cmd => self.studio.jump_key(false),
-                Key::Text(t) if t == "]" && !k.mods.cmd => self.studio.jump_key(true),
-                Key::Text(t) if t == "m" => self.studio.mute(),
-                Key::Escape => self.workspace(false),
+        let multi = self.studio.active;
+        if !multi && self.clip.is_none() {
+            return false;
+        }
+        if k.is_command('z') {
+            if multi {
+                self.studio.restore(k.mods.shift)
+            } else {
+                self.restore(k.mods.shift)
+            }
+            return true;
+        }
+        if multi && k.is_command('h') && k.mods.shift {
+            self.studio.toggle_history();
+            return true;
+        }
+        if multi && k.key == Key::Escape && self.studio.history.take().is_some() {
+            return true;
+        }
+        if k.is_command('g') && multi && self.studio.index > 0 {
+            let index = self.studio.index;
+            self.studio.change(Change::CopyColor {
+                index,
+                from: index - 1,
+            });
+            return true;
+        }
+        if k.is_command('d') && multi && !self.studio.doc.clips.is_empty() {
+            self.studio.change(Change::Duplicate {
+                index: self.studio.index,
+            });
+            return true;
+        }
+        if let Some(i) = ['1', '2', '3', '4']
+            .iter()
+            .position(|&n| k.is_command(n))
+            .or_else(|| k.is_command('e').then_some(3))
+        {
+            if multi {
+                self.studio.history = None;
+                self.studio.tab = [0, 3, 1, 2][i]
+            } else {
+                self.tab = [0, 1, 3, 2][i]
+            }
+            return true;
+        }
+        if k.mods.cmd || k.mods.alt || k.mods.ctrl || k.mods.logo {
+            return false;
+        }
+        if matches!(k.key, Key::Left | Key::Right | Key::Home | Key::End) {
+            let (frame, start, end, fps) = if multi {
+                (
+                    self.studio.frame,
+                    0,
+                    self.studio.doc.total(),
+                    self.studio.doc.fps,
+                )
+            } else {
+                (
+                    self.frame,
+                    self.edit.start,
+                    self.edit.end,
+                    self.fps() as f64,
+                )
+            };
+            let n = if k.mods.shift {
+                fps.round().max(1.) as usize
+            } else {
+                1
+            };
+            let f = match k.key {
+                Key::Home => start,
+                Key::End => end.saturating_sub(1),
+                Key::Left => frame.saturating_sub(n),
+                _ => frame.saturating_add(n),
+            };
+            if multi {
+                self.studio.seek(f)
+            } else {
+                self.seek(f)
+            }
+            return true;
+        }
+        let text = if let Key::Text(t) = &k.key {
+            t.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        if matches!(text.as_str(), "=" | "+" | "-" | "0") {
+            let more = matches!(text.as_str(), "=" | "+");
+            if multi {
+                if text == "0" {
+                    self.studio.zoom = 1;
+                }
+                self.studio.scale(more);
+            } else {
+                if text == "0" {
+                    self.zoom = 1;
+                }
+                self.scale_time(more);
+            }
+            return true;
+        }
+        if multi {
+            let st = &mut self.studio;
+            match (&k.key, text.as_str()) {
+                (Key::Escape, _) => self.workspace(false),
+                (Key::Up | Key::Down, _) => st.jump_shot(k.key == Key::Down),
+                (Key::Delete | Key::Backspace, _) if !st.doc.clips.is_empty() => {
+                    st.change(Change::Remove { index: st.index })
+                }
+                (_, " ") => st.toggle(),
+                (_, "s") => st.split(),
+                (_, "m") => st.mute(),
+                (_, "k" | "f") => st.camera_key(text == "f"),
+                (_, "[" | "]") => st.jump_key(text == "]"),
                 _ => return false,
             }
             return true;
         }
-        if self.clip.is_none() {
-            return false;
-        }
-        match &k.key {
-            _ if k.is_command('z') => self.restore(k.mods.shift),
-            Key::Text(_) if k.mods.cmd => return false,
-            Key::Text(t) if t == " " => self.toggle(),
-            Key::Text(t) if t == "k" => self.keyframe(),
-            Key::Text(t) if t == "i" => self.trim(true),
-            Key::Text(t) if t == "o" => self.trim(false),
-            Key::Text(t) if t == "m" => self.mute(),
-            Key::Text(t) if t == "b" => {
+        match (&k.key, text.as_str()) {
+            (_, " ") => self.toggle(),
+            (_, "k") => self.keyframe(),
+            (_, "i" | "o") => self.trim(text == "i"),
+            (_, "m") => self.mute(),
+            (_, "b") => {
                 self.before = !self.before;
-                self.refresh()
+                self.refresh();
             }
-            Key::Escape => {
+            (_, "t") => self.arm(),
+            (_, "f") => self.fix_view(),
+            (_, "[" | "]") => {
+                let keys = &self.edit.keys;
+                let next = if text == "]" {
+                    keys.get(keys.partition_point(|k| k.0 <= self.frame))
+                } else {
+                    keys.partition_point(|k| k.0 < self.frame)
+                        .checked_sub(1)
+                        .map(|i| &keys[i])
+                };
+                if let Some((f, _)) = next {
+                    self.seek(*f);
+                }
+            }
+            (Key::Escape, _) => {
                 self.menu = None;
                 self.armed = false;
                 self.selection = None;
                 self.live = None;
                 self.refresh()
             }
-            Key::Left => self.seek(self.frame.saturating_sub(1)),
-            Key::Right => self.seek(self.frame + 1),
             _ => return false,
         }
         true

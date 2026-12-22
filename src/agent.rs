@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rosmo::{
     edit::Edit,
     extensions,
+    history::{self, Action},
     library::{self, Folder},
     media,
     project::{self, Project},
@@ -21,6 +22,9 @@ use std::{
 fn schema() -> Value {
     json!({
         "api":1,"prefix":"rosmo agent","commands":[
+            "review PROJECT OUTPUT.png [COUNT|at=FRAME,...]","verify PROJECT RENDER.mp4 [--decode]","query PROJECT JSON_POINTER ...",
+            "timeline DIRECTORY review OUTPUT.png [COUNT|cuts|at=FRAME,...]","timeline DIRECTORY verify RENDER.mp4 [--decode]","timeline DIRECTORY query JSON_POINTER ...",
+            "guide [TOPIC]","diff PROJECT [redo]","timeline DIRECTORY diff [redo]","history PROJECT","undo PROJECT REVISION","redo PROJECT REVISION","timeline DIRECTORY history","timeline DIRECTORY undo REVISION","timeline DIRECTORY redo REVISION",
             "new NAME","folder DIRECTORY [VIDEO ...]","recent","cut DIRECTORY VIDEO PROJECT.rosmo","apply-cut DIRECTORY PROJECT.rosmo",
             "init INPUT.OSV PROJECT","inspect PROJECT","summary PROJECT [FRAME]","validate PROJECT","edit PROJECT PATCH.json|-",
             "seams PROJECT [START_FRAME] [COUNT]",
@@ -32,7 +36,7 @@ fn schema() -> Value {
             "status JOB_DIRECTORY","cancel JOB_DIRECTORY",
             "timeline DIRECTORY [show|inspect]","timeline DIRECTORY camera OUTPUT_FRAME [INDEX]","timeline DIRECTORY edit PATCH.json|-","timeline DIRECTORY still FRAME OUTPUT.png","timeline DIRECTORY export [OUTPUT.mp4] [--background JOB_DIRECTORY]"
         ],
-        "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","remove index","transition index kind frames","speed index speed (0.25 to 8)","bake_track index","camera_move index kind (push_in, pull_out, pan_left, pan_right)","keyframe index frame [camera,radius]","move_keyframe index frame to","remove_keyframe index frame","motion index [easing,blur]","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":["cut","dissolve","wipe","dip"],"units":"Zero-based. Trim, split, camera keys and correction radii use source frames. Camera angles use the output lens. Transition after index uses output frames. Music times in seconds, volume in percent."},
+        "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","duplicate index","grade index [exposure,contrast,saturation,warmth,tint,shadows,highlights,strength]","copy_color index from","remove index","transition index kind frames","speed index speed (0.25 to 8)","bake_track index","camera_move index kind (push_in, pull_out, pan_left, pan_right)","keyframe index frame [camera,radius]","move_keyframe index frame to","remove_keyframe index frame","motion index [easing,blur]","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":["cut","dissolve","wipe","dip"],"units":"Zero-based. Trim, split, camera keys and correction radii use source frames. Camera angles use the output lens. Transition after index uses output frames. Music times in seconds, volume in percent."},
         "patch_example":{"revision":0,"preset":"reels","set":{"start":0,"end":60,"color":{"profile":1,"mix":65},"hardware":true},"keyframe":{"frame":0,"camera":[0,0,0,48]}},
         "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama","pov","smooth-pov"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt] on active track","set":"partial edit object, arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
         "edit":Edit::new(120),"units":{"start":"inclusive frame","end":"exclusive frame","camera":["yaw degrees","pitch degrees","roll degrees","horizontal field of view degrees"],"track":"normalized XY corners in the uncropped monitor","audio":"seconds","file_paths":"resolved from current working directory"},
@@ -43,7 +47,11 @@ fn schema() -> Value {
 fn summary(p: &Project) -> Value {
     json!({"revision":p.revision,"frames":p.frames,"trim":[p.edit.start,p.edit.end],"dimensions":p.edit.dimensions(false),"source":p.source})
 }
-fn mutate(path: &Path, op: impl FnOnce(&mut Project) -> Result<()>) -> Result<Value> {
+fn mutate(
+    path: &Path,
+    action: Action,
+    op: impl FnOnce(&mut Project) -> Result<()>,
+) -> Result<Value> {
     let mut p = Project::open(path)?;
     op(&mut p)?;
     p.edit.validate(p.frames)?;
@@ -60,8 +68,7 @@ fn mutate(path: &Path, op: impl FnOnce(&mut Project) -> Result<()>) -> Result<Va
         latest.revision == p.revision && latest.source == p.source,
         "Concurrent edit. Inspect and retry"
     );
-    p.revision = p.revision.checked_add(1).context("Revision overflow")?;
-    project::write(path, &p, true)?;
+    history::commit(path, &mut p, None, action)?;
     Ok(summary(&p))
 }
 fn render(p: &Project, output: &Path, job: Option<&Path>) -> Result<Value> {
@@ -183,10 +190,72 @@ fn queue(
     }
     Ok(state)
 }
+fn query(doc: impl serde::Serialize, paths: &[String]) -> Result<Value> {
+    ensure!((1..=24).contains(&paths.len()), "Choose 1–24 JSON pointers");
+    let doc = serde_json::to_value(doc)?;
+    let mut values = json!({});
+    for p in paths {
+        ensure!(p.starts_with('/'), "Use a JSON pointer starting with /");
+        let v = doc
+            .pointer(p)
+            .with_context(|| format!("Missing field {p}"))?;
+        values[p] = v.clone();
+    }
+    ensure!(
+        serde_json::to_vec(&values)?.len() <= 16384,
+        "Narrow the requested fields or use inspect"
+    );
+    Ok(json!({"revision":doc["revision"],"values":values}))
+}
 pub fn run(a: &[String]) -> Result<Value> {
     let p = |i: usize| Path::new(&a[i]);
     match (a.first().map(String::as_str), a.len()) {
         (None, _) | (Some("schema" | "--help"), 1) => Ok(schema()),
+        (Some("guide"), 1 | 2) => rosmo::guide::read(a.get(1).map(String::as_str)),
+        (Some("diff"), 2 | 3) => {
+            ensure!(
+                a.len() == 2 || a[2] == "redo",
+                "Expected diff PROJECT [redo]"
+            );
+            history::diff(p(1), Project::open(p(1))?.revision, a.len() == 3)
+        }
+        (Some("history"), 2) => {
+            let doc = Project::open(p(1))?;
+            Ok(history::inspect(p(1), doc.revision)?.summary(doc.revision))
+        }
+        (Some("undo" | "redo"), 3) => mutate(
+            p(1),
+            if a[0] == "undo" {
+                Action::Undo
+            } else {
+                Action::Redo
+            },
+            |doc| {
+                ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
+                Ok(())
+            },
+        ),
+        (Some("query"), 3..) => query(Project::open(p(1))?, &a[2..]),
+        (Some("review" | "verify"), 3 | 4) => {
+            let doc = Project::open(p(1))?;
+            let clip = doc.clip()?;
+            let start = doc.edit.start;
+            let s = &doc.edit.sound;
+            let audio = (clip.has_audio && doc.edit.audio && s.original > 0.)
+                || (s.track.is_some()
+                    && s.volume > 0.
+                    && (s.start as f64) < doc.edit.end as f64 / clip.fps
+                    && ((s.start + s.duration) as f64) > start as f64 / clip.fps);
+            let mut t = Timeline::default();
+            t.insert(0, segment(&clip, doc.edit))?;
+            t.revision = doc.revision;
+            if a[0] == "review" {
+                rosmo::review::sheet(&t, p(2), a.get(3).map_or("6", String::as_str), start)
+            } else {
+                ensure!(a.len() == 3 || a[3] == "--decode", "Expected --decode");
+                rosmo::review::verify(&t, p(2), audio, a.len() == 4)
+            }
+        }
         (Some("timeline"), 2..) => timeline(p(1), &a[2..]),
         (Some("_sequence"), 3) => {
             let t: Timeline = project::read(&p(1).join("project.json"))?;
@@ -317,15 +386,36 @@ pub fn run(a: &[String]) -> Result<Value> {
             }
             Ok(summary(&doc))
         }
-        (Some("edit"), 3) => mutate(p(1), |doc| {
-            let patch = if a[2] == "-" {
+        (Some("edit"), 3) => {
+            let patch: project::Patch = if a[2] == "-" {
                 serde_json::from_reader(std::io::stdin().take(8_000_000))?
             } else {
                 project::read(p(2))?
             };
-            let c = doc.clip()?;
-            doc.apply(&c, patch)
-        }),
+            let label = patch.note.clone().unwrap_or_else(|| {
+                let mut keys = vec![];
+                if patch.look.is_some() {
+                    keys.push("look");
+                }
+                if patch.preset.is_some() {
+                    keys.push("preset");
+                }
+                if patch.track_file.is_some() || patch.follow.is_some() {
+                    keys.push("tracking");
+                }
+                if patch.keyframe.is_some() {
+                    keys.push("keyframe");
+                }
+                if let Some(Value::Object(m)) = &patch.set {
+                    keys.extend(m.keys().map(String::as_str));
+                }
+                format!("Edit {}", keys.join(", "))
+            });
+            mutate(p(1), Action::Edit(&label), |doc| {
+                let c = doc.clip()?;
+                doc.apply(&c, patch)
+            })
+        }
         (Some("save-view"), 4) => {
             let doc = Project::open(p(1))?;
             let frame = a[2].parse()?;
@@ -333,7 +423,7 @@ pub fn run(a: &[String]) -> Result<Value> {
             preset.save(p(3))?;
             Ok(json!({"view":p(3),"frame":frame,"revision":doc.revision}))
         }
-        (Some("load-view"), 4 | 5) => mutate(p(1), |doc| {
+        (Some("load-view"), 4 | 5) => mutate(p(1), Action::Edit(&a[0]), |doc| {
             ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
             let path_mode = match a.get(4).map(String::as_str) {
                 None | Some("angle") => false,
@@ -343,7 +433,7 @@ pub fn run(a: &[String]) -> Result<Value> {
             doc.edit = rosmo::view::View::load(p(3), doc.clip()?.as_ref(), &doc.edit, path_mode)?;
             Ok(())
         }),
-        (Some("fix-view"), 9) => mutate(p(1), |doc| {
+        (Some("fix-view"), 9) => mutate(p(1), Action::Edit(&a[0]), |doc| {
             ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
             doc.edit = rosmo::view::correction(
                 &doc.edit,
@@ -354,7 +444,7 @@ pub fn run(a: &[String]) -> Result<Value> {
             )?;
             Ok(())
         }),
-        (Some("board"), 3 | 4) => mutate(p(1), |doc| {
+        (Some("board"), 3 | 4) => mutate(p(1), Action::Edit(&a[0]), |doc| {
             ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
             let target = a
                 .get(3)
@@ -364,7 +454,7 @@ pub fn run(a: &[String]) -> Result<Value> {
             doc.edit = rosmo::pov::board(doc.clip()?.as_ref(), &doc.edit, target, |_| true)?;
             Ok(())
         }),
-        (Some("track"), 8 | 9) => mutate(p(1), |doc| {
+        (Some("track"), 8 | 9) => mutate(p(1), Action::Edit(&a[0]), |doc| {
             ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
             let c = doc.clip()?;
             let seed = a[3].parse::<usize>()?;
@@ -434,6 +524,7 @@ pub fn run(a: &[String]) -> Result<Value> {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
+    note: Option<String>,
     revision: u64,
     ops: Vec<Value>,
 }
@@ -471,6 +562,39 @@ fn timeline(root: &Path, args: &[String]) -> Result<Value> {
     let parts: Vec<_> = args.iter().map(String::as_str).collect();
     match parts.as_slice() {
         [] | ["show"] => {}
+        ["query", ..] => return query(&t, &args[1..]),
+        ["review", path] | ["review", path, _] => {
+            return rosmo::review::sheet(
+                &t,
+                Path::new(path),
+                parts.get(2).copied().unwrap_or("6"),
+                0,
+            );
+        }
+        ["verify", path] | ["verify", path, "--decode"] => {
+            let audio = t.clips.iter().any(|c| c.volume > 0.)
+                || t.music
+                    .as_ref()
+                    .is_some_and(|m| m.volume > 0. && m.start < t.total() as f64 / t.fps);
+            return rosmo::review::verify(&t, Path::new(path), audio, parts.len() == 3);
+        }
+        ["diff"] | ["diff", "redo"] => {
+            return history::diff(&Timeline::path(&root), t.revision, parts.len() == 2);
+        }
+        ["history"] => {
+            return Ok(history::inspect(&Timeline::path(&root), t.revision)?.summary(t.revision));
+        }
+        ["undo" | "redo", rev] => {
+            ensure!(rev.parse::<u64>()? == t.revision, "Revision mismatch");
+            t.save_action(
+                &root,
+                if parts[0] == "undo" {
+                    Action::Undo
+                } else {
+                    Action::Redo
+                },
+            )?;
+        }
         ["inspect"] => return Ok(serde_json::to_value(t)?),
         ["camera", frame] | ["camera", frame, _] => {
             let output_frame = frame.parse()?;
@@ -504,6 +628,13 @@ fn timeline(root: &Path, args: &[String]) -> Result<Value> {
             ensure!(t.revision == batch.revision, "Timeline revision mismatch");
             ensure!(!batch.ops.is_empty(), "No timeline operations");
             let folder = Folder::open(&root, &[])?;
+            let label = batch
+                .ops
+                .iter()
+                .filter_map(|o| o["op"].as_str())
+                .take(6)
+                .collect::<Vec<_>>()
+                .join(" + ");
             for mut op in batch.ops {
                 if op["op"] == "add" {
                     op.as_object_mut().unwrap().remove("op");
@@ -538,7 +669,7 @@ fn timeline(root: &Path, args: &[String]) -> Result<Value> {
                     t.change(change)?;
                 }
             }
-            t.save(&root)?;
+            t.save_action(&root, Action::Edit(batch.note.as_deref().unwrap_or(&label)))?;
         }
         ["still", frame, out] => {
             t.still(frame.parse()?, Path::new(out))?;

@@ -184,12 +184,26 @@ fn main() -> Result<()> {
             },
         );
     }
-    rune::run(AppSpec {
+    rune::App::new(AppSpec {
         min_size: Some((1050., 705.)),
         poll: Some(State::poll),
         on_key: Some(State::key),
         ..AppSpec::new("rosmo", (1440., 900.), State::init, ui::view)
-    });
+    })
+    .menu_item(
+        rune::MenuItem::new("Rosmo Guide", |s: &mut State, _| ui::guide::open(s, 0))
+            .id("rosmo-guide")
+            .menu("Help")
+            .key_equivalent("mod+/".parse().expect("valid guide shortcut")),
+    )
+    .menu_item(
+        rune::MenuItem::new("Keyboard Shortcuts", |s: &mut State, _| {
+            ui::guide::open(s, 1)
+        })
+        .id("rosmo-shortcuts")
+        .menu("Help"),
+    )
+    .run();
     Ok(())
 }
 

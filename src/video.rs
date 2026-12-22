@@ -227,16 +227,23 @@ impl Render<'_> {
                             let (off, seam, bias) = self.flow.correction(body);
                             let rays = [body - off, body + off];
                             for (j, m) in mats.iter().enumerate() {
-                                let dir = *m * rays[j];
-                                let (uv, a) = rig.lenses[j].project(dir.normalize());
-                                let a = if !self.flow.0.is_empty() {
+                                // Outside the feather only one lens contributes. Reject
+                                // the other ray before the trigonometric projection.
+                                let blended = !self.flow.0.is_empty();
+                                let weight_at_cut = if blended {
                                     let t = (0.5
                                         + (body.y - seam) * if j == 0 { -80. } else { 80. })
                                     .clamp(0., 1.);
                                     t * t * (3. - 2. * t)
                                 } else {
-                                    a
+                                    1.
                                 };
+                                if weight_at_cut == 0. {
+                                    continue;
+                                }
+                                let dir = *m * rays[j];
+                                let (uv, lens_weight) = rig.lenses[j].project(dir.normalize());
+                                let a = if blended { weight_at_cut } else { lens_weight };
                                 if a > 0. {
                                     let adjust = if j == 0 { -bias } else { bias };
                                     pixel += (self.frame.sample::<DEEP>(uv, j) + adjust) * a;

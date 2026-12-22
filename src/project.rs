@@ -22,6 +22,7 @@ pub struct Project {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
+    pub note: Option<String>,
     pub revision: u64,
     pub preset: Option<String>,
     pub look: Option<PathBuf>,

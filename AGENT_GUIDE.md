@@ -1,6 +1,57 @@
-# Headless editing with rosmo 0.12
+# Headless editing with rosmo 0.13
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
+
+## Review a change with limited context
+
+Start with `rosmo agent guide` for the topic index and `rosmo agent guide keyboard-shortcuts` for one chapter. Use `schema` for syntax, `summary PROJECT` or `timeline DIR` for structure and `query` for specific fields. Query takes 1–24 JSON pointers against inspect, with up to 16 KiB of values. A missing field fails. Array indices start at zero.
+
+```sh
+rosmo agent query ride.rosmo /edit/level /edit/flow /edit/grade /edit/color/profile
+rosmo agent review ride.rosmo ride.png 6
+rosmo agent timeline . query /clips/0/speed /clips/0/edit/camera /output
+rosmo agent timeline . review joins.png cuts
+rosmo agent timeline . verify Timeline-rosmo.mp4 --decode
+```
+
+Review creates a fresh PNG and returns compact JSON. Select 1–36 evenly spaced frames or `at=10,20,30`. A clip uses absolute source frames within the trim. A sequence uses output frames. The cuts option samples the ends, both sides of each join and the overlap midpoint. If this exceeds 36 distinct frames, choose explicit ranges with at=. Read samples in ascending order, row by row. Each shot lists its index, source frame, camera in degrees and tracking status. Null means inactive. An estimate warrants visual inspection. Both shots appear during overlaps.
+
+The final three numbers in each sample give mean preview luma and percentages near black and white. Check intentional dips and bright snow visually. This is a monitor preview. Use still or a short export to judge stitching at full resolution and seams to measure overlap.
+
+Use `rosmo agent verify PROJECT RENDER.mp4` or `rosmo agent timeline DIR verify RENDER.mp4` against the saved revision. Check the JSON ok flag and issues even on a successful exit. Verify checks dimensions, frame count, rate, duration, codec, pixel format, color space and expected audio. Add --decode to read the complete streams and report audio levels when present. Matching metadata cannot prove visual identity. Compare sample frames and listen to the mix. For background exports, compare the job revision to the current revision first.
+
+## Inspect and restore history
+
+```sh
+rosmo agent history ride.rosmo
+rosmo agent diff ride.rosmo
+rosmo agent undo ride.rosmo 7
+rosmo agent diff ride.rosmo redo
+rosmo agent redo ride.rosmo 8
+rosmo agent timeline . history
+rosmo agent timeline . diff
+rosmo agent timeline . undo 12
+rosmo agent timeline . redo 13
+```
+
+Substitute the current revision for every write. The first history row is the next action. Diff compares the current file with the next undo target, or the next redo target when requested. It returns up to 32 changes using JSON pointers. Large arrays and arrays of different lengths show counts and the first differing index. Follow up with query if truncated. Undo and redo each advance the revision. A new edit after undo clears redo. Each document retains up to 50 snapshots or 256 MiB. An edit patch or timeline batch may include a top-level note of up to 100 characters for its history label. Keep the hidden history folder beside the document. Media stays external.
+
+## Grade a sequence
+
+Use a single batch for one undo step. This example assumes two shots and revision 3. The duplicate inherits the outgoing join. Copy color changes the destination grade, tone, profile and LUT settings without disturbing reframing, tracking or timing.
+
+```sh
+rosmo agent timeline . edit - <<'JSON'
+{"revision":3,"note":"Match snow and lift","ops":[
+  {"op":"copy_color","index":1,"from":0},
+  {"op":"grade","index":1,"exposure":0.2,"shadows":8,"contrast":4},
+  {"op":"duplicate","index":1}
+]}
+JSON
+rosmo agent timeline . query /clips/1/edit/grade /clips/2/edit/grade
+```
+
+Grade accepts exposure from −3 to +3 EV, contrast, saturation, warmth, tint, shadows and highlights from −100 to 100, and LUT strength as strength from 0 to 100. Omitted controls retain their values.
 
 ## Work with folder projects
 

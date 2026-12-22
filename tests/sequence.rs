@@ -170,6 +170,37 @@ fn sequence_cli() {
     assert_eq!(out["completed"], 37);
     let file = out["output"].as_str().unwrap();
     run(&["export", file], None, false);
+    let check = run(&["verify", file, "--decode"], None, true);
+    assert_eq!(check["ok"], true, "{check}");
+    let sheet = run(&["review", "shots.png", "cuts"], None, true);
+    assert_eq!(sheet["samples"][2][1].as_array().unwrap().len(), 2);
+    run(&["review", "shots.png", "cuts"], None, false);
+    run(&["review", "bad.png", "at=37"], None, false);
+    run(
+        &edit,
+        Some(json!({"revision":2,"ops":[{"op":"grade","index":0,"exposure":4}]})),
+        false,
+    );
+    let batch = json!({"revision":2,"note":"Match snow","ops":[
+       {"op":"grade","index":0,"exposure":0.5,"contrast":10},
+       {"op":"copy_color","index":1,"from":0},
+       {"op":"duplicate","index":1}
+    ]});
+    run(&edit, Some(batch), true);
+    let q = run(
+        &["query", "/clips/1/edit/grade/0", "/clips/1/edit/keys/0/0"],
+        None,
+        true,
+    );
+    assert_eq!(q["values"]["/clips/1/edit/grade/0"], 0.5);
+    assert_eq!(q["values"]["/clips/1/edit/keys/0/0"], 2);
+    assert_eq!(run(&["diff"], None, true)["action"], "Match snow");
+    assert_eq!(run(&["history"], None, true)["undo"][0][1], "Match snow");
+    assert_eq!(run(&["verify", file], None, true)["ok"], false);
+    run(&["undo", "2"], None, false);
+    assert_eq!(run(&["undo", "3"], None, true)["frames"], 37);
+    assert_eq!(run(&["diff", "redo"], None, true)["snapshot"], 3);
+    assert_eq!(run(&["redo", "4"], None, true)["revision"], 5);
     let pixels = ff(&[
         "-i",
         file,
@@ -545,5 +576,93 @@ fn straight_cuts_keep_seam_history_and_apply_the_new_camera() -> anyhow::Result<
         let b = cut.frame(&split, f, (640, 360))?;
         assert_eq!(a == b, f < 8, "frame {f}");
     }
+    Ok(())
+}
+
+#[test]
+fn repeated_samples_skip_only_steady_shots() {
+    let mut t = Timeline::default();
+    let mut c = segment(30., 40);
+    c.speed = 0.25;
+    t.insert(0, c.clone()).unwrap();
+    assert_eq!(
+        (1..160).filter(|&f| t.repeated_sample(f - 1, f)).count(),
+        120
+    );
+    t.insert(1, c).unwrap();
+    t.change(Change::Transition {
+        index: 0,
+        kind: Kind::Dissolve,
+        frames: 8,
+    })
+    .unwrap();
+    assert!(!(152..=160).any(|f| t.repeated_sample(f - 1, f)));
+    assert!(t.repeated_sample(160, 161));
+    t.change(Change::Duplicate { index: 0 }).unwrap();
+    assert_eq!(t.clips[0].join.frames, 0);
+    assert_eq!(t.clips[1].join.frames, 8);
+}
+
+#[test]
+fn decoder_grid_checks_forward_cuts() {
+    let mut a = segment(30., 80);
+    a.end = 20;
+    let mut b = segment(30., 80);
+    b.start = 21;
+    assert!(a.stream_into(&b, 30.));
+    b.speed = 0.5;
+    assert!(a.stream_into(&b, 30.));
+    b.start = 19;
+    assert!(!a.stream_into(&b, 30.));
+    b.start = 40;
+    assert!(!a.stream_into(&b, 30.));
+    b.start = 21;
+    b.speed = 2.;
+    assert!(!a.stream_into(&b, 30.));
+    b.speed = 1.;
+    b.source = "different.osv".into();
+    assert!(!a.stream_into(&b, 30.));
+}
+
+#[test]
+fn undo_is_revisioned_bounded_and_checks_snapshot_integrity() -> anyhow::Result<()> {
+    use rosmo::history::{self, Action};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let path = Timeline::path(root);
+    let mut t = Timeline::default();
+    let mut c = segment(30., 70);
+    c.source = root.join("here.osv");
+    t.insert(0, c)?;
+    t.save(root)?;
+    let mut stale = t.clone();
+    let mut t = Timeline::open(root)?;
+    t.save_action(root, Action::Undo)?;
+    assert!(t.clips.is_empty());
+    assert!(stale.save(root).is_err());
+    let mut t = Timeline::open(root)?;
+    t.save_action(root, Action::Redo)?;
+    assert_eq!(t.clips[0].source, root.join("here.osv"));
+    assert_eq!(t.revision, 3);
+    for i in 0..53 {
+        t.clips[0].volume = i as f32;
+        t.save(root)?;
+    }
+    let log = history::inspect(&path, t.revision)?;
+    assert_eq!(log.undo.len(), 50);
+    let dir = root.join(".rosmo/.timeline.json.history");
+    assert_eq!(fs::read_dir(&dir)?.count(), 51);
+    let last = dir.join(format!("snapshot-{}.json", t.revision - 1));
+    let bytes = fs::read(&last)?;
+    fs::write(&last, b"{}")?;
+    assert!(t.save_action(root, Action::Undo).is_err());
+    assert!(history::diff(&path, t.revision, false).is_err());
+    assert_eq!(Timeline::open(root)?.revision, t.revision);
+    fs::write(last, bytes)?;
+    t.save_action(root, Action::Undo)?;
+    assert_eq!(t.clips[0].volume, 51.);
+    t.clips[0].volume = 90.;
+    t.save(root)?;
+    assert!(t.save_action(root, Action::Redo).is_err());
     Ok(())
 }

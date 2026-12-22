@@ -136,13 +136,15 @@ fn sample_body(body:vec3f)->vec3f{
     var sum=vec3f(0.);var weight=0.;
     for(var j=0u;j<2u;j++){
         let sign_y=2.*f32(j)-1.;
+        var a=1.;
+        if p[1].z>0. {
+            a=smoothstep(-0.00625,0.00625,(body.y-seam)*sign_y);
+            if a==0. {continue;}
+        }
         let d=normalize(matrix(5u+j*3u)*(body+sign_y*offset));
         if d.z < -0.075 {continue;}
         let angle=atan2(length(d.xy),d.z);
-        var a=smoothstep(-0.054,0.054,1.570796327-angle);
-        if p[1].z>0. {
-            a=smoothstep(-0.00625,0.00625,(body.y-seam)*sign_y);
-        }
+        if p[1].z<=0. {a=smoothstep(-0.054,0.054,1.570796327-angle);}
         if a>0. {sum+=a*(sample_lens(j,d,angle)+vec3f(sign_y*bias));weight+=a;}
     }
     return grade(sum/max(weight,1e-6));

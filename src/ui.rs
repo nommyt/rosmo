@@ -1,3 +1,4 @@
+pub mod guide;
 mod sequence;
 use crate::{
     color::DJI_LUT,
@@ -207,6 +208,7 @@ fn projects(s: &State, w: f32, h: f32) -> El {
         .child(icon(&LOGO, 29.).color(c(MINT)))
         .child(label("rosmo", 22., 650., LIGHT))
         .child(spacer());
+    bar = bar.child(btn("help", "Guide", |s| guide::open(s, 0)));
     if let Some(p) = &s.project {
         bar = bar.child(btn(
             "resume",
@@ -490,6 +492,7 @@ fn header(s: &State) -> El {
                 .child(label("Projects", 13., 500., LIGHT))
                 .on_press(State::manage),
         )
+        .child(btn("help", "Guide", |s| guide::open(s, 0)))
         .child(btn(
             "workspace",
             if s.studio.active {
@@ -502,7 +505,7 @@ fn header(s: &State) -> El {
         .child(spacer());
     if s.studio.active {
         bar = bar
-            .child(label("Timeline", 14., 600., MINT))
+            .child(btn("seq-history", "History", |s| s.studio.toggle_history()))
             .child(spacer())
             .child(btn("seq-reload", "Reload", |s| s.studio.reload()))
             .child(tool("seq-undo", "Undo", &UNDO, |s| s.studio.restore(false)))
@@ -2554,6 +2557,9 @@ fn timeline(s: &State, w: f32) -> El {
 }
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
+    if let Some(g) = &s.guide {
+        return guide::view(g, w, h);
+    }
     if s.projects {
         return projects(s, w, h);
     }

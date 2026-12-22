@@ -112,32 +112,38 @@ fn field(costs: &[Costs]) -> Vec<f32> {
         .collect()
 }
 fn refine(strip: &[Row], offsets: &[f32]) -> Vec<f32> {
+    // Each row reads a fixed three-row halo. Write disjoint blocks and
+    // defer the circular smoothing until all candidates are complete.
     let mut update = vec![0.; N];
-    for i in 0..N {
-        let shift = offsets[i] / STEP;
-        let mut best = f32::INFINITY;
-        for k in -6..=6 {
-            let delta = k as f32 * 0.5;
-            let d = shift + delta;
-            let mut cost = 0.014 * delta * delta;
-            for j in 0..3 {
-                let row = &strip[(i + N + j - 1) % N];
-                for x in -3..=3 {
-                    let p = HALF as f32 + x as f32;
-                    let sample = |a: &[f32; W], pos: f32| {
-                        let n = pos as usize;
-                        a[n] + (a[n + 1] - a[n]) * pos.fract()
-                    };
-                    let r = (sample(&row[0], p - d) - sample(&row[1], p + d)).abs();
-                    cost += r.min(0.13) * (1. - 0.15 * (x as f32).abs());
+    update
+        .par_iter_mut()
+        .with_min_len(32)
+        .enumerate()
+        .for_each(|(i, value)| {
+            let shift = offsets[i] / STEP;
+            let mut best = f32::INFINITY;
+            for k in -6..=6 {
+                let delta = k as f32 * 0.5;
+                let d = shift + delta;
+                let mut cost = 0.014 * delta * delta;
+                for j in 0..3 {
+                    let row = &strip[(i + N + j - 1) % N];
+                    for x in -3..=3 {
+                        let p = HALF as f32 + x as f32;
+                        let sample = |a: &[f32; W], pos: f32| {
+                            let n = pos as usize;
+                            a[n] + (a[n + 1] - a[n]) * pos.fract()
+                        };
+                        let r = (sample(&row[0], p - d) - sample(&row[1], p + d)).abs();
+                        cost += r.min(0.13) * (1. - 0.15 * (x as f32).abs());
+                    }
+                }
+                if cost < best {
+                    best = cost;
+                    *value = delta
                 }
             }
-            if cost < best {
-                best = cost;
-                update[i] = delta
-            }
-        }
-    }
+        });
     (0..N)
         .map(|i| {
             (offsets[i]
@@ -174,20 +180,26 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&[Prior]>) -> Vec<f32> {
         }
     });
     // Shortest path with one warmup lap, then backtrack.
-    let mut links = vec![[0usize; K]; N];
+    const {
+        assert!(K <= u8::MAX as usize);
+    }
+    let mut links = vec![[0u8; K]; N];
     let mut last = [0f32; K];
     for t in 0..2 * N {
         let i = t % N;
         last = std::array::from_fn(|k| {
+            // Only three predecessors are legal. Keep a straight path
+            // on a tie, then prefer the lower index as before.
             let mut best = k;
-            for n in k.saturating_sub(1)..=(k + 1).min(K - 1) {
-                if last[n] + 0.075 * (n.abs_diff(k) as f32)
-                    < last[best] + 0.075 * (best.abs_diff(k) as f32)
-                {
-                    best = n
-                }
+            if k > 0 && last[k - 1] + 0.075 < last[k] {
+                best = k - 1;
             }
-            links[i][k] = best;
+            if k + 1 < K && last[k + 1] + 0.075 < last[best] + 0.075 * best.abs_diff(k) as f32 {
+                best = k + 1;
+            }
+            if t >= N {
+                links[i][k] = best as u8;
+            }
             costs[i][k] + last[best] + 0.075 * best.abs_diff(k) as f32
         });
     }
@@ -195,7 +207,7 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&[Prior]>) -> Vec<f32> {
     let mut path = vec![0.; N];
     for i in (0..N).rev() {
         path[i] = (k as f32 - SEARCH as f32) * STEP;
-        k = links[i][k];
+        k = links[i][k] as usize;
     }
     (0..N)
         .map(|i| (0..7).map(|n| path[(i + N + n - 3) % N]).sum::<f32>() / 7.)

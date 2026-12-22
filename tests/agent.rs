@@ -163,6 +163,21 @@ fn agent_workflow() {
             "done" => {
                 assert_eq!(v["revision"], 1);
                 assert!(cwd.join("test.mp4").is_file());
+                let cmd = |a: &[&str]| run(a, None, true);
+                assert_eq!(
+                    cmd(&["query", "a.rosmo", "/edit/format"])["values"]["/edit/format"],
+                    0
+                );
+                assert_eq!(cmd(&["diff", "a.rosmo"])["changes"][0][0], "/edit/format");
+                assert_eq!(cmd(&["history", "a.rosmo"])["undo"][0][0], 1);
+                assert_eq!(cmd(&["undo", "a.rosmo", "2"])["revision"], 3);
+                let check = cmd(&["verify", "a.rosmo", "test.mp4", "--decode"]);
+                assert_eq!(check["ok"], true, "{check}");
+                let sheet = cmd(&["review", "a.rosmo", "test.png", "at=4,1,1"]);
+                assert_eq!(sheet["samples"][0][0], 1);
+                assert_eq!(sheet["samples"][1][0], 4);
+                run(&["review", "a.rosmo", "bad.png", "at=0"], None, false);
+                assert_eq!(cmd(&["redo", "a.rosmo", "3"])["revision"], 4);
                 return;
             }
             _ => panic!("{v}"),

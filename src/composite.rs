@@ -180,10 +180,10 @@ impl Mixer {
         let i = spans.partition_point(|s| s.end <= f);
         ensure!(i < spans.len(), "Frame outside timeline");
         let incoming = spans.get(i + 1).filter(|next| next.start <= f);
-        // A straight split can keep the decoder, buffered source frames,
+        // A short forward cut can keep the decoder, buffered source frames,
         // and seam history. Refresh only the outgoing camera/grade snapshot.
         if i > 0
-            && t.clips[i - 1].continues_into(&t.clips[i])
+            && t.clips[i - 1].stream_into(&t.clips[i], t.fps)
             && let Some(r) = self.readers.iter_mut().find(|r| r.index == i - 1)
         {
             let part = &t.clips[i];
@@ -209,7 +209,7 @@ impl Mixer {
         }
         if let Some(p) = spans.get(i + 1)
             && incoming.is_none()
-            && !t.clips[i].continues_into(&t.clips[i + 1])
+            && !t.clips[i].stream_into(&t.clips[i + 1], t.fps)
             && self.next.is_none()
             && self.previous.is_some_and(|last| f > last && f - last <= 4)
             && p.start - f <= (t.fps * 1.25).ceil() as usize

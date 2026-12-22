@@ -2,6 +2,7 @@ use super::*;
 use anyhow::ensure;
 use rosmo::{
     composite::Mixer,
+    history::Action,
     sequence::{Change, Kind, Segment, Timeline},
 };
 
@@ -28,12 +29,11 @@ pub struct Studio {
     pub muted: bool,
     pub ghost: Option<(f32, String)>,
     pub tab: u8,
+    pub history: Option<(u64, rosmo::history::Log)>,
     live: Option<(usize, [f32; 4])>,
     wheel: Option<(Instant, usize, usize, u64)>,
     pub zoom: usize,
     pub left: usize,
-    undo: Vec<Arc<Timeline>>,
-    redo: Vec<Arc<Timeline>>,
     audio: Vec<Process>,
     draw: Sender<Draw>,
     tx: Sender<Reply>,
@@ -95,12 +95,11 @@ impl Studio {
             muted: true,
             ghost: None,
             tab: 0,
+            history: None,
             live: None,
             wheel: None,
             zoom: 1,
             left: 0,
-            undo: vec![],
-            redo: vec![],
             audio: vec![],
             draw,
             tx,
@@ -110,13 +109,26 @@ impl Studio {
             adding: false,
         }
     }
+    pub fn toggle_history(&mut self) {
+        if self.history.take().is_none() {
+            self.read_history();
+        }
+    }
+    fn read_history(&mut self) {
+        let revision = self.doc.revision;
+        match rosmo::history::inspect(&Timeline::path(&self.root), revision) {
+            Ok(log) => self.history = Some((revision, log)),
+            Err(e) => {
+                self.history = None;
+                self.message = e.to_string();
+            }
+        }
+    }
     pub fn reload(&mut self) {
         self.stop();
         match Timeline::open(&self.root) {
             Ok(t) => {
                 if self.doc.revision != t.revision {
-                    self.undo.clear();
-                    self.redo.clear();
                     self.doc = t.into();
                     self.index = 0;
                     self.left = 0;
@@ -144,6 +156,16 @@ impl Studio {
             .min(self.doc.total().saturating_sub(self.span()));
     }
     fn refresh(&mut self) {
+        if self
+            .history
+            .as_ref()
+            .is_some_and(|(r, _)| *r != self.doc.revision)
+        {
+            self.read_history()
+        }
+        self.show(false)
+    }
+    fn show(&mut self, repeated: bool) {
         let total = self.doc.total();
         if total == 0 {
             self.frame = 0;
@@ -159,6 +181,11 @@ impl Studio {
                 .frame
                 .saturating_sub(self.span() / 3)
                 .min(total.saturating_sub(self.span()));
+        }
+        // Keep the playhead and scroll position moving on repeated samples.
+        // Leave an in-flight render for the same image eligible to arrive.
+        if repeated && (self.ready || self.pending) {
+            return;
         }
         self.id += 1;
         self.pending = self
@@ -226,8 +253,9 @@ impl Studio {
                 self.stop();
             }
             if f != self.frame {
+                let repeated = self.live.is_none() && self.doc.repeated_sample(self.frame, f);
                 self.frame = f;
-                self.refresh();
+                self.show(repeated);
                 changed = true;
             }
         }
@@ -270,11 +298,6 @@ impl Studio {
     }
     fn commit(&mut self, mut t: Timeline, index: usize, jump: bool) -> Result<()> {
         t.save(&self.root)?;
-        self.undo.push(self.doc.clone());
-        if self.undo.len() > 50 {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
         self.install(t, index, jump);
         Ok(())
     }
@@ -299,20 +322,11 @@ impl Studio {
         self.refresh()
     }
     pub fn restore(&mut self, redo: bool) {
-        let (from, to) = if redo {
-            (&mut self.redo, &mut self.undo)
-        } else {
-            (&mut self.undo, &mut self.redo)
-        };
-        let Some(prev) = from.last() else { return };
-        let mut t = (**prev).clone();
-        t.revision = self.doc.revision;
-        if let Err(e) = t.save(&self.root) {
+        let mut t = (*self.doc).clone();
+        if let Err(e) = t.save_action(&self.root, if redo { Action::Redo } else { Action::Undo }) {
             self.message = e.to_string();
             return;
         }
-        from.pop();
-        to.push(self.doc.clone());
         self.install(t, self.index, self.tab != 3);
     }
     pub fn update(&mut self, edit: impl FnOnce(&mut Timeline)) {
@@ -333,12 +347,40 @@ impl Studio {
         let mut t = (*self.doc).clone();
         let (index, jump) = match &op {
             Change::Move { to, .. } => (*to, true),
-            Change::Split { index, .. } => (*index + 1, true),
+            Change::Duplicate { index } | Change::Split { index, .. } => (*index + 1, true),
             Change::Remove { index } => (*index, true),
             _ => (self.index, false),
         };
-        if let Err(e) = t.change(op).and_then(|_| self.commit(t, index, jump)) {
+        let color_only = matches!(&op, Change::Grade { .. } | Change::CopyColor { .. });
+        let label = match &op {
+            Change::Grade { .. } => "Grade shot",
+            Change::CopyColor { .. } => "Copy color",
+            Change::Duplicate { .. } => "Duplicate shot",
+            Change::Remove { .. } => "Remove shot",
+            Change::Split { .. } => "Split shot",
+            Change::Move { .. } => "Move shot",
+            Change::Speed { .. } => "Speed",
+            Change::Volume { .. } => "Volume",
+            Change::Transition { .. } => "Transition",
+            Change::Trim { .. } => "Trim",
+            Change::Music { .. } | Change::ClearMusic => "Music",
+            Change::Motion { .. } => "Camera motion",
+            _ => "Camera keys",
+        };
+        if let Err(e) = t
+            .change(op)
+            .and_then(|_| t.save_action(&self.root, Action::Edit(label)))
+        {
             self.message = e.to_string();
+        } else {
+            if color_only {
+                self.message.clear();
+                self.wheel = None;
+                self.doc = t.into();
+                self.refresh();
+            } else {
+                self.install(t, index, jump)
+            }
         }
     }
     pub fn camera(&self) -> Option<(usize, usize, [f32; 4])> {
@@ -379,21 +421,20 @@ impl Studio {
     fn camera_change(&mut self, index: usize, op: Change, merge: bool) {
         let mut t = (*self.doc).clone();
         self.live = None;
-        if let Err(e) = t.change(op).and_then(|_| t.save(&self.root)) {
+        let action = if merge {
+            Action::Merge("Camera")
+        } else {
+            Action::Edit("Camera")
+        };
+        if let Err(e) = t.change(op).and_then(|_| t.save_action(&self.root, action)) {
             self.message = e.to_string();
             self.refresh();
             return;
         }
-        if !merge {
-            self.undo.push(self.doc.clone());
-            if self.undo.len() > 50 {
-                self.undo.remove(0);
-            }
-        }
-        self.redo.clear();
         self.wheel = None;
         self.index = index;
         self.tab = 3;
+        self.history = None;
         self.message.clear();
         self.doc = Arc::new(t);
         self.refresh();
@@ -491,7 +532,24 @@ impl Studio {
             self.message = "No more camera keys in this direction".into();
         }
     }
+    pub fn jump_shot(&mut self, forward: bool) {
+        let spans = self.doc.spans();
+        let i = if forward {
+            spans.partition_point(|s| s.start <= self.frame)
+        } else {
+            spans
+                .partition_point(|s| s.start < self.frame)
+                .saturating_sub(1)
+        };
+        if let Some(s) = spans.get(i) {
+            self.index = i;
+            self.seek(s.start);
+        }
+    }
     pub fn split(&mut self) {
+        if let Some((i, _)) = self.doc.locate(self.frame, self.index) {
+            self.index = i;
+        }
         let Some(c) = self.doc.clips.get(self.index) else {
             return;
         };

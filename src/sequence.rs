@@ -57,6 +57,28 @@ impl Segment {
             && self.frames == next.frames
             && self.speed == next.speed
     }
+    /// Short forward cuts can remain on the same decoder grid. The audio
+    /// compositor still needs exact continuity and the same playback speed.
+    pub fn stream_into(&self, next: &Self, rate: f64) -> bool {
+        if self.join.frames != 0
+            || self.source != next.source
+            || self.frames != next.frames
+            || self.fps != next.fps
+            || self.end > next.start
+        {
+            return false;
+        }
+        let stride = self.stride(rate);
+        if stride != next.stride(rate) {
+            return false;
+        }
+        let Some(last) = self.len_at(rate).checked_sub(1) else {
+            return false;
+        };
+        let gap = next.source_frame(0, rate) - self.source_frame(last, rate);
+        gap <= 5 * stride && gap.is_multiple_of(stride)
+    }
+
     /// First displayed sample at or past the key. At high speeds some
     /// source frames are skipped. Place those keys on the closest sample.
     pub fn local_frame(&self, source: usize, rate: f64) -> usize {
@@ -208,6 +230,24 @@ pub enum Change {
         index: usize,
         to: usize,
     },
+    CopyColor {
+        index: usize,
+        from: usize,
+    },
+    Grade {
+        index: usize,
+        exposure: Option<f32>,
+        contrast: Option<f32>,
+        saturation: Option<f32>,
+        warmth: Option<f32>,
+        tint: Option<f32>,
+        shadows: Option<f32>,
+        highlights: Option<f32>,
+        strength: Option<f32>,
+    },
+    Duplicate {
+        index: usize,
+    },
     Remove {
         index: usize,
     },
@@ -303,6 +343,9 @@ impl Timeline {
         Ok(t)
     }
     pub fn save(&mut self, root: &Path) -> Result<()> {
+        self.save_action(root, crate::history::Action::Edit("Timeline edit"))
+    }
+    pub fn save_action(&mut self, root: &Path, action: crate::history::Action<'_>) -> Result<()> {
         self.validate()?;
         let dir = root.join(".rosmo");
         ensure!(
@@ -317,21 +360,7 @@ impl Timeline {
             .open(dir.join("timeline.lock"))?;
         lock.lock()?;
         let path = Self::path(root);
-        #[derive(Deserialize)]
-        struct Stamp {
-            revision: u64,
-        }
-        let current = if path.try_exists()? {
-            project::read::<Stamp>(&path)?.revision
-        } else {
-            0
-        };
-        ensure!(
-            self.revision == current,
-            "Timeline changed on disk. Reload before editing"
-        );
         let mut doc = self.clone();
-        doc.revision = current.checked_add(1).context("Revision overflow")?;
         for c in &mut doc.clips {
             if let Ok(relative) = c.source.strip_prefix(root) {
                 c.source = relative.into();
@@ -342,20 +371,16 @@ impl Timeline {
         {
             m.path = relative.into();
         }
-        // Keep even large tracked projects within the shared document reader limit.
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        {
-            use std::io::{BufWriter, Write};
-            let mut out = BufWriter::new(tmp.as_file_mut());
-            serde_json::to_writer(&mut out, &doc)?;
-            out.flush()?;
-        }
-        ensure!(
-            tmp.as_file().metadata()?.len() < 128_000_000,
-            "Timeline exceeds the project document size limit"
+        let restoring = matches!(
+            action,
+            crate::history::Action::Undo | crate::history::Action::Redo
         );
-        tmp.persist(&path)?;
-        self.revision = doc.revision;
+        crate::history::commit(&path, &mut doc, Some(&Self::default()), action)?;
+        if restoring {
+            *self = Self::open(root)?;
+        } else {
+            self.revision = doc.revision;
+        }
         Ok(())
     }
     pub fn spans(&self) -> Vec<Span> {
@@ -433,6 +458,24 @@ impl Timeline {
         self.clips.insert(index, c);
         self.validate()
     }
+    /// A slow shot can display a source sample for several ticks. Never
+    /// skip a dissolve, wipe or dip, even if neither input advances.
+    pub fn repeated_sample(&self, a: usize, b: usize) -> bool {
+        let (mut start, mut incoming) = (0, 0);
+        for c in &self.clips {
+            let end = start + c.len_at(self.fps);
+            if a < end {
+                let solo = start + incoming..end - c.join.frames;
+                return solo.contains(&a)
+                    && solo.contains(&b)
+                    && c.fps * c.speed < self.fps
+                    && c.source_frame(a - start, self.fps) == c.source_frame(b - start, self.fps);
+            }
+            incoming = c.join.frames;
+            start = end - incoming;
+        }
+        false
+    }
     /// Resolve the preferred clip at a crossfade, otherwise follow the playhead.
     pub fn locate(&self, frame: usize, preferred: usize) -> Option<(usize, usize)> {
         let mut start = 0;
@@ -507,6 +550,54 @@ impl Timeline {
                 for (c, j) in self.clips.iter_mut().zip(joins) {
                     c.join = j;
                 }
+            }
+            Change::CopyColor { index, from } => {
+                clip(index)?;
+                clip(from)?;
+                ensure!(index != from, "Select another shot");
+                let source = self.clips[from].edit.clone();
+                let e = Arc::make_mut(&mut self.clips[index].edit);
+                e.grade = source.grade;
+                e.tone = source.tone;
+                e.color = source.color;
+                e.lut.clone_from(&source.lut);
+                e.lut_strength = source.lut_strength;
+            }
+            Change::Grade {
+                index,
+                exposure,
+                contrast,
+                saturation,
+                warmth,
+                tint,
+                shadows,
+                highlights,
+                strength,
+            } => {
+                clip(index)?;
+                let fields = [
+                    exposure, contrast, saturation, warmth, tint, shadows, highlights,
+                ];
+                ensure!(
+                    strength.is_some() || fields.iter().any(Option::is_some),
+                    "Choose at least one color control"
+                );
+                let e = Arc::make_mut(&mut self.clips[index].edit);
+                for (dst, v) in e.grade.iter_mut().zip(fields) {
+                    if let Some(v) = v {
+                        *dst = v;
+                    }
+                }
+                if let Some(v) = strength {
+                    e.lut_strength = v;
+                }
+            }
+            Change::Duplicate { index } => {
+                clip(index)?;
+                // Preserve the outgoing transition to the following shot.
+                let copy = self.clips[index].clone();
+                self.clips[index].join = Join::default();
+                self.clips.insert(index + 1, copy);
             }
             Change::Remove { index } => {
                 clip(index)?;
