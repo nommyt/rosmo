@@ -16,3 +16,4 @@ pub mod project;
 pub mod sequence;
 pub mod track;
 pub mod video;
+pub mod view;

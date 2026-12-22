@@ -134,6 +134,7 @@ pub struct Rig {
     pub projection: f32,
     pub(crate) lenses: [Lens; 2],
     pub(crate) strip: std::sync::OnceLock<crate::flow::Strip>,
+    gyro: bool,
     poses: Vec<Quat>,
     headings: Vec<f32>,
 }
@@ -141,6 +142,7 @@ impl Rig {
     pub fn single(aspect: f32) -> Self {
         Self {
             projection: if aspect == 2. { -1. } else { aspect },
+            gyro: false,
             poses: vec![Quat::IDENTITY],
             headings: vec![0.],
             strip: Default::default(),
@@ -164,11 +166,11 @@ impl Rig {
         };
         let lenses = [lens(calibration.left)?, lens(calibration.right)?];
         let mut poses = Vec::with_capacity(data.frames.len());
+        let mut gyro = false;
         for frame in data.frames {
-            let q = frame
-                .camera
-                .and_then(|c| c.pose)
-                .and_then(Rotation::unit)
+            let q = frame.camera.and_then(|c| c.pose).and_then(Rotation::unit);
+            gyro |= q.is_some();
+            let q = q
                 .or_else(|| poses.last().copied())
                 .unwrap_or(Quat::IDENTITY);
             poses.push(q);
@@ -178,9 +180,13 @@ impl Rig {
             projection: 0.,
             lenses,
             strip: Default::default(),
+            gyro,
             poses,
             headings: vec![],
         })
+    }
+    pub fn has_gyro(&self) -> bool {
+        self.gyro
     }
     pub fn stabilize(&mut self, fps: f32) {
         let mut last = 0.;

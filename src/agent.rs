@@ -24,6 +24,8 @@ fn schema() -> Value {
             "new NAME","folder DIRECTORY [VIDEO ...]","recent","cut DIRECTORY VIDEO PROJECT.rosmo","apply-cut DIRECTORY PROJECT.rosmo",
             "init INPUT.OSV PROJECT","inspect PROJECT","summary PROJECT [FRAME]","validate PROJECT","edit PROJECT PATCH.json|-",
             "board PROJECT REVISION [TARGET_Y]",
+            "save-view PROJECT FRAME OUTPUT.rosmoview","load-view PROJECT REVISION PRESET.rosmoview [angle|path]",
+            "fix-view PROJECT REVISION FRAME RADIUS_FRAMES PAN TILT ROLL FOV",
             "track PROJECT REVISION SEED LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]",
             "sheet PROJECT OUTPUT.png [COUNT]","still PROJECT FRAME OUTPUT.png","export PROJECT OUTPUT.mp4 [--background JOB_DIRECTORY]",
             "status JOB_DIRECTORY","cancel JOB_DIRECTORY",
@@ -282,6 +284,34 @@ pub fn run(a: &[String]) -> Result<Value> {
             };
             let c = doc.clip()?;
             doc.apply(&c, patch)
+        }),
+        (Some("save-view"), 4) => {
+            let doc = Project::open(p(1))?;
+            let frame = a[2].parse()?;
+            let preset = rosmo::view::View::capture(doc.clip()?.as_ref(), &doc.edit, frame)?;
+            preset.save(p(3))?;
+            Ok(json!({"view":p(3),"frame":frame,"revision":doc.revision}))
+        }
+        (Some("load-view"), 4 | 5) => mutate(p(1), |doc| {
+            ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
+            let path_mode = match a.get(4).map(String::as_str) {
+                None | Some("angle") => false,
+                Some("path") => true,
+                _ => bail!("Choose angle or path"),
+            };
+            doc.edit = rosmo::view::View::load(p(3), doc.clip()?.as_ref(), &doc.edit, path_mode)?;
+            Ok(())
+        }),
+        (Some("fix-view"), 9) => mutate(p(1), |doc| {
+            ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
+            doc.edit = rosmo::view::correction(
+                &doc.edit,
+                doc.frames,
+                a[3].parse()?,
+                a[4].parse()?,
+                [a[5].parse()?, a[6].parse()?, a[7].parse()?, a[8].parse()?],
+            )?;
+            Ok(())
         }),
         (Some("board"), 3 | 4) => mutate(p(1), |doc| {
             ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");

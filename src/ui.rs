@@ -900,6 +900,85 @@ fn load_file(
             )
         })
 }
+fn view_controls(s: &State) -> El {
+    let mut bar = row()
+        .gap(4.)
+        .center_y()
+        .child(heading("Gyro view"))
+        .child(spacer())
+        .child(
+            base("save-view", "Save playhead angle and keyframes")
+                .px(8.)
+                .fill(c(FAINT))
+                .child(label("Save…", 12., 550., MINT))
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let Some(clip) = s.clip.as_deref() else {
+                        return;
+                    };
+                    let preset = match rosmo::view::View::capture(clip, &s.edit, s.frame) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            s.status = err.to_string();
+                            return;
+                        }
+                    };
+                    tx.save_file(
+                        FileDialogOptions {
+                            title: "Save gyro view".into(),
+                            file_name: Some("My view.rosmoview".into()),
+                            filters: vec![("Rosmo view".into(), vec!["rosmoview".into()])],
+                            ..Default::default()
+                        },
+                        move |s: &mut State, result, _| match result {
+                            Ok(Some(mut path)) => {
+                                path.set_extension("rosmoview");
+                                s.status = match preset.save(&path) {
+                                    Ok(()) => "Saved gyro view".into(),
+                                    Err(e) => format!("View not saved · {e}"),
+                                }
+                            }
+                            Err(err) => s.status = err.to_string(),
+                            _ => {}
+                        },
+                    )
+                }),
+        );
+    let mut panel = col().gap(6.);
+    if s.edit.keys.is_empty() && s.edit.tracking.is_none() {
+        bar = bar
+            .child(load_file(
+                "view-angle",
+                "Angle",
+                "rosmoview",
+                State::load_angle,
+            ))
+            .child(load_file(
+                "view-path",
+                "Path",
+                "rosmoview",
+                State::load_path,
+            ));
+        panel = panel.child(bar).child(label(
+            "Load one angle or fit saved keys to this trim.",
+            11.,
+            450.,
+            DIM,
+        ));
+    } else {
+        panel = panel.child(bar);
+    }
+    if s.edit.tracking.is_none() {
+        panel = panel.child(
+            row()
+                .center_y()
+                .gap(7.)
+                .child(btn("fix-view", "Fix here", State::fix_view))
+                .child(label("Return to view after 2 s", 11., 450., DIM)),
+        );
+    }
+    panel
+}
+
 fn reframe(s: &State) -> El {
     let f = s.frame;
     let keyed = s.edit.keys.iter().any(|k| k.0 == f);
@@ -969,6 +1048,9 @@ fn reframe(s: &State) -> El {
             ));
         }
         p = p.child(slider(s, "Wide-angle curvature", 32, 0., 100.));
+    }
+    if s.edit.format != 3 && s.clip.as_ref().is_some_and(|c| c.rig.has_gyro()) {
+        p = p.child(line()).child(view_controls(s));
     }
     if s.clip.as_ref().is_some_and(|c| c.rig.projection == 0.) {
         p = p

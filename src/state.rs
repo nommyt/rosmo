@@ -1023,6 +1023,37 @@ impl State {
             self.tab = 0;
         }
     }
+    fn load_view(&mut self, path: &Path, motion: bool) -> Result<()> {
+        let c = self.clip.as_deref().context("Select an Osmo clip")?;
+        let edit = rosmo::view::View::load(path, c, &self.edit, motion)?;
+        self.apply_pov(|e| *e = edit);
+        self.fit_keys();
+        self.load_strip();
+        Ok(())
+    }
+    pub fn load_angle(&mut self, path: &Path) -> Result<()> {
+        self.load_view(path, false)
+    }
+    pub fn load_path(&mut self, path: &Path) -> Result<()> {
+        self.load_view(path, true)
+    }
+    pub fn fix_view(&mut self) {
+        let f = self.frame;
+        let radius = (self.fps() * 2.).round().max(1.) as usize;
+        match rosmo::view::correction(&self.edit, self.frames(), f, radius, self.edit.at(f)) {
+            Ok(edit) => {
+                self.change(|e| *e = edit);
+                self.status =
+                    "Adjust the center key · Drag the outer keys to change the return time".into();
+                // Keep the three handles accessible on a long ride.
+                self.zoom = (self.frames() / (radius * 4)).clamp(1, 128);
+                self.left = f
+                    .saturating_sub(self.span() / 2)
+                    .min(self.frames() - self.span());
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+    }
     pub fn apply_pov(&mut self, update: impl FnOnce(&mut Edit)) {
         self.armed = false;
         self.selection = None;

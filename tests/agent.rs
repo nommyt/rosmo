@@ -78,6 +78,51 @@ fn agent_workflow() {
     let copy = run(&["summary", "copy.rosmo"], None, true);
     assert_eq!(shot["curvature"], copy["curvature"]);
     assert_eq!(shot["camera"], copy["camera"]);
+    let fix = [
+        "fix-view",
+        "copy.rosmo",
+        "0",
+        "2",
+        "1",
+        "0",
+        "-13",
+        "0",
+        "172",
+    ];
+    run(&fix, None, true);
+    run(&fix, None, false);
+    run(
+        &["save-view", "copy.rosmo", "2", "ride.rosmoview"],
+        None,
+        true,
+    );
+    run(
+        &["save-view", "copy.rosmo", "2", "ride.rosmoview"],
+        None,
+        false,
+    );
+    run(
+        &["load-view", "ride.rosmo", "1", "ride.rosmoview"],
+        None,
+        true,
+    );
+    let angle = run(&["summary", "ride.rosmo", "3"], None, true);
+    assert_eq!(angle["camera"][1], -13.);
+    assert_eq!(angle["keys"], 0);
+    run(
+        &["load-view", "ride.rosmo", "2", "ride.rosmoview", "path"],
+        None,
+        true,
+    );
+    assert_eq!(
+        run(&["summary", "ride.rosmo", "3"], None, true)["camera"][1],
+        -47.
+    );
+    run(
+        &["load-view", "ride.rosmo", "3", "ride.rosmoview", "angle"],
+        None,
+        false,
+    );
     let change = ["edit", "a.rosmo", "-"];
     let patch = json!({"revision":0,"preset":"reels","set":{"start":1,"end":5,"color":{"profile":2,"shoulder":22}}});
     let saved = run(&change, Some(patch.clone()), true);

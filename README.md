@@ -1,6 +1,14 @@
-# rosmo 0.9
+# rosmo 0.10
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
+
+## Reuse a view on the next ride
+
+1. In **Clip editor → Frame**, park the playhead on a good frame of a reframed Osmo recording. Use **Gyro view → Save…** to make a `.rosmoview` file. It holds the camera angles, field of view, lens curvature, aspect ratio and any manual camera keys within the trim. It contains no video, source paths, color grade or gyro samples.
+2. On another Osmo recording, use **Angle** for a new ride. The view follows the new clip’s stabilized heading. It works best when the camera mount faces the same way. A different mount may need a pan adjustment. The alternative **Path** fits the saved keyframe times to the new trim, which is useful for repeating a planned camera move. It does not recognize turns or falls. The load buttons are available on clips without camera keys or tracking. Saving during subject tracking captures the angle only.
+3. For a fall or a seated section, pause on the moment you want to reframe and choose **Fix here**. Adjust the center key with the camera controls or drag the preview. Rosmo puts return keys up to two seconds on each side. Drag the outside diamonds to lengthen or shorten the correction. Add another key inside the interval to hold the adjusted view longer. Nearby keys take precedence. Undo reverses each step.
+
+The view uses the DJI orientation recorded in the OSV. A saved Lock or Off angle is converted relative to the stabilized forward direction at capture. Loading selects Horizon on the destination. Use a separate color preset for LUTs and grading.
 
 ## Snowboard POV
 
@@ -33,7 +41,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.9.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.10.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

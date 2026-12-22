@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.9
+# Headless editing with rosmo 0.10
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -41,6 +41,23 @@ rosmo agent status "$dir/job-1"
 `board PROJECT REVISION [TARGET_Y]` applies the POV preset, then writes linear pitch keys into the trim. The target is a fraction of image height from the top, 0.60 through 0.80, default 0.71. This is a local contrast detector for dark boards on snow. It needs no model. Review the result, especially through occlusions. Existing keys or tracking prevent either POV action. Errors leave the document unchanged. The forward angle is relative to the stabilized camera, so the mounting direction matters. Use `set.curvature` from 0 (rectilinear) to 1 (stereographic) for custom lenses. The preset sets 0.92, a 172° field of view and −47° pitch.
 
 `apply-cut DIRECTORY PROJECT` copies a reviewed document into the folder’s clip editor. It requires the source to be present or linked there and refuses to overwrite an existing folder edit. Open the folder after applying. The document, clip editor and timeline each keep a separate snapshot. Add the document directly to the timeline if you only need a sequence export.
+
+## Reuse a gyro view
+
+Save the current angle and optional camera path, then load the angle on a fresh Osmo edit. These example frames require a source trim containing frame 7912 and a second clip with at least 4681 frames.
+
+```sh
+rosmo agent save-view ride.rosmo 7912 Snowboard.rosmoview
+rosmo agent init second.OSV second.rosmo
+rosmo agent load-view second.rosmo 0 Snowboard.rosmoview angle
+rosmo agent fix-view second.rosmo 1 4620 60 0 -10 0 172
+rosmo agent summary second.rosmo 4620
+rosmo agent summary second.rosmo 4680
+```
+
+`save-view PROJECT FRAME FILE` writes a new file without changing the project revision. The first argument after the project for `load-view` and `fix-view` is the expected revision. All frame numbers are absolute source frames. `load-view` defaults to `angle`. Choose `path` instead to replay saved camera angles at proportionate positions in a new trim. Use a fresh camera edit. Loading preserves trim, grade, audio and resolution settings. It sets the aspect ratio, curvature and Horizon stabilization. Each destination uses its own gyro data. A short target trim that would merge two keys is rejected.
+
+`fix-view PROJECT REVISION FRAME RADIUS_FRAMES PAN TILT ROLL FOV` inserts a local correction. Camera angles are in degrees. The example uses a radius of 60 frames and returns to the saved angle at frame 4680. The closest existing key on each side bounds the change if it falls inside the radius. The command protects active tracking and avoids splitting eased moves outside the requested span. Use `edit` with `keyframe` to adjust a key after insertion.
 
 ## Build a sequence
 
