@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.18.1
+# Headless editing with rosmo 0.19
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -191,6 +191,24 @@ Send a `speed_ramp` operation with exactly one of `preset` or `points`. The pres
 Each pair gives an absolute source frame boundary and a multiplier from 0.25 through 8. Use 2–32 strictly increasing boundaries from zero through the exclusive source end. Speed changes linearly in playback time. Between two points the duration in seconds is twice their source frame distance divided by the source fps and the sum of the multipliers. The outer rates extend to uncovered frames. Trim and split keep the original path. A new curve replaces the path on the selected shot.
 
 `timeline DIR show` returns `curve` and a null `speed` for variable timing. For a constant rate it returns an empty curve and a numeric speed. Use `timeline DIR camera OUTPUT_FRAME` for the rate at the displayed source frame. Camera audio uses pitch correction on macOS and Linux. Slow motion repeats existing samples. Check the output ranges before adding transitions and music.
+
+### Apply camera effects
+
+Use `rosmo agent timeline DIR camera OUTPUT_FRAME [INDEX]` to find the source frame. Read `clips[].effects` in `timeline DIR show`. Place a timed effect on an existing shot, including one with tracking or manual keys. For a shot containing source frames 120 through 209, using the current revision in place of 1, run
+
+```sh
+rosmo agent timeline "$dir" edit - <<'JSON'
+{"revision":1,"ops":[
+  {"op":"camera_effect","index":0,"effect":{"kind":"tiny_planet","start":120,"end":210,"shape":"pulse","strength":100}}
+]}
+JSON
+```
+
+To move or replace an effect include `"replace":120` in the operation, using the original start. Remove it with `{"op":"camera_effect","index":0,"replace":120,"effect":null}`. For a standalone cut, `agent edit` with `{"revision":1,"set":{"effects":[{"kind":"punch_in","start":120,"end":210,"strength":50}]}}` replaces the full list. An empty list clears the effects.
+
+Use absolute source frames with an exclusive end. Keep effects sorted, at least three frames long and disjoint, up to 256 per recording in each shot. Strength runs from 0 to 100 and defaults to 100. Choose `pulse` (default), `enter`, `exit` or `hold`. Kinds include `tiny_planet`, `sky_tunnel`, `planet_twist`, `tunnel_twist`, `punch_in`, `pull_wide`, `roll_left`, `roll_right`, `whip_left` and `whip_right`. Use 360° footage for globe projections and whips. Panorama output ignores this layer.
+
+Inspect `camera` for the underlying path and `render_camera`, `render_curvature` and `effect` for the rendered framing in `timeline DIR camera` or `agent summary`. Keep the underlying path when changing a key to avoid baking in the bank or effect twice. Review frames before, during and after a speed change or transition.
 
 ### Reframe a timeline shot
 

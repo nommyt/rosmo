@@ -152,6 +152,13 @@ impl Segment {
     // half-open boundaries so retimed, repeated and skipped frames agree.
     pub fn follow_range(&self, rate: f64) -> Option<std::ops::Range<usize>> {
         let track = self.edit.tracking.as_ref()?;
+        self.output_range(track.start..track.end, rate)
+    }
+    pub fn output_range(
+        &self,
+        source: std::ops::Range<usize>,
+        rate: f64,
+    ) -> Option<std::ops::Range<usize>> {
         let lower = |frame| {
             let (mut lo, mut hi) = (0, self.len_at(rate));
             while lo < hi {
@@ -164,7 +171,7 @@ impl Segment {
             }
             lo
         };
-        let range = lower(track.start)..lower(track.end);
+        let range = lower(source.start)..lower(source.end);
         (!range.is_empty()).then_some(range)
     }
     pub fn visible_keys(&self) -> &[(usize, [f32; 4])] {
@@ -428,6 +435,11 @@ pub enum Change {
     },
     BakeTrack {
         index: usize,
+    },
+    CameraEffect {
+        index: usize,
+        replace: Option<usize>,
+        effect: Option<crate::effects::Effect>,
     },
     CameraMove {
         index: usize,
@@ -712,7 +724,7 @@ impl Timeline {
         self.output.apply(&mut view);
         // Resolve the box before changing the follow ramp or removing a
         // previous track. The source snapshot's keys stay intact.
-        view.camera = view.framed(&clip.rig, seed);
+        view.camera = view.with_bank(&clip.rig, seed, view.at(seed));
         view.bank = 0.;
         view.tracking = None;
         view.keys.clear();
@@ -868,6 +880,25 @@ impl Timeline {
                 let e = Arc::make_mut(&mut c.edit);
                 self.output.apply(e);
                 e.bake_track();
+            }
+            Change::CameraEffect {
+                index,
+                replace,
+                effect,
+            } => {
+                clip(index)?;
+                let c = &mut self.clips[index];
+                if let Some(fx) = effect {
+                    ensure!(
+                        self.output.format != 3,
+                        "Choose a reframed canvas for camera effects"
+                    );
+                    ensure!(
+                        fx.start < c.end && fx.end > c.start,
+                        "Effect outside the selected shot"
+                    );
+                }
+                Arc::make_mut(&mut c.edit).change_effect(c.frames, replace, effect)?;
             }
             Change::CameraMove { index, kind } => {
                 clip(index)?;

@@ -923,3 +923,71 @@ fn custom_curve_has_exact_duration_and_rejects_bad_edits() {
     assert!(t.clips[0].curve.is_empty());
     assert_eq!(t.total(), 235);
 }
+
+#[test]
+fn timed_effect_is_source_locked_across_retiming_tracking_and_splits() {
+    use rosmo::effects::{Effect, Kind as FxKind, Shape};
+    let mut t = Timeline::default();
+    let mut p = segment(30., 240);
+    let edit = std::sync::Arc::make_mut(&mut p.edit);
+    edit.tracking = Some(rosmo::track::Track::world(
+        0,
+        vec![[21., -5., 1., 1.]; 240],
+        30.,
+    ));
+    edit.keys.push((111, [0., -16., 5., 83.]));
+    let original = edit.clone();
+    t.insert(0, p).unwrap();
+    let fx = Effect {
+        kind: FxKind::PlanetTwist,
+        start: 58,
+        end: 171,
+        shape: Shape::Pulse,
+        strength: 95.,
+    };
+    let add = |v| Change::CameraEffect {
+        index: 0,
+        replace: None,
+        effect: Some(v),
+    };
+    t.change(add(fx)).unwrap();
+    assert!(
+        t.change(add(Effect {
+            start: 100,
+            end: 201,
+            ..fx
+        }))
+        .is_err()
+    );
+    assert_eq!(t.clips[0].edit.effects, [fx]);
+    t.change(ramp(0, &[(0, 3.), (130, 0.5), (240, 1.)]))
+        .unwrap();
+    let unsplit = t.clone();
+    t.change(Change::Split {
+        index: 0,
+        frame: 111,
+    })
+    .unwrap();
+    let rig = rosmo::djmd::Rig::single(2.);
+    for frame in 0..t.total() {
+        let (i, f) = t.locate(frame, 0).unwrap();
+        let shot = &t.clips[i];
+        assert_eq!(
+            shot.edit.framed(&rig, f),
+            unsplit.clips[0].edit.framed(&rig, f)
+        );
+        let range = shot.output_range(58..171, t.fps).unwrap();
+        assert_eq!(
+            range.contains(&(frame - t.spans()[i].start)),
+            fx.contains(f)
+        );
+    }
+    t.change(Change::CameraEffect {
+        index: 0,
+        replace: Some(58),
+        effect: None,
+    })
+    .unwrap();
+    assert_eq!(*t.clips[0].edit, original);
+    assert_eq!(t.clips[1].edit.effects, [fx]);
+}

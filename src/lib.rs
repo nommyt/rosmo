@@ -5,6 +5,7 @@ pub mod color;
 pub mod composite;
 pub mod djmd;
 pub mod edit;
+pub mod effects;
 pub mod extensions;
 pub mod flow;
 pub mod gpu;

@@ -258,7 +258,7 @@ impl Track {
     /// Project into the editable camera. Use overlay_at with Edit::framed
     /// when the rendered view includes automatic banking.
     pub fn overlay(&self, e: &Edit, f: usize) -> Option<[f32; 4]> {
-        self.overlay_at(e, f, e.at(f))
+        self.overlay_at(e, f, e.effected(f, e.at(f)))
     }
     pub fn overlay_at(&self, e: &Edit, f: usize, cam: [f32; 4]) -> Option<[f32; 4]> {
         if !self.contains(f) {
@@ -279,13 +279,14 @@ impl Track {
                 );
             return Some(rect(center - half, center + half));
         }
-        let denom = p.y + e.curvature;
+        let lens = e.lens(f);
+        let denom = p.y + lens.curvature;
         if denom <= 0.001 {
             return None;
         }
-        let scale = viewport(e, cam);
+        let scale = viewport(e, lens, cam);
         let plane = Vec2::new(p.x, -p.z) / (denom * scale);
-        let scale = scale * inverse_scale(e, plane);
+        let scale = scale * inverse_scale(lens, plane);
         let center = Vec2::splat(0.5) + Vec2::new(p.x, -p.z) / (denom * scale);
         let half = Vec2::from_array(self.extent) * s * 0.5 / (scale * denom);
         Some(rect(center - half, center + half))
@@ -299,9 +300,9 @@ pub fn rect(a: Vec2, b: Vec2) -> [f32; 4] {
 }
 // Recover normalized screen position from the distorted lens plane.
 // The bounded cross term is contractive throughout the visible rectangle.
-fn inverse_scale(e: &Edit, plane: Vec2) -> Vec2 {
+fn inverse_scale(e: crate::edit::Lens, plane: Vec2) -> Vec2 {
     let mut scale = Vec2::ONE;
-    if e.action_strength() != 0. {
+    if e.action != 0. {
         for _ in 0..8 {
             let screen = 2. * plane / scale;
             scale = e.lens_scale(screen.x, screen.y);
@@ -313,7 +314,7 @@ fn inverse_scale(e: &Edit, plane: Vec2) -> Vec2 {
 fn action_lens_round_trip() {
     let mut e = Edit::new(24);
     e.smooth_pov();
-    assert_eq!(e.lens_scale(0., 0.), Vec2::ONE);
+    assert_eq!(e.base_lens().lens_scale(0., 0.), Vec2::ONE);
     e.action_lens = true;
     for curvature in [0., 0.25, 0.9, 1.] {
         e.curvature = curvature;
@@ -322,22 +323,22 @@ fn action_lens_round_trip() {
             let mut last = -2.;
             for j in -20..=20 {
                 let y = j as f32 / 20.;
-                let scale = e.lens_scale(x, y);
+                let scale = e.base_lens().lens_scale(x, y);
                 let plane = Vec2::new(x, y) * scale;
                 assert!(plane.y > last);
                 last = plane.y;
-                assert!(inverse_scale(&e, plane * 0.5).abs_diff_eq(scale, 1e-5));
+                assert!(inverse_scale(e.base_lens(), plane * 0.5).abs_diff_eq(scale, 1e-5));
             }
         }
     }
     for format in 1..=3 {
         e.format = format;
-        assert_eq!(e.lens_scale(0.8, 0.9), Vec2::ONE);
+        assert_eq!(e.base_lens().lens_scale(0.8, 0.9), Vec2::ONE);
     }
 }
-fn viewport(e: &Edit, cam: [f32; 4]) -> Vec2 {
+fn viewport(e: &Edit, lens: crate::edit::Lens, cam: [f32; 4]) -> Vec2 {
     let (w, h) = e.dimensions(true);
-    Vec2::new(1., h as f32 / w as f32) * (2. * e.radius(cam[3]))
+    Vec2::new(1., h as f32 / w as f32) * (2. * lens.radius(cam[3]))
 }
 pub fn orientation(cam: [f32; 4]) -> Quat {
     let [a, b, r, _] = cam.map(f32::to_radians);
@@ -664,8 +665,9 @@ pub fn follow(
         "Drag a larger box around the subject"
     );
     let cam = e.framed(&c.rig, seed);
-    let size = viewport(e, cam);
-    let size = size * e.lens_scale(x + u - 1., y + v - 1.);
+    let lens = e.lens(seed);
+    let size = viewport(e, lens, cam);
+    let size = size * lens.lens_scale(x + u - 1., y + v - 1.);
     let center = Vec2::new((x + u - 1.) / 2., (y + v - 1.) / 2.) * size;
     let (view, extent) = if e.format == 3 {
         let lat = (1. - y - v) * 90.;
@@ -677,10 +679,10 @@ pub fn follow(
             ),
         )
     } else {
-        let ray = e.ray(center.x, -center.y);
+        let ray = lens.ray(center.x, -center.y);
         (
             ray,
-            size * Vec2::new(u - x, v - y) * (ray.normalize().y + e.curvature),
+            size * Vec2::new(u - x, v - y) * (ray.normalize().y + lens.curvature),
         )
     };
     // Inertial coordinates decouple subject motion from camera pans.

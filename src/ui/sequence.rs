@@ -4,7 +4,9 @@ use rosmo::{
     project::Follow,
     sequence::{Change, Kind},
 };
-pub const HEIGHT: f32 = 246.;
+pub fn height(s: &State) -> f32 {
+    246. + fx::extra(s)
+}
 fn short(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     if stem.starts_with("CAM_")
@@ -21,7 +23,7 @@ pub fn library_drag(s: &mut State, d: &mut Drag, i: usize, w: f32, h: f32) {
     }
     let [x, y] = d.window;
     let moved = d.dx.abs() + d.dy.abs() > 5.;
-    let drop = moved && y >= h - HEIGHT && y <= h && x >= 0. && x <= w;
+    let drop = moved && y >= h - height(s) && y <= h && x >= 0. && x <= w;
     if d.phase == Phase::Up {
         s.studio.ghost = None;
         if drop {
@@ -208,7 +210,7 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
             if st.message.is_empty() { DIM } else { MINT },
         )))
 }
-fn step(
+pub(super) fn step(
     name: &'static str,
     value: String,
     action: impl Fn(&mut State, i32) + Copy + 'static,
@@ -275,7 +277,7 @@ pub fn inspector(s: &State, h: f32) -> El {
             .child(list);
     }
     let mut pane = col()
-        .key(format!("seq-tools{}", st.tab))
+        .key(format!("seq-tools{}-{}", st.tab, s.fx_open))
         .scroll(ScrollSpec::default())
         .w(RIGHT)
         .h(h - 63.)
@@ -568,6 +570,9 @@ pub fn inspector(s: &State, h: f32) -> El {
                 pane = pane.child(label("Music starts at the playhead.", 12., 450., DIM));
             }
         }
+        3 if s.fx_open && t.output.format != 3 && !t.clips.is_empty() => {
+            pane = pane.child(fx::panel(s))
+        }
         3 => {
             if let Some((index, _)) = t.locate(st.frame, st.index)
                 && s.job.is_none()
@@ -590,19 +595,22 @@ pub fn inspector(s: &State, h: f32) -> El {
                         |s| s.assisted = !s.assisted,
                     ));
                 }
-                pane = pane.child(controls).child(step(
-                    "FPV bank",
-                    format!("{:.0}%", t.clips[index].edit.bank),
-                    move |s, d| {
-                        let Some(part) = s.studio.doc.clips.get(index) else {
-                            return;
-                        };
-                        let strength = (part.edit.bank + 5. * d as f32).clamp(0., 100.);
-                        if strength != part.edit.bank {
-                            s.studio.change(Change::Bank { index, strength });
-                        }
-                    },
-                ));
+                pane = pane
+                    .child(controls)
+                    .child(fx::button(t.clips[index].edit.effects.len()))
+                    .child(step(
+                        "FPV bank",
+                        format!("{:.0}%", t.clips[index].edit.bank),
+                        move |s, d| {
+                            let Some(part) = s.studio.doc.clips.get(index) else {
+                                return;
+                            };
+                            let strength = (part.edit.bank + 5. * d as f32).clamp(0., 100.);
+                            if strength != part.edit.bank {
+                                s.studio.change(Change::Bank { index, strength });
+                            }
+                        },
+                    ));
             }
             if let Some((index, frame, _)) = st.camera() {
                 let part = &t.clips[index];
@@ -887,6 +895,17 @@ pub fn inspector(s: &State, h: f32) -> El {
         .child(pane)
 }
 fn drag(s: &mut State, d: &mut Drag) {
+    let extra = fx::extra(s);
+    if !d.cancelled
+        && !d.escaped
+        && (if d.phase == Phase::Down {
+            (103.0..103. + extra).contains(&d.y)
+        } else {
+            d.data >= 10.
+        })
+    {
+        return fx::drag(s, d);
+    }
     let st = &mut s.studio;
     if d.cancelled || d.escaped {
         st.ghost = None;
@@ -914,6 +933,7 @@ fn drag(s: &mut State, d: &mut Drag) {
         d.data = 0.;
         if (80.0..103.).contains(&d.y) && st.doc.output.format != 3 {
             st.tab = 3;
+            s.fx_open = false;
             let mut best = 9.;
             for (index, (part, p)) in st.doc.clips.iter().zip(&spans).enumerate() {
                 if p.end < left || p.start > left + span {
@@ -963,7 +983,7 @@ fn drag(s: &mut State, d: &mut Drag) {
             } else {
                 3.
             };
-        } else if (102.0..137.).contains(&d.y)
+        } else if (103. + extra..137. + extra).contains(&d.y)
             && let Some(m) = &st.doc.music
         {
             let a = at((m.start * st.doc.fps) as usize);
@@ -1126,6 +1146,7 @@ fn drag(s: &mut State, d: &mut Drag) {
     }
 }
 pub fn timeline(s: &State, w: f32) -> El {
+    let extra = fx::extra(s);
     let st = &s.studio;
     let t = &st.doc;
     let width = w - 40.;
@@ -1172,7 +1193,7 @@ pub fn timeline(s: &State, w: f32) -> El {
         .child(btn("zoom-in", "+", |s| s.studio.scale(true)));
     let mut bar = el()
         .key("sequence-track")
-        .size(width, 144.)
+        .size(width, 144. + extra)
         .cursor(Cursor::Pointer)
         .on_drag(|s: &mut State, d: &mut Drag, _| drag(s, d));
     for k in 0..=10 {
@@ -1364,9 +1385,12 @@ pub fn timeline(s: &State, w: f32) -> El {
                 .child(label("Camera    ·    K to add a key", 11., 500., MINT).absolute(12., 84.));
         }
     }
+    if extra > 0. {
+        bar = bar.child(fx::lane(s, width));
+    }
     bar = bar.child(
         el().size(width, 32.)
-            .absolute(0., 103.)
+            .absolute(0., 103. + extra)
             .radius(5.)
             .fill(c(0x262432)),
     );
@@ -1376,7 +1400,7 @@ pub fn timeline(s: &State, w: f32) -> El {
         if b > a {
             let mut song = row()
                 .size(b - a, 32.)
-                .absolute(a, 103.)
+                .absolute(a, 103. + extra)
                 .px(12.)
                 .radius(5.)
                 .center_y()
@@ -1393,18 +1417,23 @@ pub fn timeline(s: &State, w: f32) -> El {
             bar = bar.child(song);
             if b - a > 18. {
                 for x in [a + 4., b - 7.] {
-                    bar = bar.child(el().size(3., 17.).absolute(x, 111.).fill(c(0xdbcaff)));
+                    bar = bar.child(
+                        el().size(3., 17.)
+                            .absolute(x, 111. + extra)
+                            .fill(c(0xdbcaff)),
+                    );
                 }
             }
         }
     } else {
         bar = bar.child(
-            label("Music   ·   Add a soundtrack in Music", 12., 500., 0xbba5e0).absolute(12., 111.),
+            label("Music   ·   Add a soundtrack in Music", 12., 500., 0xbba5e0)
+                .absolute(12., 111. + extra),
         );
     }
     let x = at(st.frame).clamp(0., width);
     bar = bar
-        .child(el().size(2., 122.).absolute(x, 15.).fill(c(LIGHT)))
+        .child(el().size(2., 122. + extra).absolute(x, 15.).fill(c(LIGHT)))
         .child(
             el().size(10., 7.)
                 .absolute(x - 4., 12.)
@@ -1427,6 +1456,6 @@ pub fn timeline(s: &State, w: f32) -> El {
                 .saturating_sub(span / 2)
                 .min(total.saturating_sub(span));
         });
-    col().size(w,HEIGHT).fill(c(PANEL)).child(controls).child(col().px(20.).gap(4.).child(bar).child(pan)
+    col().size(w,height(s)).fill(c(PANEL)).child(controls).child(col().px(20.).gap(4.).child(bar).child(pan)
         .child(label("Drag clips to reorder    ·    S to split    ·    Drag diamonds to retime    ·    [  ] to jump between keys",11.,450.,DIM)))
 }

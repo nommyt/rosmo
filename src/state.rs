@@ -157,6 +157,8 @@ pub struct State {
     pub selection: Option<[f32; 4]>,
     pub show_box: bool,
     pub moves_open: bool,
+    pub fx_open: bool,
+    pub fx_hover: Option<rosmo::effects::Kind>,
     pub zoom: usize,
     pub left: usize,
     pub live: Option<[f32; 4]>,
@@ -305,6 +307,8 @@ impl State {
             selection: None,
             show_box: false,
             moves_open: false,
+            fx_open: false,
+            fx_hover: None,
             zoom: 1,
             left: 0,
             live: None,
@@ -752,7 +756,31 @@ impl State {
             _ => {}
         }
     }
+    pub fn hover_effect(&mut self, kind: rosmo::effects::Kind, inside: bool) {
+        if inside && !self.fx_open || !inside && self.fx_hover != Some(kind) {
+            return;
+        }
+        let preview = inside.then_some(kind);
+        let st = &mut self.studio;
+        if st.active {
+            if st.playing.is_some() || st.selecting || st.live.is_some() {
+                self.fx_hover = None;
+                return;
+            }
+            st.preview_effect(preview);
+            self.fx_hover = preview;
+        } else if self.playing.is_none() && self.live.is_none() {
+            self.fx_hover = preview;
+            if inside {
+                self.detail_due = None;
+                self.request_frame(false);
+            } else {
+                self.refresh();
+            }
+        }
+    }
     pub fn refresh(&mut self) {
+        self.fx_hover = None;
         let stationary = self.hq && self.playing.is_none();
         let detail = stationary
             && self.scrub_at.is_none()
@@ -765,6 +793,9 @@ impl State {
         if let Some(c) = self.clip.clone() {
             self.seq += 1;
             let mut edit = self.edit.clone();
+            if let Some(kind) = self.fx_hover {
+                edit.audition(kind, self.frame, c.frames);
+            }
             if let Some(cam) = self.live {
                 edit.camera = edit.with_bank(&c.rig, self.frame, cam);
                 edit.bank = 0.;
@@ -1157,7 +1188,7 @@ impl State {
             if join && let Some(t) = &old.tracking {
                 // Resolve the selected box against the exact view at pointer-up
                 // before changing the analysis bounds and their easing.
-                e.camera = old.framed(&c.rig, start);
+                e.camera = old.with_bank(&c.rig, start, old.at(start));
                 e.bank = 0.;
                 e.keys.clear();
                 e.tracking = None;

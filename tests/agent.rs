@@ -16,6 +16,14 @@ fn machine_contract() {
         if args[1] == "schema" {
             assert!(out.status.success());
             assert_eq!(v["api"], 1);
+            assert_eq!(
+                v["timeline"]["camera_effects"].as_array().unwrap().len(),
+                10
+            );
+            assert_eq!(
+                v["timeline"]["effect_shapes"],
+                json!(["pulse", "enter", "exit", "hold"])
+            );
             for (key, required) in [("camera_moves", "sky_flip_cw"), ("transitions", "iris")] {
                 let catalog = v["timeline"][key].as_array().unwrap();
                 assert!(catalog.contains(&json!(required)));
@@ -88,6 +96,21 @@ fn agent_workflow() {
     run(
         &["edit", "move.rosmo", "-"],
         Some(json!({"revision":1,"camera_move":"tilt_down"})),
+        false,
+    );
+    run(
+        &["edit", "move.rosmo", "-"],
+        Some(json!({"revision":1,"set":{"effects":[{"kind":"tiny_planet","start":4,"end":29}]}})),
+        true,
+    );
+    let peak = run(&["summary", "move.rosmo", "16"], None, true);
+    assert_eq!(peak["keys"], 2);
+    assert_eq!(peak["render_curvature"], 1.);
+    assert_eq!(peak["effect"]["shape"], "pulse");
+    assert!(peak["render_camera"][3].as_f64().unwrap() > 290.);
+    run(
+        &["edit", "move.rosmo", "-"],
+        Some(json!({"revision":2,"set":{"effects":[{"kind":"sky_tunnel","start":4,"end":4}]}})),
         false,
     );
     let original = fs::read(cwd.join("ride.rosmo")).unwrap();

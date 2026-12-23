@@ -163,12 +163,20 @@ impl Render<'_> {
         }
     }
     pub fn rotation(&self) -> Quat {
+        self.view().0
+    }
+    // Resolve tracking, banking and camera effects once per output frame.
+    pub(crate) fn view(&self) -> (Quat, f32) {
         let (rig, f, e) = (self.rig, self.f, self.e);
-        rig.pose(f, e.level) * crate::track::orientation(e.framed(rig, f))
+        let cam = e.framed(rig, f);
+        (
+            rig.pose(f, e.level) * crate::track::orientation(cam),
+            e.lens(f).radius(cam[3]),
+        )
     }
     // The virtual shutter moves through the current image only. Hold the
     // physical sensor pose fixed, so stabilization doesn't add blur.
-    pub(crate) fn motion(&self) -> Option<Mat3> {
+    pub(crate) fn motion(&self, base: f32) -> Option<Mat3> {
         let e = self.e;
         if e.blur == 0 || e.easing == 4 {
             return None;
@@ -179,11 +187,14 @@ impl Render<'_> {
             return None;
         }
         let pose = self.rig.pose(self.f, e.level);
-        let zoom = |cam: [f32; 4]| e.radius(cam[3]);
-        let base = zoom(e.at(self.f));
+        let zoom = |f, cam: [f32; 4]| e.lens(f).radius(cam[3]);
         let matrix = |f| {
             let cam = e.framed(self.rig, f);
-            let z = if e.format == 3 { 1. } else { zoom(cam) / base };
+            let z = if e.format == 3 {
+                1.
+            } else {
+                zoom(f, cam) / base
+            };
             Mat3::from_quat(pose * crate::track::orientation(cam))
                 * Mat3::from_diagonal(Vec3::new(z, 1., z))
         };
@@ -197,13 +208,14 @@ impl Render<'_> {
     }
     fn draw<const DEEP: bool>(&self) -> Vec<u8> {
         let (rig, f, e, lut, (w, h)) = (self.rig, self.f, self.e, self.lut, self.dims);
-        let fov = e.at(f)[3];
-        let rot = Mat3::from_quat(self.rotation());
-        let motion = self.motion();
+        let lens = e.lens(f);
+        let (rotation, radius) = self.view();
+        let rot = Mat3::from_quat(rotation);
+        let motion = self.motion(radius);
         let mats = rig.lenses.each_ref().map(|l| Mat3::from_quat(l.rotation));
         let grade = Grade::new(e, lut);
         let table = crate::color::compiled(e, lut);
-        let zoom = 2. * e.radius(fov) / w as f32;
+        let zoom = 2. * radius / w as f32;
         let stride = if DEEP { 6 } else { 4 };
         let mut buf = vec![0; w * h * stride];
         let pano = e.format == 3;
@@ -225,8 +237,8 @@ impl Render<'_> {
                         Vec3::new(s * r, c * r, z)
                     } else {
                         let u = x as f32 + 0.5 - w as f32 * 0.5;
-                        let scale = e.lens_scale(2. * u / w as f32, 2. * v / h as f32) * zoom;
-                        e.ray(u * scale.x, v * scale.y)
+                        let scale = lens.lens_scale(2. * u / w as f32, 2. * v / h as f32) * zoom;
+                        lens.ray(u * scale.x, v * scale.y)
                     };
                     let sample = |body: Vec3| {
                         let mut pixel = Vec3::ZERO;

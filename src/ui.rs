@@ -1,3 +1,4 @@
+mod fx;
 pub mod guide;
 mod sequence;
 use crate::{
@@ -1088,6 +1089,9 @@ fn follow_axes(mode: rosmo::track::FollowMode, index: Option<usize>) -> El {
     r
 }
 fn reframe(s: &State) -> El {
+    if s.fx_open && s.edit.format != 3 {
+        return fx::panel(s);
+    }
     let f = s.frame;
     let keyed = s.edit.keys.iter().any(|k| k.0 == f);
     let mut p = col()
@@ -1118,6 +1122,9 @@ fn reframe(s: &State) -> El {
                 .child(btn("tiktok", "TikTok", |s| s.social(1)))
                 .child(btn("reels", "Reels", |s| s.social(2))),
         );
+    if s.edit.format != 3 {
+        p = p.child(fx::button(s.edit.effects.len()));
+    }
     if s.edit.format == 1 {
         p = p
             .child(heading("Safe area guides"))
@@ -1935,7 +1942,7 @@ fn inspector(s: &State, h: f32) -> El {
         .child(line())
         .child(
             col()
-                .key(format!("inspector{}", s.tab))
+                .key(format!("inspector{}-{}", s.tab, s.fx_open))
                 .w(RIGHT)
                 .h(h - 53.)
                 .px(PAD)
@@ -2070,7 +2077,7 @@ fn monitor(s: &State, w: f32, h: f32) -> El {
             });
         let bounds = if s.armed {
             s.selection
-        } else if s.show_box {
+        } else if s.show_box && s.fx_hover.is_none() {
             s.edit.tracking.as_ref().and_then(|t| {
                 t.overlay_at(
                     &s.edit,
@@ -2693,7 +2700,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let multi = s.studio.active;
     let panel = if multi {
-        h - 62. - sequence::HEIGHT
+        h - 62. - sequence::height(s)
     } else if s.clip.is_some() && s.focus && s.edit.format == 1 {
         h - 146.
     } else {

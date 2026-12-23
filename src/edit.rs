@@ -18,6 +18,8 @@ pub struct Edit {
     #[serde(default)]
     pub bank: f32,
     #[serde(default)]
+    pub effects: Vec<crate::effects::Effect>,
+    #[serde(default)]
     pub easing: u8,
     #[serde(default)]
     pub blur: u8,
@@ -86,6 +88,7 @@ impl Edit {
             curvature: 0.,
             action_lens: false,
             bank: 0.,
+            effects: vec![],
             easing: 0,
             blur: 0,
             color: crate::color::Color::neutral(1),
@@ -130,6 +133,7 @@ impl Edit {
             self.tracking.as_ref().is_none_or(|t| t.valid(frames)),
             "Invalid subject track"
         );
+        self.check_effects(frames)?;
         self.color.validate()?;
         ensure!(
             self.grade
@@ -208,7 +212,7 @@ impl Edit {
     /// Physical framing for rendering and selection. Keep the automatic
     /// roll out of editable keys, tracking offsets and saved camera paths.
     pub fn framed(&self, rig: &crate::djmd::Rig, f: usize) -> [f32; 4] {
-        self.with_bank(rig, f, self.at(f))
+        self.effected(f, self.with_bank(rig, f, self.at(f)))
     }
 
     /// During a live drag, maintain the turn rate of the underlying path.
@@ -373,6 +377,23 @@ impl Edit {
             _ => (panorama, panorama / 2),
         }
     }
+    pub(crate) fn base_lens(&self) -> Lens {
+        Lens {
+            curvature: self.curvature,
+            action: if self.action_lens && self.format == 0 {
+                self.curvature * self.curvature
+            } else {
+                0.
+            },
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Lens {
+    pub curvature: f32,
+    pub action: f32,
+}
+impl Lens {
     /// Width from center to edge of the virtual camera plane. Keeping
     /// the angular field fixed lets a lens change preserve framing.
     pub(crate) fn radius(&self, fov: f32) -> f32 {
@@ -383,13 +404,6 @@ impl Edit {
             a.sin() / (a.cos() + self.curvature)
         }
     }
-    pub(crate) fn action_strength(&self) -> f32 {
-        if self.action_lens && self.format == 0 {
-            self.curvature * self.curvature
-        } else {
-            0.
-        }
-    }
     /// Action wide uses symmetric compression along both axes. The cross
     /// term lets the corners retain more horizontal detail than the middle
     /// of the top/bottom edge. Match pixel() in stitch.wgsl.
@@ -397,7 +411,7 @@ impl Edit {
         let u = (x * x).min(1.);
         let v = (y * y).min(1.);
         glam::Vec2::ONE
-            + self.action_strength()
+            + self.action
                 * glam::Vec2::new(
                     0.078 - 0.258 * v + 0.034 * v * v + u * (0.112 * v - 0.041),
                     0.040 - 0.082 * v + 0.029 * v * v + u * (0.019 * v - 0.029),
@@ -414,6 +428,8 @@ impl Edit {
         let d = (k + (1. + (1. - k * k) * r2).sqrt()) / (1. + r2);
         glam::Vec3::new(x * d, d - k, z * d)
     }
+}
+impl Edit {
     pub fn pov(&mut self) {
         self.format = 0;
         self.level = 1;
@@ -524,17 +540,17 @@ fn lens_round_trip_and_legacy_documents() {
     for k in [0., 0.35, 0.92, 1.] {
         e.curvature = k;
         for angle in [35., 100., 172., 175.] {
-            let x = e.radius(angle);
-            let ray = e.ray(x, 0.).normalize();
+            let x = e.base_lens().radius(angle);
+            let ray = e.base_lens().ray(x, 0.).normalize();
             assert!((ray.x.atan2(ray.y).to_degrees() * 2. - angle).abs() < 0.001);
-            let ray = e.ray(x, -0.2).normalize();
+            let ray = e.base_lens().ray(x, -0.2).normalize();
             assert!((ray.x / (ray.y + k) - x).abs() < 0.001);
         }
     }
     e.pov();
-    let half = e.radius(e.camera[3]) * 9. / 16.;
+    let half = e.base_lens().radius(e.camera[3]) * 9. / 16.;
     e.portrait();
-    assert!((e.radius(e.camera[3]) * 16. / 9. - half).abs() < 0.001);
+    assert!((e.base_lens().radius(e.camera[3]) * 16. / 9. - half).abs() < 0.001);
     for k in [-0.1, 1.1, f32::NAN] {
         e.curvature = k;
         assert!(e.validate(150).is_err());

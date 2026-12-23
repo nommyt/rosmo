@@ -1,4 +1,4 @@
-# rosmo 0.18.1
+# rosmo 0.19
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -63,6 +63,14 @@ Open **Sequence → Camera**. The inspector follows the shot under the playhead.
 
 Straight splits of the same recording at the same speed share the running decoder and optical flow history. The renderer applies each shot's own camera and color settings. Camera audio runs continuously across compatible cuts at equal volume.
 
+## Camera effects
+
+Open **Frame → Camera effects** for one recording or **Camera → Camera effects** on a timeline shot. Pause and hover over a preset to see its peak on the current frame. Click to place a three-second pulse, shortened to fit the available space. Clicking another preset inside an effect changes its look and preserves its timing. The camera still follows your keys, tracked subject and gyro bank underneath.
+
+Try **Tiny planet** on a snowboard run, **Sky tunnel** on a lift, or a twist to spin through the reveal. Use 360° footage for these projections and wide turns. **Punch in** tightens framing on a tracked rider. **Pull wide**, rolls and whips can emphasize a turn. Panorama export skips camera effects.
+
+Drag the gold block on the timeline to move it, or drag its ends to trim. The inspector strip seeks within one shot. **Set in** and **Set out** include the displayed frame. **Pulse** returns to the original framing. **In** builds to the effect, **Out** starts at its peak, and **Hold** keeps it steady. Use In and Out on opposite sides of a cut. Adjust strength, play from the start or remove the effect independently of the underlying camera. Timing follows the original recording through speed changes, trims and splits.
+
 ## Speed and camera motion
 
 **Sequence → Clip → Speed** retimes the selected segment from 0.25× through 8×. For a gradual change open **Sequence → Clip → Speed curve**. Pick Ramp up, Ramp down, Highlight, Rush, Montage or Pulse. Highlight slows the middle of the shot. Use the graph to line up that interval with a turn.
@@ -96,7 +104,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.18.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.19.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

@@ -42,7 +42,7 @@ pub struct Studio {
     pub selection: Option<[f32; 4]>,
     pub tab: u8,
     pub history: Option<(u64, rosmo::history::Log)>,
-    live: Option<(usize, [f32; 4])>,
+    pub(super) live: Option<(usize, [f32; 4])>,
     wheel: Option<(Instant, usize, usize, u64)>,
     pub zoom: usize,
     pub left: usize,
@@ -222,6 +222,21 @@ impl Studio {
         if repeated && (self.ready || self.pending) {
             return;
         }
+        self.submit(self.doc.clone());
+    }
+    pub(super) fn preview_effect(&mut self, kind: Option<rosmo::effects::Kind>) {
+        let Some(kind) = kind else {
+            return self.refresh();
+        };
+        let Some((i, frame)) = self.doc.locate(self.frame, self.index) else {
+            return;
+        };
+        let mut doc = (*self.doc).clone();
+        let part = &mut doc.clips[i];
+        Arc::make_mut(&mut part.edit).audition(kind, frame, part.frames);
+        self.submit(Arc::new(doc));
+    }
+    fn submit(&mut self, doc: Arc<Timeline>) {
         self.id += 1;
         self.pending = self
             .draw
@@ -229,7 +244,7 @@ impl Studio {
             .expect("active studio")
             .send(Draw {
                 index: self.index,
-                doc: self.doc.clone(),
+                doc,
                 live: self.live,
                 frame: self.frame,
                 id: self.id,
@@ -413,6 +428,7 @@ impl Studio {
     }
     pub fn change(&mut self, op: Change) {
         if let Change::CameraMove { index, .. }
+        | Change::CameraEffect { index, .. }
         | Change::Bank { index, .. }
         | Change::Follow { index, .. }
         | Change::BakeTrack { index }
@@ -505,7 +521,9 @@ impl Studio {
     fn camera_change(&mut self, index: usize, op: Change, merge: bool) {
         let mut t = (*self.doc).clone();
         self.live = None;
-        let action = if merge {
+        let action = if matches!(op, Change::CameraEffect { .. }) {
+            Action::Edit("Camera effect")
+        } else if merge {
             Action::Merge("Camera")
         } else {
             Action::Edit("Camera")

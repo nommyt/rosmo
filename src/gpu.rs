@@ -354,20 +354,18 @@ impl Engine {
         let b = cache.as_mut().context("GPU scratch")?;
         let mut p = [[0f32; 4]; 27];
         let e = r.e;
+        let lens = e.lens(r.f);
+        let (rotation, radius) = r.view();
         p[0] = [w as f32, h as f32, r.frame.side as f32, deep as u8 as f32];
         p[1] = [
             (e.format == 3) as u8 as f32,
-            2. * e.radius(e.at(r.f)[3]) / w as f32,
+            2. * radius / w as f32,
             r.flow.0.len() as f32,
             e.lut_strength / 100.,
         ];
-        for (i, q) in [
-            r.rotation(),
-            r.rig.lenses[0].rotation,
-            r.rig.lenses[1].rotation,
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, q) in [rotation, r.rig.lenses[0].rotation, r.rig.lenses[1].rotation]
+            .into_iter()
+            .enumerate()
         {
             for (j, v) in Mat3::from_quat(q).to_cols_array_2d().iter().enumerate() {
                 p[i * 3 + j + 2][..3].copy_from_slice(v);
@@ -386,7 +384,7 @@ impl Engine {
             1. + e.grade[2] / 100.,
             e.grade[5] / 100.,
             e.grade[6] / 100.,
-            e.curvature,
+            lens.curvature,
         ];
         p[19] = [
             e.tone[0] * 0.0025,
@@ -395,7 +393,7 @@ impl Engine {
             e.tone[3] * 0.01,
         ];
         let (s, c) = e.tone[4].to_radians().sin_cos();
-        p[20] = [s, c, e.action_strength(), 0.];
+        p[20] = [s, c, lens.action, 0.];
         if let Some(l) = lut {
             p[21] = l.min.extend(l.size as f32).to_array();
             p[22] = l.scale.extend(0.).to_array();
@@ -410,7 +408,7 @@ impl Engine {
             self.queue
                 .write_buffer(&b.flow, 0, bytemuck::cast_slice(&r.flow.0));
         }
-        if let Some(m) = r.motion() {
+        if let Some(m) = r.motion(radius) {
             for (j, v) in m.to_cols_array_2d().iter().enumerate() {
                 p[24 + j][..3].copy_from_slice(v);
             }
