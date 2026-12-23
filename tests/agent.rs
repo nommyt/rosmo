@@ -66,6 +66,92 @@ fn agent_workflow() {
     let clip = fs::canonicalize(std::env::var_os("ROSMO_TEST_CLIP").unwrap()).unwrap();
     run(&["init", clip.to_str().unwrap(), "a.rosmo"], None, true);
     let source = clip.to_str().unwrap();
+    let doc = "repair.rosmo";
+    run(&["init", source, doc], None, true);
+    run(
+        &["edit", doc, "-"],
+        Some(
+            json!({"revision":0,"set":{"camera":[-122,0,0,100],"start":0,"end":24,"level":2,"curvature":0.0,"size":0}}),
+        ),
+        true,
+    );
+    run(
+        &["track", doc, "1", "0", "0.37", "0.29", "0.61", "0.72"],
+        None,
+        true,
+    );
+    run(
+        &["scout", doc, "10", "-122", "0", "100", "view.png"],
+        None,
+        true,
+    );
+    assert!(cwd.join("view.png").is_file());
+    for (rev, radius, ok) in [("1", "3", false), ("2", "9000", false), ("2", "3", true)] {
+        run(
+            &[
+                "pin-track",
+                doc,
+                rev,
+                "10",
+                radius,
+                "0.37",
+                "0.29",
+                "0.61",
+                "0.72",
+                "--view",
+                "-122",
+                "0",
+                "100",
+            ],
+            None,
+            ok,
+        );
+    }
+    let before: Value = serde_json::from_slice(&fs::read(cwd.join(doc)).unwrap()).unwrap();
+    assert_eq!(before["edit"]["camera"], json!([-122.0, 0.0, 0.0, 100.0]));
+    run(
+        &["edit", doc, "-"],
+        Some(json!({"revision":3,"follow":{"bridge":[4,18]}})),
+        true,
+    );
+    let held = run(&["summary", doc], None, true);
+    assert_eq!(held["tracking"]["gaps"], json!([[5, 18]]));
+    run(
+        &["edit", doc, "-"],
+        Some(json!({"revision":4,"follow":{"bridge":[6,18]}})),
+        false,
+    );
+    run(
+        &[
+            "recover-track",
+            doc,
+            "4",
+            "10",
+            "0.37",
+            "0.29",
+            "0.61",
+            "0.72",
+            "--view",
+            "-122",
+            "0",
+            "100",
+        ],
+        None,
+        true,
+    );
+    run(
+        &[
+            "retrack", doc, "5", "10", "3", "0.37", "0.29", "0.61", "0.72",
+        ],
+        None,
+        true,
+    );
+    assert!(
+        run(&["summary", doc], None, true)["tracking"]["estimated_in_trim"]
+            .as_u64()
+            .unwrap()
+            < 13
+    );
     run(&["init", source, "ride.rosmo"], None, true);
     run(
         &["edit", "ride.rosmo", "-"],

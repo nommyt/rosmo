@@ -21,6 +21,8 @@ use std::{
 
 fn schema() -> Value {
     json!({
+        "tracking_bridge":"follow.bridge [left,right] replaces intervening samples with estimates between two observed source frames, preserving the endpoints.",
+        "tracking_view":"Append --view PAN TILT FOV after the box or optional model for track, recover-track, pin-track and retrack to select on a matching scout image.",
         "api":1,"prefix":"rosmo agent","commands":[
             "review PROJECT OUTPUT.png [COUNT|at=FRAME,...]","verify PROJECT RENDER.mp4 [--decode]","query PROJECT JSON_POINTER ...",
             "timeline DIRECTORY track REVISION INDEX OUTPUT_FRAME LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]","timeline DIRECTORY review OUTPUT.png [COUNT|cuts|at=FRAME,...]","timeline DIRECTORY verify RENDER.mp4 [--decode]","timeline DIRECTORY query JSON_POINTER ...",
@@ -31,14 +33,21 @@ fn schema() -> Value {
             "board PROJECT REVISION [TARGET_Y]",
             "save-view PROJECT FRAME OUTPUT.rosmoview","load-view PROJECT REVISION PRESET.rosmoview [angle|path]",
             "fix-view PROJECT REVISION FRAME RADIUS_FRAMES PAN TILT ROLL FOV",
+            "scout PROJECT SEED PAN TILT FOV OUTPUT.png","timeline DIRECTORY scout INDEX OUTPUT_FRAME PAN TILT FOV OUTPUT.png",
             "track PROJECT REVISION SEED LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]",
+            "pin-track PROJECT REVISION SEED RADIUS_FRAMES LEFT TOP RIGHT BOTTOM",
+            "retrack PROJECT REVISION SEED RADIUS_FRAMES LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]",
+            "recover-track PROJECT REVISION SEED LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]",
+            "timeline DIRECTORY pin-track REVISION INDEX OUTPUT_FRAME RADIUS_FRAMES LEFT TOP RIGHT BOTTOM",
+            "timeline DIRECTORY retrack REVISION INDEX OUTPUT_FRAME RADIUS_FRAMES LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]",
+            "timeline DIRECTORY recover-track REVISION INDEX OUTPUT_FRAME LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]",
             "sheet PROJECT OUTPUT.png [COUNT]","still PROJECT FRAME OUTPUT.png","export PROJECT OUTPUT.mp4 [--background JOB_DIRECTORY]",
             "status JOB_DIRECTORY","cancel JOB_DIRECTORY",
             "timeline DIRECTORY [show|inspect]","timeline DIRECTORY camera OUTPUT_FRAME [INDEX]","timeline DIRECTORY edit PATCH.json|-","timeline DIRECTORY still FRAME OUTPUT.png","timeline DIRECTORY export [OUTPUT.mp4] [--background JOB_DIRECTORY]"
         ],
         "timeline":{"example":{"revision":0,"ops":[{"op":"add","source":"one.OSV","start":0,"end":90},{"op":"add","source":"two.OSV"},{"op":"transition","index":0,"kind":"dissolve","frames":12}]},"ops":["add source or project [index,start,end]","trim index [start,end]","split index frame","move index to","duplicate index","grade index [exposure,contrast,saturation,warmth,tint,shadows,highlights,strength]","copy_color index from","remove index","transition index kind frames","speed index speed (0.25 to 8, clears curve)","speed_ramp index preset OR points [[source_boundary,speed],...] (2 to 32)","bake_track index","follow index settings (same as clip follow)","camera_move index kind","camera_effect index [replace=existing_start] [effect={kind,start,end,shape,strength}] (omit effect to remove)","bank index strength (0 to 100)","keyframe index frame [camera,radius]","move_keyframe index frame to","remove_keyframe index frame","motion index [easing,blur]","volume index volume","music path [start,offset,duration,volume,fade_in,fade_out]","clear_music","output [format,size,quality,hevc,hardware]"],"transitions":rosmo::sequence::Kind::GRID.into_iter().flatten().collect::<Vec<_>>(),"speed_ramps":rosmo::sequence::Ramp::GRID.into_iter().flatten().map(|(_,kind)|kind).collect::<Vec<_>>(),"camera_effects":rosmo::effects::Kind::GRID.into_iter().flatten().map(|(_,kind)|kind).collect::<Vec<_>>(),"effect_shapes":rosmo::effects::Shape::ALL,"camera_moves":rosmo::sequence::CameraMove::GRID.into_iter().flatten().map(|(_,kind)|kind).collect::<Vec<_>>(),"units":"Zero-based. Trim, split, camera keys and correction radii use source frames. Camera angles use the output lens. Transition after index uses output frames. Music times in seconds, volume in percent."},
         "patch_example":{"revision":0,"preset":"reels","set":{"start":0,"end":60,"color":{"profile":1,"mix":65},"hardware":true},"keyframe":{"frame":0,"camera":[0,0,0,48]}},
-        "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama","pov","smooth-pov"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt], mode (both, pan, tilt), ease_seconds (0-5) on active track","camera_move":"one of timeline.camera_moves over the current trim","set":"partial edit object, effects=[{kind,start,end,shape,strength}], arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
+        "patch":{"revision":"required","preset":["tiktok","reels","landscape","panorama","pov","smooth-pov"],"look":"optional .rosmolook path","track_file":"optional .rosmotrack path","follow":"optional start, end, smooth (0-100), offset [pan, tilt], mode (both, pan, tilt), ease_seconds (0-5), bridge [left,right] between observed source frames on active track","camera_move":"one of timeline.camera_moves over the current trim","set":"partial edit object, effects=[{kind,start,end,shape,strength}], arrays replace whole arrays, tracking accepts null to clear","keyframe":"upsert one frame and camera"},
         "edit":Edit::new(120),"units":{"start":"inclusive frame","end":"exclusive frame","camera":["yaw degrees","pitch degrees","roll degrees","horizontal field of view degrees"],"track":"normalized XY corners in the uncropped monitor","audio":"seconds","file_paths":"resolved from current working directory"},
         "fields":{"bank":"0–100% FPV roll in turns, inactive in panorama. Timeline op bank takes index and strength.","action_lens":"boolean, 16:9 action projection scaled by curvature","curvature":"0 rectilinear to 1 stereographic","easing":["smooth","linear","ease-in","ease-out","hold"],"blur":["off","90°","180°","360°"],"format":["16:9","9:16","1:1","360"],"size":["720","1080","2160","1440"],"level":["off","horizon","lock","smooth"],"quality":["draft","balanced","master"],"grade":["exposure EV","contrast","saturation","warmth","tint","shadows","highlights"],"tone":["blacks","whites","gamma","vibrance","hue"],"color.input":["legacy","Rec.709","sRGB"],"color.profile":["neutral","alpine","film","mono"],"color.bands":"Red, yellow, green, cyan, blue, magenta. Each is [hue degrees, saturation, luminance]"},
         "background":"Use a new job directory. Status contains state, completed and total. Terminal states are done, canceled and failed. Jobs use a snapshot of the edit.",
@@ -47,6 +56,58 @@ fn schema() -> Value {
 fn summary(p: &Project) -> Value {
     json!({"revision":p.revision,"frames":p.frames,"trim":[p.edit.start,p.edit.end],"dimensions":p.edit.dimensions(false),"source":p.source})
 }
+fn scout_view(args: &[String]) -> Result<[f32; 3]> {
+    ensure!(args.len() == 3, "Expected PAN TILT FOV");
+    Ok([args[0].parse()?, args[1].parse()?, args[2].parse()?])
+}
+fn selection(cmd: &str, mut args: &[String]) -> Result<(track::Tool, track::Selection)> {
+    let search = if let Some(i) = args.iter().position(|v| v == "--view") {
+        let view = scout_view(&args[i + 1..])?;
+        args = &args[..i];
+        Some(view)
+    } else {
+        None
+    };
+    let tool = match cmd {
+        "recover-track" => track::Tool::Recover,
+        "track" => track::Tool::Replace,
+        "pin-track" | "retrack" => {
+            let (radius, rest) = args
+                .split_first()
+                .context("Missing radius in source frames")?;
+            args = rest;
+            if cmd == "pin-track" {
+                track::Tool::Pin(radius.parse()?)
+            } else {
+                track::Tool::Retrack(radius.parse()?)
+            }
+        }
+        _ => bail!("Unknown tracking command"),
+    };
+    ensure!(
+        args.len() == 4 || args.len() == 5 && cmd != "pin-track",
+        "Expected LEFT TOP RIGHT BOTTOM and optional model for automatic tracking"
+    );
+    let bounds = [
+        args[0].parse()?,
+        args[1].parse()?,
+        args[2].parse()?,
+        args[3].parse()?,
+    ];
+    let model = args
+        .get(4)
+        .map(|path| extensions::Model::load(Path::new(path)))
+        .transpose()?;
+    Ok((
+        tool,
+        track::Selection {
+            bounds,
+            model,
+            search,
+        },
+    ))
+}
+
 fn mutate(
     path: &Path,
     action: Action,
@@ -515,30 +576,18 @@ pub fn run(a: &[String]) -> Result<Value> {
             doc.edit = rosmo::pov::board(doc.clip()?.as_ref(), &doc.edit, target, |_| true)?;
             Ok(())
         }),
-        (Some("track"), 8 | 9) => mutate(p(1), Action::Edit(&a[0]), |doc| {
-            ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
-            let c = doc.clip()?;
-            let seed = a[3].parse::<usize>()?;
-            let b = [
-                a[4].parse::<f32>()?,
-                a[5].parse()?,
-                a[6].parse()?,
-                a[7].parse()?,
-            ];
-            ensure!(
-                b.iter().all(|x| (0.0..=1.).contains(x))
-                    && b[0] < b[2]
-                    && b[1] < b[3]
-                    && (doc.edit.start..doc.edit.end).contains(&seed),
-                "Invalid seed or box"
-            );
-            let model = a
-                .get(8)
-                .map(|path| extensions::Model::load(Path::new(path)))
-                .transpose()?;
-            doc.edit.tracking = Some(track::follow(&c, &doc.edit, seed, b, model, |_| true)?);
-            Ok(())
-        }),
+        (Some(cmd @ ("track" | "recover-track" | "pin-track" | "retrack")), 8..=14) => {
+            mutate(p(1), Action::Edit(cmd), |doc| {
+                ensure!(a[2].parse::<u64>()? == doc.revision, "Revision mismatch");
+                let seed = a[3].parse()?;
+                let (tool, selection) = selection(cmd, &a[4..])?;
+                let clip = doc.clip()?;
+                let e = &doc.edit;
+                doc.edit.tracking =
+                    Some(tool.run(&clip, e, e.start..e.end, seed, selection, |_| true)?);
+                Ok(())
+            })
+        }
         (Some("sheet"), 3 | 4) => {
             let doc = Project::open(p(1))?;
             let c = doc.clip()?;
@@ -549,6 +598,19 @@ pub fn run(a: &[String]) -> Result<Value> {
                 .unwrap_or(12);
             let sheet = media::sheet(&c, &doc.edit, doc.lut()?.as_deref(), count, p(2))?;
             Ok(json!({"revision":doc.revision,"output":p(2),"fps":c.fps,"sheet":sheet}))
+        }
+        (Some("scout"), 7) => {
+            let doc = Project::open(p(1))?;
+            let f = a[2].parse::<usize>()?;
+            ensure!(
+                (doc.edit.start..doc.edit.end).contains(&f),
+                "Frame outside trim"
+            );
+            let view = scout_view(&a[3..6])?;
+            let mut e = doc.edit.clone();
+            track::scout(&mut e, view)?;
+            media::snapshot(doc.clip()?.as_ref(), &e, doc.lut()?.as_deref(), f, p(6))?;
+            Ok(json!({"frame":f,"output":p(6),"revision":doc.revision,"view":view}))
         }
         (Some("still"), 4) => {
             let doc = Project::open(p(1))?;
@@ -657,25 +719,33 @@ fn timeline(root: &Path, args: &[String]) -> Result<Value> {
                 },
             )?;
         }
-        ["track", rev, shot, frame, l, top, r, bottom, ..]
-            if parts.len() == 8 || parts.len() == 9 =>
-        {
+        [
+            cmd @ ("track" | "recover-track" | "pin-track" | "retrack"),
+            rev,
+            shot,
+            frame,
+            ..,
+        ] => {
             ensure!(
                 rev.parse::<u64>()? == t.revision,
                 "Timeline revision mismatch"
             );
-            let model = parts
-                .get(8)
-                .map(|path| extensions::Model::load(Path::new(path)))
-                .transpose()?;
-            t.track_shot(
-                shot.parse()?,
-                frame.parse()?,
-                [l.parse()?, top.parse()?, r.parse()?, bottom.parse()?],
-                model,
-                |_| true,
-            )?;
-            t.save_action(&root, Action::Edit("Track subject"))?;
+            let (tool, selection) = selection(cmd, &args[4..])?;
+            t.track_with(shot.parse()?, frame.parse()?, tool, selection, |_| true)?;
+            t.save_action(&root, Action::Edit(tool.name()))?;
+        }
+        ["scout", shot, frame, _, _, _, output] => {
+            let i = shot.parse()?;
+            let f = frame.parse()?;
+            let seed = t.track_seed(i, f)?;
+            let view = scout_view(&args[3..6])?;
+            let e = std::sync::Arc::make_mut(&mut t.clips[i].edit);
+            t.output.apply(e);
+            track::scout(e, view)?;
+            t.still(f, Path::new(output))?;
+            return Ok(
+                json!({"frame":seed,"output_frame":f,"index":i,"output":output,"revision":t.revision,"view":view}),
+            );
         }
         ["inspect"] => return Ok(serde_json::to_value(t)?),
         ["camera", frame] | ["camera", frame, _] => {

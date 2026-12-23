@@ -1,5 +1,6 @@
 mod fx;
 pub mod guide;
+mod repair;
 mod sequence;
 use crate::{
     color::DJI_LUT,
@@ -1299,30 +1300,27 @@ fn reframe(s: &State) -> El {
     if s.armed {
         p = p
             .child(line())
-            .child(heading(if s.connect {
-                "Reacquire subject"
-            } else {
-                "Select subject"
-            }))
+            .child(heading(s.track_tool.name()))
             .child(label("Drag a box around the subject.", 12., 500., BLUE))
             .child(label(
-                "Tracking runs both ways to the trim.",
+                match s.track_tool {
+                    crate::track::Tool::Replace => "Track both ways to the trim",
+                    crate::track::Tool::Recover => "Follow through the missing section",
+                    crate::track::Tool::Pin(_) => "Blend this correction into nearby frames",
+                    crate::track::Tool::Retrack(_) => "Track only inside the chosen radius",
+                },
                 12.,
                 450.,
                 DIM,
             ))
+            .child(repair::search_buttons(s))
             .child(btn("disarm", "Cancel selection", State::arm))
     } else if let Some(t) = &s.edit.tracking {
         let fps = s.fps() as f64;
         if t.estimated(f) {
             p = p.child(label("Estimated path · check subject", 12., 550., 0xffbf75))
         }
-        if t.estimated(f) || !t.contains(f) {
-            p = p.child(btn("join-track", "Reacquire subject", |s| {
-                s.arm();
-                s.connect = s.armed
-            }))
-        }
+        p = p.child(repair::panel(s, None, t));
         p = p
             .child(line())
             .child(
@@ -1371,17 +1369,6 @@ fn reframe(s: &State) -> El {
             .child(follow_axes(t.mode, None))
             .child(slider(s, "Camera smoothing", 24, 0., 100.))
             .child(slider(s, "Ease into and out of track", 33, 0., 5.))
-            .child(btn("next-gap", "Review next estimated span", |s| {
-                if let Some(t) = &s.edit.tracking {
-                    let gaps = t.gaps(s.edit.start, s.edit.end);
-                    if let Some(&[f, _]) = gaps.iter().find(|g| g[0] > s.frame).or(gaps.first()) {
-                        s.seek(f);
-                        s.status = "Estimated position · Reacquire subject here".into();
-                    } else {
-                        s.status = "No estimated spans inside this trim".into();
-                    }
-                }
-            }))
             .child(
                 row()
                     .gap(6.)
@@ -2003,13 +1990,13 @@ fn monitor(s: &State, w: f32, h: f32) -> El {
             })
             .on_wheel(|s: &mut State, ev, tx| {
                 if !ev.cancelled {
-                    s.wheel_zoom(ev.ticks.map_or(ev.dy * 0.0025, |n| n * 0.075))
+                    repair::zoom(s, ev.ticks.map_or(ev.dy * 0.0025, |n| n * 0.075))
                 }
                 tx.instant();
                 true
             })
             .on_magnify(|s: &mut State, ev, tx| {
-                s.wheel_zoom(ev.delta);
+                repair::zoom(s, ev.delta);
                 tx.instant();
                 true
             })
@@ -2019,6 +2006,9 @@ fn monitor(s: &State, w: f32, h: f32) -> El {
                 Cursor::Grab
             })
             .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+                if repair::look_drag(s, d, tx.button()) {
+                    return;
+                }
                 let point = || {
                     glam::Vec2::splat(0.5)
                         + (glam::Vec2::new(d.x / d.w, d.y / d.h) - glam::Vec2::splat(0.5)) / mag

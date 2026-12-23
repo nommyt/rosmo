@@ -92,67 +92,6 @@ impl Track {
         }
         gaps
     }
-    pub fn join(&self, other: &Self, c: &Clip, level: u8) -> Self {
-        let (a, b) = if other.start < self.start {
-            (other, self)
-        } else {
-            (self, other)
-        };
-        let first = a.start;
-        let end = a.end.max(b.end);
-        let sample = |track: &Self, f: usize| {
-            let i = f - track.first;
-            let [x, y, s, q] = track.samples[i];
-            [
-                wrap(x + track.bearing[i]),
-                y,
-                s * track.extent[1].to_degrees(),
-                q,
-            ]
-        };
-        let l = sample(a, a.end - 1);
-        let r = sample(b, b.start);
-        let mut points = Vec::new();
-        for f in first..end {
-            let v = if other.contains(f) {
-                sample(other, f)
-            } else if self.contains(f) {
-                let from = if f < other.start {
-                    other.start - f
-                } else {
-                    f + 1 - other.end
-                };
-                let mut point = sample(self, f);
-                if self.estimated(f) && from < (c.fps * 1.5) as usize {
-                    let near = sample(other, f.clamp(other.start, other.end - 1));
-                    let t = (1. - from as f32 / (c.fps as f32 * 1.5)).powi(2);
-                    point[0] = wrap(point[0] + wrap(near[0] - point[0]) * t);
-                    point[1] += t * (near[1] - point[1]);
-                }
-                point
-            } else {
-                let t = (f - a.end + 1) as f32 / (b.start - a.end + 1) as f32;
-                let t = t * t * (3. - 2. * t);
-                [
-                    wrap(l[0] + t * wrap(r[0] - l[0])),
-                    l[1] + t * (r[1] - l[1]),
-                    l[2] + t * (r[2] - l[2]),
-                    0.,
-                ]
-            };
-            points.push(v)
-        }
-        let mut out = Self::world(first, points, self.fps);
-        out.smooth = self.smooth;
-        out.mode = self.mode;
-        out.ease_seconds = self.ease_seconds;
-        out.offset = self.offset;
-        out.extent[0] = out.extent[1] * self.extent[0] / self.extent[1];
-        if matches!(level, 1 | 3) {
-            out.rebase(&c.rig, 2, level)
-        }
-        out
-    }
     pub fn limit(&self) -> usize {
         self.first + self.samples.len()
     }
@@ -404,6 +343,24 @@ fn appearance(p: &Patch) -> [f32; 125] {
     }
     h.map(|v| (v / PIXELS as f32).sqrt())
 }
+// Measure two-sided support for a narrow subject. A single high-contrast
+// edge (helmet, lift pole against sky) can have excellent correlation with
+// one side of the seed. Require contrast on both sides of the same rows.
+// Only enable this check when the initial box actually has that structure.
+fn support(p: &Patch) -> f32 {
+    let mut total = 0.;
+    for row in p.as_chunks::<SIDE>().0.iter().skip(1).take(SIDE - 2) {
+        let avg = |i: usize| (row[i].x + row[i + 1].x + row[i + 2].x + row[i + 3].x) * 0.25;
+        let mid = avg(MID - 2);
+        let l = avg(0) - mid;
+        let r = avg(SIDE - 4) - mid;
+        if l * r > 0. {
+            total += l.abs().min(r.abs());
+        }
+    }
+    total / (SIDE - 2) as f32
+}
+
 // Remove row means for narrow subjects so a line of trees or a horizon
 // cannot dominate the similarity score when a person leaves the box.
 fn silhouette(a: &Patch, b: &Patch) -> f32 {
@@ -475,6 +432,8 @@ impl Grid {
 struct Tracker {
     ai: Option<(Arc<Model>, Embedding, Embedding)>,
     seed: Patch,
+    seed_support: f32,
+    seed_color: [f32; 125],
     recent: Patch,
     pos: Vec3,
     velocity: Vec2,
@@ -595,7 +554,8 @@ impl Tracker {
             }
         }
         let similarity = correlate(&best.patch, &self.seed);
-        let color_match = appearance(&self.seed)
+        let color_match = self
+            .seed_color
             .iter()
             .zip(appearance(&best.patch))
             .map(|(a, b)| a * b)
@@ -616,7 +576,12 @@ impl Tracker {
         } else {
             passed
         };
-        if !passed || color_match < 0.52 {
+        // Do not learn an occluder as the new template. Require stronger
+        // evidence to resume a lost track than to maintain a visible one.
+        let edge = tall
+            && self.seed_support > 0.08
+            && support(&best.patch) < self.seed_support * if self.lost > 0 { 0.52 } else { 0.36 };
+        if !passed || color_match < 0.52 || edge {
             self.lost += 1;
             if self.lost <= 15 {
                 self.pos = predict
@@ -646,20 +611,12 @@ impl Tracker {
     }
 }
 
-pub fn follow(
-    c: &Clip,
-    e: &Edit,
-    seed: usize,
-    selection: [f32; 4],
-    model: Option<Arc<Model>>,
-    mut keep: impl FnMut(usize) -> bool,
-) -> Result<Track> {
+mod repair;
+pub use repair::{Selection, Tool, scout};
+
+fn target(c: &Clip, e: &Edit, seed: usize, selection: [f32; 4]) -> Result<(Vec3, Vec2)> {
     let [x, y, u, v] = selection;
 
-    ensure!(
-        (e.start..e.end).contains(&seed),
-        "Select a frame inside the clip trim"
-    );
     ensure!(
         selection.iter().all(|a| (0.0..=1.).contains(a)) && u - x >= 0.003 && v - y >= 0.005,
         "Drag a larger box around the subject"
@@ -686,11 +643,27 @@ pub fn follow(
         )
     };
     // Inertial coordinates decouple subject motion from camera pans.
-    let basis = if matches!(e.level, 1 | 3) { 2 } else { e.level };
     let pos = Quat::from_rotation_z(-c.rig.bearing(seed, e.level).to_radians())
         * orientation(cam)
         * view.normalize();
     let extent = extent.clamp(Vec2::splat(0.025), Vec2::splat(1.5));
+    Ok((pos, extent))
+}
+
+pub fn follow(
+    c: &Clip,
+    e: &Edit,
+    seed: usize,
+    selection: [f32; 4],
+    model: Option<Arc<Model>>,
+    mut keep: impl FnMut(usize) -> bool,
+) -> Result<Track> {
+    ensure!(
+        (e.start..e.end).contains(&seed),
+        "Select a frame inside the clip trim"
+    );
+    let (pos, extent) = target(c, e, seed, selection)?;
+    let basis = if matches!(e.level, 1 | 3) { 2 } else { e.level };
     let step = extent / (SIDE - 1) as f32;
     let mut decoder = Decoder::new(c, seed, false)?;
     decoder.advance(seed)?;
@@ -706,6 +679,8 @@ pub fn follow(
             (m, z, z)
         }),
         seed: patch,
+        seed_support: support(&patch),
+        seed_color: appearance(&patch),
         recent: patch,
         pos,
         velocity: Vec2::ZERO,

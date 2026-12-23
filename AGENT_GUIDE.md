@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.19.1
+# Headless editing with rosmo 0.20
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -234,6 +234,27 @@ rosmo agent timeline "$dir" still 52 preview.png
 - `keyframe` inserts or replaces a source frame. Omit `camera` to hold the interpolated view. A camera array contains pan, tilt, roll and horizontal field of view in degrees using the output lens. Add a positive `radius` in source frames for local return keys. On a portrait timeline the snapshot adopts the converted portrait lens on first insertion.
 - `move_keyframe` uses absolute source frames for both `frame` and `to`. Crossing another key or leaving the trim fails the batch. `remove_keyframe` requires `index` and an existing source `frame`.
 - On a tracked segment explicitly request `{"op":"bake_track","index":0}` before editing. This replaces tracking with sampled camera keys on that snapshot. Choose a reframed output before editing a 360° panorama.
+
+## Repair a tracked shot
+
+Read `agent summary` on a clip or `agent timeline DIR camera OUTPUT_FRAME` on a sequence. Inspect `tracking.gaps` or `follow.gaps`, respectively. Each pair is a half-open interval of source frames. Confirm the same subject is visible before drawing a box. Use `scout` for a temporary search view when the subject has left the crop.
+
+```sh
+rosmo agent scout run.rosmo 4630 0 -12 130 scout.png
+rosmo agent recover-track run.rosmo 1 4630 .456 .302 .534 .73 Snow.rosmoext --view 0 -12 130
+
+rosmo agent timeline "$dir" scout 0 12 0 -12 130 shot.png
+rosmo agent timeline "$dir" pin-track 4 0 12 8 .456 .302 .534 .73 --view 0 -12 130
+rosmo agent timeline "$dir" retrack 5 0 12 30 .456 .302 .534 .73 --view 0 -12 130
+```
+
+Use your own revision, frames and box. The four normalized coordinates are left, top, right and bottom. Append the same `--view PAN TILT FOV` used for scouting, in degrees. Omit it for a selection from the current output. Scouting is read-only. Timeline commands take a zero-based shot index and an unblended output frame. Clip commands use a source frame. The remaining arguments are shared.
+
+- `pin-track` and `retrack` take a radius in **source frames** before the box, from one frame through 30 seconds. Both respect the cut and active tracking interval. Pin corrects the selected position and tapers the change. Retrack reanalyzes that neighborhood.
+- `recover-track` takes the box directly and searches the selected gap or extends the track. `track` replaces the entire track. All automatic searches accept a local model after the box.
+- To interpolate across an obstruction, send `{"revision":2,"follow":{"bridge":[4628,4640]}}` to clip edit, or include `{"op":"follow","index":0,"settings":{"bridge":[4628,4640]}}` in a timeline edit. Both anchors must be observed **source frames** inside the active track and shot. The endpoints stay fixed. Every frame strictly between them becomes estimated, including any earlier false matches.
+
+Review the result and its boundaries. A blue match can still be the wrong person. Edits preserve manual camera keys, and applying them on a timeline leaves the source project unchanged.
 
 ## Make and review a portrait cut
 

@@ -38,10 +38,16 @@ enum Event {
     ShotTrack(
         Arc<rosmo::sequence::Timeline>,
         usize,
+        crate::track::Tool,
         Result<Box<rosmo::sequence::Timeline>>,
     ),
     Board(usize, Box<Edit>, Result<Box<Edit>>),
-    Tracking(usize, Box<Edit>, Result<crate::track::Track>),
+    Tracking(
+        usize,
+        Box<Edit>,
+        crate::track::Tool,
+        Result<crate::track::Track>,
+    ),
     Music(usize, PathBuf, Option<f32>, Result<f32>),
     Loaded(usize, Result<Arc<Clip>>),
     Cover(PathBuf, Result<Vec<u8>>),
@@ -109,6 +115,12 @@ fn worker(rx: Receiver<Request>, tx: Sender<Event>) {
     }
 }
 
+pub struct TrackMark {
+    pub shot: Option<usize>,
+    pub frame: usize,
+    pub path: std::sync::Weak<Vec<[f32; 4]>>,
+}
+
 pub struct State {
     pub guide: Option<crate::ui::guide::Guide>,
     pub studio: studio::Studio,
@@ -151,7 +163,10 @@ pub struct State {
     cover_jobs: [Sender<PathBuf>; 2],
     audio: Vec<Process>,
     pub armed: bool,
-    pub connect: bool,
+    pub search: Option<[f32; 3]>,
+    pub track_tool: crate::track::Tool,
+    pub repair_quarters: i32,
+    pub track_mark: Option<TrackMark>,
     pub model: Option<Arc<crate::extensions::Model>>,
     pub assisted: bool,
     pub selection: Option<[f32; 4]>,
@@ -301,7 +316,10 @@ impl State {
             cover_jobs,
             audio: vec![],
             armed: false,
-            connect: false,
+            search: None,
+            track_tool: Default::default(),
+            repair_quarters: 4,
+            track_mark: None,
             model: crate::extensions::Model::installed(),
             assisted: true,
             selection: None,
@@ -607,7 +625,7 @@ impl State {
                     Err(err) => self.status = err.to_string(),
                 }
             }
-            Event::ShotTrack(old, index, result) => {
+            Event::ShotTrack(old, index, tool, result) => {
                 let canceled = self
                     .job
                     .take()
@@ -617,14 +635,21 @@ impl State {
                 } else if canceled {
                     self.studio.message = "Tracking canceled".into();
                 } else {
-                    match result.and_then(|t| self.studio.finish_track(*t, index)) {
+                    match result.and_then(|t| self.studio.finish_track(*t, index, tool)) {
                         Ok(()) => self.show_box = true,
                         Err(e) => self.studio.message = e.to_string(),
                     }
                 }
             }
-            Event::Tracking(id, old, result) => {
-                self.job = None;
+            Event::Tracking(id, old, tool, result) => {
+                if self
+                    .job
+                    .take()
+                    .is_some_and(|j| j.cancel.load(Ordering::Relaxed))
+                {
+                    self.status = "Tracking canceled".into();
+                    return;
+                }
                 if id != self.generation {
                     return;
                 }
@@ -634,6 +659,10 @@ impl State {
                         let partial = t.start != old.start || t.end != old.end;
                         self.show_box = true;
                         self.change(|e| e.tracking = Some(t));
+                        if tool != crate::track::Tool::Replace {
+                            self.status = format!("{} · Updated subject path", tool.name());
+                            return;
+                        }
                         self.status = format!(
                             "Tracked {:.1} s · {}",
                             n as f32 / self.fps(),
@@ -781,6 +810,9 @@ impl State {
     }
     pub fn refresh(&mut self) {
         self.fx_hover = None;
+        if !self.armed {
+            self.search = None;
+        }
         let stationary = self.hq && self.playing.is_none();
         let detail = stationary
             && self.scrub_at.is_none()
@@ -801,6 +833,11 @@ impl State {
                 edit.bank = 0.;
                 edit.tracking = None;
                 edit.keys.clear()
+            }
+            if self.armed
+                && let Some(view) = self.search
+            {
+                let _ = crate::track::scout(&mut edit, view);
             }
             if self.before {
                 edit.color = Default::default();
@@ -1071,8 +1108,11 @@ impl State {
             return;
         }
         self.selection = None;
-        self.connect = false;
+        self.track_tool = Default::default();
         self.armed = !self.armed;
+        if self.search.take().is_some() {
+            self.refresh();
+        }
         if self.armed {
             self.pause();
             if !(self.edit.start..self.edit.end).contains(&self.frame) {
@@ -1159,63 +1199,64 @@ impl State {
     pub fn track(&mut self, selection: [f32; 4]) {
         self.selection = None;
         self.armed = false;
+        let search = self.search.take();
+        if search.is_some() {
+            self.refresh();
+        }
         let Some(c) = self.clip.clone() else { return };
         if self.job.is_some() {
             return;
         }
         let start = self.frame;
         let old = self.edit.clone();
+        let tool = self.track_tool;
+        let range = match tool.range(&old, old.start..old.end, start) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = e.to_string();
+                return;
+            }
+        };
         let id = self.generation;
         let tx = self.tx.clone();
         let stop = Arc::<AtomicBool>::default();
         self.job = Some(Job {
             started: Instant::now(),
             done: 0,
-            total: old.end - old.start,
+            total: if matches!(tool, crate::track::Tool::Pin(_)) {
+                1
+            } else {
+                range.len()
+            },
             cancel: stop.clone(),
             still: false,
         });
         let model = self.model.clone().filter(|_| self.assisted);
-        let join = self.connect;
-        self.status = if model.is_some() {
+        self.status = if matches!(tool, crate::track::Tool::Pin(_)) {
+            "Adjusting subject…"
+        } else if model.is_some() {
             "AI tracking locally…"
         } else {
             "Tracking subject…"
         }
         .into();
         thread::spawn(move || {
-            let mut e = old.clone();
-            if join && let Some(t) = &old.tracking {
-                // Resolve the selected box against the exact view at pointer-up
-                // before changing the analysis bounds and their easing.
-                e.camera = old.with_bank(&c.rig, start, old.at(start));
-                e.bank = 0.;
-                e.keys.clear();
-                e.tracking = None;
-                if start >= t.end {
-                    e.start = e.start.max(t.end)
-                } else if start < t.start {
-                    e.end = e.end.min(t.start)
-                } else if t.estimated(start) {
-                    e.start = start;
-                    while e.start > old.start && t.estimated(e.start - 1) {
-                        e.start -= 1
-                    }
-                    e.end = start + 1;
-                    while e.end < old.end && t.estimated(e.end) {
-                        e.end += 1
-                    }
-                }
-            }
-            let result = crate::track::follow(&c, &e, start, selection, model, |i| {
-                !stop.load(Ordering::Relaxed)
-                    && (!i.is_multiple_of(4) || tx.send(Event::Progress(i)).is_ok())
-            })
-            .map(|t| match old.tracking.as_ref().filter(|_| join) {
-                Some(prev) => prev.join(&t, &c, old.level),
-                None => t,
-            });
-            let _ = tx.send(Event::Tracking(id, Box::new(old), result));
+            let result = tool.run(
+                &c,
+                &old,
+                old.start..old.end,
+                start,
+                crate::track::Selection {
+                    bounds: selection,
+                    search,
+                    model,
+                },
+                |i| {
+                    !stop.load(Ordering::Relaxed)
+                        && (!i.is_multiple_of(4) || tx.send(Event::Progress(i)).is_ok())
+                },
+            );
+            let _ = tx.send(Event::Tracking(id, Box::new(old), tool, result));
         });
         if self.headless {
             while self.job.is_some() {

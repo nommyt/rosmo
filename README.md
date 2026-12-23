@@ -1,4 +1,4 @@
-# rosmo 0.19.1
+# rosmo 0.20
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -67,6 +67,17 @@ Straight splits of the same recording at the same speed share the running decode
 
 During a dip to white or black, Rosmo renders only the visible shot. It keeps decoding and aligning the hidden shot so the seam stays steady as it fades in. For dissolves and spatial transitions, GPU export uses an extra reusable buffer during the overlap to process the incoming shot while the outgoing image finishes. Straight cuts keep the normal two-slot export pipeline.
 
+## Repair a subject track
+
+Open **Frame** on a clip or **Camera** on a timeline shot. Drag the strip to inspect the path. Amber shows where Rosmo estimated the subject’s position. **Prev** and **Next** jump to gaps that are visible outside transitions. The duration beside them counts estimated source time.
+
+- **Correct position** lets you redraw the box at one frame. The correction fades out in both directions over **Repair radius**. Only the selected frame gains a confirmed position.
+- **Retrack section** searches again inside that radius, up to 30 seconds on either side. Rosmo keeps earlier matches wherever the new pass has only an estimate.
+- **Reacquire subject** searches an estimated gap or extends the track toward the clip edge. Check identity before accepting a match, especially around trees and passing riders.
+- If the subject disappears behind someone, select a clear frame and click **Mark before occlusion**. Seek to a clear match after the obstruction and choose **Bridge to here**. This replaces all intervening positions with estimates along the shorter arc between those two directions. Correct either endpoint first if necessary.
+
+While drawing a new box, use **Look wider**, right-drag around the sphere and scroll to zoom. Drag with the left button to select. The search view leaves the camera keys and effects intact. Undo restores the previous track. Smoothing can affect framing just outside a repaired section. Each shot has one subject path.
+
 ## Camera effects
 
 Open **Frame → Camera effects** for one recording or **Camera → Camera effects** on a timeline shot. Pause and hover over a preset to see its peak on the current frame. Click to place a three-second pulse, shortened to fit the available space. Clicking another preset inside an effect changes its look and preserves its timing. The camera still follows your keys, tracked subject and gyro bank underneath.
@@ -108,7 +119,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.19.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.20.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

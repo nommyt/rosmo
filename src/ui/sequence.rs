@@ -76,6 +76,7 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
         el().key("sequence-view")
             .size(a as f32 * scale, b as f32 * scale)
             .pixels_fit(&st.pixels, SurfaceFit::Fit)
+            .pointer_buttons([rune::PointerButton::Secondary])
             .cursor(if st.selecting {
                 Cursor::Pointer
             } else {
@@ -84,18 +85,20 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
             .on_press(|s: &mut State| s.studio.toggle())
             .on_wheel(|s: &mut State, ev, tx| {
                 if !ev.cancelled {
-                    s.studio
-                        .zoom_view(ev.ticks.map_or(ev.dy * 0.0025, |n| n * 0.075));
+                    repair::zoom(s, ev.ticks.map_or(ev.dy * 0.0025, |n| n * 0.075));
                 }
                 tx.instant();
                 true
             })
             .on_magnify(|s: &mut State, ev, tx| {
-                s.studio.zoom_view(ev.delta);
+                repair::zoom(s, ev.delta);
                 tx.instant();
                 true
             })
             .on_drag(|s: &mut State, d: &mut Drag, tx| {
+                if repair::look_drag(s, d, tx.button()) {
+                    return;
+                }
                 let st = &mut s.studio;
                 if st.selecting || d.data == -2. {
                     if !st.selecting || d.cancelled || d.escaped {
@@ -586,7 +589,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                     "Track subject"
                 };
                 let mut controls = row().gap(6.).child(btn("shot-track", title, move |s| {
-                    s.studio.arm_subject(index)
+                    s.studio.arm_subject(index, crate::track::Tool::Replace)
                 }));
                 if s.model.is_some() {
                     controls = controls.child(btn(
@@ -595,8 +598,11 @@ pub fn inspector(s: &State, h: f32) -> El {
                         |s| s.assisted = !s.assisted,
                     ));
                 }
+                pane = pane.child(controls);
+                if st.selecting {
+                    pane = pane.child(repair::search_buttons(s));
+                }
                 pane = pane
-                    .child(controls)
                     .child(fx::button(t.clips[index].edit.effects.len()))
                     .child(step(
                         "FPV bank",
@@ -703,6 +709,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                 let (first, limit) = (track.first, track.limit());
                 pane = pane
                     .child(heading("Subject tracking"))
+                    .child(repair::panel(s, Some(index), track))
                     .child(label(
                         if track.estimated(frame) {
                             "Estimated position"
@@ -790,35 +797,11 @@ pub fn inspector(s: &State, h: f32) -> El {
                             },
                         )
                     }))
-                    .child(
-                        row()
-                            .gap(6.)
-                            .child(btn(
-                                "show-track-box",
-                                if s.show_box { "Hide box" } else { "Show box" },
-                                |s| s.show_box = !s.show_box,
-                            ))
-                            .child(btn("track-gap", "Next estimate", move |s| {
-                                let st = &mut s.studio;
-                                let Some(cut) = st.doc.clips.get(index) else {
-                                    return;
-                                };
-                                let Some(track) = &cut.edit.tracking else {
-                                    return;
-                                };
-                                let gaps = track.gaps(cut.start, cut.end);
-                                if let Some(&[source, _]) =
-                                    gaps.iter().find(|g| g[0] > frame).or(gaps.first())
-                                {
-                                    let f = st.doc.spans()[index].start
-                                        + cut.local_frame(source, st.doc.fps);
-                                    st.index = index;
-                                    st.seek(f);
-                                } else {
-                                    st.message = "No estimated spans inside this shot".into();
-                                }
-                            })),
-                    )
+                    .child(row().gap(6.).child(btn(
+                        "show-track-box",
+                        if s.show_box { "Hide box" } else { "Show box" },
+                        |s| s.show_box = !s.show_box,
+                    )))
                     .child(btn("bake-track", "Convert track to keys", move |s| {
                         s.studio.change(Change::BakeTrack { index })
                     }))
@@ -1324,7 +1307,7 @@ pub fn timeline(s: &State, w: f32) -> El {
             if p.end < st.left || p.start > st.left + span {
                 continue;
             }
-            if part.edit.tracking.is_some() {
+            if let Some(track) = &part.edit.tracking {
                 count += 1;
                 if let Some(range) = part.follow_range(t.fps) {
                     let l = at(p.start + range.start);
@@ -1338,6 +1321,19 @@ pub fn timeline(s: &State, w: f32) -> El {
                                 .radius(4.)
                                 .fill(c(0x254975)),
                         );
+                        for [start, end] in track.gaps(part.start, part.end) {
+                            if let Some(gap) = part.output_range(start..end, t.fps) {
+                                let a = at(p.start + gap.start).max(0.);
+                                let b = at(p.start + gap.end).min(width);
+                                if b > a {
+                                    bar = bar.child(
+                                        el().size((b - a).max(1.), 4.)
+                                            .absolute(a, 96.)
+                                            .fill(c(repair::AMBER)),
+                                    );
+                                }
+                            }
+                        }
                         if len > 112. {
                             bar = bar.child(
                                 label("Subject track", 11., 550., LIGHT).absolute(x + 10., 84.),

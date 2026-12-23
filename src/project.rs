@@ -35,6 +35,7 @@ pub struct Patch {
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Follow {
+    pub bridge: Option<[usize; 2]>,
     pub start: Option<usize>,
     pub end: Option<usize>,
     pub smooth: Option<f32>,
@@ -64,6 +65,9 @@ impl Follow {
             t.ease_seconds = x;
         }
         ensure!(t.valid(frames), "Invalid subject follow settings");
+        if let Some([a, b]) = self.bridge {
+            t.occlusion(a, b)?;
+        }
         e.tracking = Some(t);
         Ok(())
     }
@@ -216,6 +220,9 @@ impl Project {
             e.tracking = Some(load_track(&path, c, e.level)?)
         }
         if let Some(f) = patch.follow {
+            if let Some([a, b]) = f.bridge {
+                ensure!(a >= e.start && b < e.end, "Bridge outside clip trim");
+            }
             f.apply(&mut e, c.frames)?;
         }
         if let Some(kind) = patch.camera_move {

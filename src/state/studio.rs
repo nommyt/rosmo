@@ -39,6 +39,8 @@ pub struct Studio {
     pub muted: bool,
     pub ghost: Option<(f32, String)>,
     pub selecting: bool,
+    pub search: Option<[f32; 3]>,
+    pub track_tool: crate::track::Tool,
     pub selection: Option<[f32; 4]>,
     pub tab: u8,
     pub history: Option<(u64, rosmo::history::Log)>,
@@ -126,6 +128,8 @@ impl Studio {
             muted: true,
             ghost: None,
             selecting: false,
+            search: None,
+            track_tool: Default::default(),
             selection: None,
             tab: 0,
             history: None,
@@ -200,6 +204,7 @@ impl Studio {
         self.show(false)
     }
     fn show(&mut self, repeated: bool) {
+        self.search = None;
         self.cancel_selection();
         let total = self.doc.total();
         if total == 0 {
@@ -328,26 +333,53 @@ impl Studio {
         }
         self.selecting = false;
         self.selection = None;
+        if self.search.take().is_some() {
+            self.submit(self.doc.clone())
+        }
     }
-    pub fn arm_subject(&mut self, index: usize) {
+    pub fn look(&mut self, view: Option<[f32; 3]>) {
+        if !self.selecting {
+            return;
+        }
+        self.search = view;
+        let Some(view) = view else {
+            return self.submit(self.doc.clone());
+        };
+        let mut doc = (*self.doc).clone();
+        let edit = Arc::make_mut(&mut doc.clips[self.index].edit);
+        doc.output.apply(edit);
+        if crate::track::scout(edit, view).is_ok() {
+            self.submit(Arc::new(doc));
+        }
+    }
+    pub fn arm_subject(&mut self, index: usize, tool: crate::track::Tool) {
         if self.selecting {
             self.cancel_selection();
             return;
         }
         self.stop();
-        if let Err(e) = self.doc.track_seed(index, self.frame) {
+        if let Err(e) = self.doc.track_seed(index, self.frame).and_then(|seed| {
+            let part = &self.doc.clips[index];
+            tool.range(&part.edit, part.start..part.end, seed)
+        }) {
             self.message = e.to_string();
             return;
         }
         self.index = index;
         self.selecting = true;
-        self.message = "Drag a box around the subject · Esc to cancel".into();
+        self.track_tool = tool;
+        self.message = format!("{} · Drag a box · Esc to cancel", tool.name());
     }
-    pub(super) fn finish_track(&mut self, mut t: Timeline, index: usize) -> Result<()> {
-        t.save_action(&self.root, Action::Edit("Track subject"))?;
+    pub(super) fn finish_track(
+        &mut self,
+        mut t: Timeline,
+        index: usize,
+        tool: crate::track::Tool,
+    ) -> Result<()> {
+        t.save_action(&self.root, Action::Edit(tool.name()))?;
         self.tab = 3;
         self.install(t, index, false);
-        self.message = "Subject tracked · Drag the blue handles to set the range".into();
+        self.message = format!("{} · Drag blue handles to trim", tool.name());
         Ok(())
     }
     pub fn toggle(&mut self) {
@@ -696,22 +728,40 @@ impl State {
         if !st.selecting || self.job.is_some() {
             return;
         }
+        let tool = st.track_tool;
+        let search = st.search;
         st.cancel_selection();
         let (old, index, frame) = (st.doc.clone(), st.index, st.frame);
         let Some(part) = old.clips.get(index) else {
             return;
         };
+        let range = old
+            .track_seed(index, frame)
+            .and_then(|seed| tool.range(&part.edit, part.start..part.end, seed));
+        let range = match range {
+            Ok(r) => r,
+            Err(e) => {
+                st.message = e.to_string();
+                return;
+            }
+        };
         let stop = Arc::<AtomicBool>::default();
         self.job = Some(Job {
             started: Instant::now(),
             done: 0,
-            total: part.end - part.start,
+            total: if matches!(tool, crate::track::Tool::Pin(_)) {
+                1
+            } else {
+                range.len()
+            },
             cancel: stop.clone(),
             still: false,
         });
         let tx = self.tx.clone();
         let model = self.model.clone().filter(|_| self.assisted);
-        st.message = if model.is_some() {
+        st.message = if matches!(tool, crate::track::Tool::Pin(_)) {
+            "Adjusting subject…"
+        } else if model.is_some() {
             "Tracking shot with local AI…"
         } else {
             "Tracking shot…"
@@ -720,12 +770,22 @@ impl State {
         thread::spawn(move || {
             let mut t = Box::new((*old).clone());
             let result = t
-                .track_shot(index, frame, bounds, model, |i| {
-                    !stop.load(Ordering::Relaxed)
-                        && (!i.is_multiple_of(4) || tx.send(Event::Progress(i)).is_ok())
-                })
+                .track_with(
+                    index,
+                    frame,
+                    tool,
+                    crate::track::Selection {
+                        bounds,
+                        model,
+                        search,
+                    },
+                    |i| {
+                        !stop.load(Ordering::Relaxed)
+                            && (!i.is_multiple_of(4) || tx.send(Event::Progress(i)).is_ok())
+                    },
+                )
                 .map(|_| t);
-            let _ = tx.send(Event::ShotTrack(old, index, result));
+            let _ = tx.send(Event::ShotTrack(old, index, tool, result));
         });
         if self.headless {
             while self.job.is_some() {

@@ -713,6 +713,26 @@ impl Timeline {
         model: Option<Arc<crate::extensions::Model>>,
         keep: impl FnMut(usize) -> bool,
     ) -> Result<()> {
+        self.track_with(
+            index,
+            frame,
+            crate::track::Tool::Replace,
+            crate::track::Selection {
+                bounds,
+                model,
+                search: None,
+            },
+            keep,
+        )
+    }
+    pub fn track_with(
+        &mut self,
+        index: usize,
+        frame: usize,
+        tool: crate::track::Tool,
+        selection: crate::track::Selection,
+        keep: impl FnMut(usize) -> bool,
+    ) -> Result<()> {
         let seed = self.track_seed(index, frame)?;
         let part = &mut self.clips[index];
         let clip = crate::media::Clip::load(&part.source)?;
@@ -722,15 +742,7 @@ impl Timeline {
         );
         let mut view = (*part.edit).clone();
         self.output.apply(&mut view);
-        // Resolve the box before changing the follow ramp or removing a
-        // previous track. The source snapshot's keys stay intact.
-        view.camera = view.with_bank(&clip.rig, seed, view.at(seed));
-        view.bank = 0.;
-        view.tracking = None;
-        view.keys.clear();
-        view.start = part.start;
-        view.end = part.end;
-        let track = crate::track::follow(&clip, &view, seed, bounds, model, keep)?;
+        let track = tool.run(&clip, &view, part.start..part.end, seed, selection, keep)?;
         ensure!(track.valid(part.frames), "Invalid tracking result");
         Arc::make_mut(&mut part.edit).tracking = Some(track);
         Ok(())
@@ -868,6 +880,9 @@ impl Timeline {
             Change::Follow { index, settings } => {
                 clip(index)?;
                 let c = &mut self.clips[index];
+                if let Some([a, b]) = settings.bridge {
+                    ensure!(a >= c.start && b < c.end, "Bridge outside shot trim");
+                }
                 settings.apply(Arc::make_mut(&mut c.edit), c.frames)?;
             }
             Change::BakeTrack { index } => {
