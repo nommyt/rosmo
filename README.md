@@ -1,4 +1,4 @@
-# rosmo 0.20
+# rosmo 0.20.1
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -19,6 +19,8 @@ In Sequence, open **History** or press Command or Ctrl + Shift + H. The top acti
 The sequence and each agent project file have independent local history beside their documents. Save the hidden history directories with the project to retain up to 50 changes within 256 MiB per document. Snapshots contain edits and references. Keep the original files, songs and LUTs available. Changes from before this upgrade appear as the starting state when you first edit. The single-clip editor has its own session undo and autosave. Save a .rosmo copy for a separate agent workflow.
 
 ## Stitch and stabilize a ride
+
+Optical flow now estimates exposure at two scales. Broad differences guide alignment across the lenses. A shorter filter corrects the brightness step when a turn takes the seam from snow into trees. Rosmo limits that correction around isolated branches. Check the result in motion around nearby helmets and poles, where each lens can see different parts of the scene.
 
 In **Clip editor → Frame**, choose **Optical flow** and **Smooth** for a ride with broad changes in direction. Smooth gives extra weight to the ends of turns when the camera slows down. It suppresses sudden head movements and limits lag on fast spins. Use **Horizon** for a more immediate response to steering or **Lock** for a fixed compass direction relative to the first frame. Choose **Smooth** before saving a gyro view to reuse that response on the next ride. Check tree edges and nearby subjects in a short full-resolution export. Use **Fixed** to compare a difficult seam. Existing Horizon projects keep their original heading behavior.
 
@@ -119,7 +121,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.20.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.20.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -251,7 +253,7 @@ cargo run --release --features tooling -- --snap editor.png /path/to/clip.OSV
 ./packaging/macos.sh
 ```
 
-The additional track_lift test uses two specific selections in the original 0055 chairlift shot. Use --skip track_lift with a different recording and --skip weights_match_torch without Snow Match. The audio test uses a temporary tone to check fade and seek timing. The opt-in media test checks cancellation, overwrite refusal, end-of-clip trimming, audio, 10-bit HEVC, spherical metadata and PNG export. The tooling build enables Rune's scripted snapshots. Headless runs suppress edit persistence.
+The additional track_lift and track_lift_repairs tests use specific selections in the original 0055 chairlift shot. Use --skip track_lift with a different recording and --skip weights_match_torch without Snow Match. The audio test uses a temporary tone to check fade and seek timing. The opt-in media test checks cancellation, overwrite refusal, end-of-clip trimming, audio, 10-bit HEVC, spherical metadata and PNG export. The tooling build enables Rune's scripted snapshots. Headless runs suppress edit persistence.
 
 ## Scope of this build
 

@@ -127,14 +127,17 @@ fn refine(strip: &[Row], offsets: &[f32]) -> Vec<f32> {
         .for_each(|(i, value)| {
             let shift = offsets[i] / STEP;
             let mut best = f32::INFINITY;
-            for k in -6..=6 {
+            // Try the coarse solution first. Its cost bounds all remaining
+            // searches, especially in uniform snow and sky. Resolve equal
+            // costs toward the lower disparity just like a left-to-right scan.
+            for k in [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6] {
                 let delta = k as f32 * 0.5;
                 let d = shift + delta;
                 let mut cost = 0.014 * delta * delta;
                 // Each candidate has constant interpolation weights over
                 // its entire 7x3 support. Reject candidates by their lower bound.
-                if cost >= best {
-                    continue;
+                if cost > best {
+                    break;
                 }
                 let p = (HALF - 3) as f32;
                 let (l, r) = (p - d, p + d);
@@ -149,7 +152,7 @@ fn refine(strip: &[Row], offsets: &[f32]) -> Vec<f32> {
                         cost += (u - v).abs().min(0.13) * (1. - 0.15 * x.abs_diff(3) as f32);
                     }
                 }
-                if cost < best {
+                if cost < best || (cost == best && delta < *value) {
                     best = cost;
                     *value = delta
                 }
@@ -355,7 +358,9 @@ fn polish(aligned: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
                     let e = a[x] - b[x] - 2. * bias[i];
                     let u = (a[x + 1] - a[x - 1] + b[x + 1] - b[x - 1]) * 0.5;
                     let v = (up[0][x] - down[0][x] + up[1][x] - down[1][x]) * 0.5;
-                    let w = (if x == 2 { 2.5 } else { 0.35 }) / (1. + (e / 0.06).powi(2));
+                    // At depth boundaries give the actual cut more weight
+                    // than samples from either side of it.
+                    let w = (if x == 2 { 3.0 } else { 0.25 }) / (1. + (e / 0.06).powi(2));
                     xx += w * u * u;
                     yy += w * v * v;
                     xy += w * u * v;
@@ -378,7 +383,13 @@ fn polish(aligned: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
 // Low frequency brightness differences in flat snow or sky show up as
 // a hard exposure step. Suppress outliers at occlusions and split the
 // correction between lenses. Do not shift chroma or the body of the image.
-fn balance(aligned: &[Patch]) -> Vec<f32> {
+struct Balance {
+    // Geometry uses only low frequencies so the local blend cannot
+    // explain away a misaligned feature as a change in exposure.
+    broad: Vec<f32>,
+    blend: Vec<f32>,
+}
+fn balance(aligned: &[Patch]) -> Balance {
     // Use every row of the aligned overlap, not just the center of each
     // coarse cell. Bound each sample before filtering so a branch visible
     // in only one lens cannot set exposure across the surrounding snow.
@@ -395,16 +406,34 @@ fn balance(aligned: &[Patch]) -> Vec<f32> {
             sum / (5 * SUB) as f32
         })
         .collect();
-    // A triangular filter splits the remaining exposure step equally.
+    // Follow local changes in exposure (snow to trees) with a short
+    // triangular window. Keep the wide estimate where narrow support
+    // would turn an occluding branch into a brightness stripe.
     const WIDTH: usize = 8;
-    (0..N)
+    let local: Vec<_> = (0..N)
         .map(|i| {
-            (1..2 * WIDTH)
-                .map(|j| residual[(i + N + j - WIDTH) % N] * (WIDTH - j.abs_diff(WIDTH)) as f32)
-                .sum::<f32>()
-                / (2 * WIDTH * WIDTH) as f32
+            let a = residual[(i + N - 1) % N];
+            let b = residual[(i + 1) % N];
+            residual[i].clamp(a.min(b), a.max(b))
         })
-        .collect()
+        .collect();
+    let (broad, blend) = (0..N)
+        .map(|i| {
+            let mut wide = 0.;
+            let mut near = 0.;
+            for j in 1..2 * WIDTH {
+                let d = j.abs_diff(WIDTH);
+                let x = residual[(i + N + j - WIDTH) % N];
+                wide += x * (WIDTH - d) as f32;
+                near += local[(i + N + j - WIDTH) % N] * (3usize.saturating_sub(d)) as f32;
+            }
+            wide /= (2 * WIDTH * WIDTH) as f32;
+            near /= 18.;
+            let delta = near - wide;
+            (wide, wide + delta / (1. + (delta / 0.008).powi(2)))
+        })
+        .unzip();
+    Balance { broad, blend }
 }
 
 // Transform the current seam into the previous camera frame. Reuse a
@@ -495,11 +524,11 @@ impl Flow {
         }
         let aligned = align(&samples, &tangent);
         let bias = balance(&aligned);
-        polish(&aligned, &mut offsets, &mut tangent, &bias);
+        polish(&aligned, &mut offsets, &mut tangent, &bias.broad);
         Self(
             (0..N)
                 .map(|i| {
-                    let mut value = bias[i];
+                    let mut value = bias.blend[i];
                     if let Some(p) = previous {
                         // Release a transported estimate on a sudden change
                         // of exposure, e.g. crossing from sky into trees.
@@ -696,6 +725,7 @@ fn flat_regions_limit_luma_and_avoid_motion() {
     assert!(field.iter().all(|&v| v == 0.));
     assert!(
         balance(&align(&samples, &field))
+            .blend
             .iter()
             .all(|v| (*v - 0.03).abs() < 1e-6)
     );
@@ -737,15 +767,35 @@ fn joint_step_aligns_diagonal_detail_and_ignores_flat_snow() {
 }
 
 #[test]
+fn local_exposure_follows_short_bands_without_moving_the_warp() {
+    let mut patch = vec![[[0.5; 5]; 2]; RING];
+    // A short change in exposure straddling the zero-angle boundary.
+    for j in 0..(4 * SUB + 1) {
+        patch[(RING + j - 2 * SUB) % RING][0].fill(0.524);
+    }
+    let bias = balance(&patch);
+    assert!(bias.broad[0] < bias.blend[0] && bias.blend[0] <= 0.012);
+    assert!((bias.blend[1] - bias.blend[N - 1]).abs() < 1e-6);
+    assert_eq!(bias.blend[N / 2], 0.);
+    // An isolated outlier should be rejected by the three-row median.
+    let mut single = vec![[[0.5; 5]; 2]; RING];
+    for j in 0..SUB {
+        single[j + SUB / 2][0].fill(1.);
+    }
+    let isolated = balance(&single);
+    assert!(isolated.blend[1] < isolated.broad[1]);
+}
+
+#[test]
 fn brightness_uses_subrows_and_limits_isolated_occlusions() {
     let mut patch = vec![[[0.5; 5]; 2]; RING];
     for row in patch.iter_mut().skip(1).step_by(SUB) {
         row[0].fill(0.54);
     }
-    let field = balance(&patch);
+    let field = balance(&patch).blend;
     assert!(field.iter().all(|b| (*b - 0.005).abs() < 1e-6));
     patch[0][0].fill(1.);
-    let field = balance(&patch);
+    let field = balance(&patch).blend;
     assert!(field[0] > 0.005 && field[0] < 0.006);
     assert_eq!(field[1], field[N - 1]);
 }

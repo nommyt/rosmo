@@ -139,6 +139,7 @@ fn render(p: &Project, output: &Path, job: Option<&Path>) -> Result<Value> {
         output,
         job,
         |progress| {
+            rosmo::gpu::prewarm();
             media::export(
                 p.clip()?.as_ref(),
                 &p.edit,

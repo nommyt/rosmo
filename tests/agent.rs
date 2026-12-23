@@ -36,12 +36,8 @@ fn machine_contract() {
     }
 }
 
-#[test]
-#[ignore = "Set ROSMO_TEST_CLIP to a short Osmo recording"]
-fn agent_workflow() {
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path();
-    let run = |args: &[&str], body: Option<Value>, ok: bool| {
+fn runner(cwd: &std::path::Path) -> impl Fn(&[&str], Option<Value>, bool) -> Value + '_ {
+    move |args: &[&str], body: Option<Value>, ok: bool| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rosmo"))
             .current_dir(cwd)
             .arg("agent")
@@ -62,9 +58,16 @@ fn agent_workflow() {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(out.status.success(), ok, "{v}");
         v
-    };
+    }
+}
+
+#[test]
+#[ignore = "Set ROSMO_TEST_CLIP to the 0055 chairlift recording"]
+fn track_lift_repairs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let run = runner(cwd);
     let clip = fs::canonicalize(std::env::var_os("ROSMO_TEST_CLIP").unwrap()).unwrap();
-    run(&["init", clip.to_str().unwrap(), "a.rosmo"], None, true);
     let source = clip.to_str().unwrap();
     let doc = "repair.rosmo";
     run(&["init", source, doc], None, true);
@@ -152,6 +155,17 @@ fn agent_workflow() {
             .unwrap()
             < 13
     );
+}
+
+#[test]
+#[ignore = "Set ROSMO_TEST_CLIP to a short Osmo recording"]
+fn agent_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let run = runner(cwd);
+    let clip = fs::canonicalize(std::env::var_os("ROSMO_TEST_CLIP").unwrap()).unwrap();
+    run(&["init", clip.to_str().unwrap(), "a.rosmo"], None, true);
+    let source = clip.to_str().unwrap();
     run(&["init", source, "ride.rosmo"], None, true);
     run(
         &["edit", "ride.rosmo", "-"],

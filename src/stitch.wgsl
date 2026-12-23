@@ -1,4 +1,4 @@
-// The packed input layouts match FFmpeg rgb24 and rgb48le. A thread owns
+// The packed input layouts match FFmpeg rgb24 and rgb48le. An RGB48 thread owns
 // two adjacent output pixels, keeping 48-bit writes word-aligned.
 @group(0) @binding(0) var<storage,read> src:array<u32>;
 @group(0) @binding(1) var<storage,read_write> dst:array<u32>;
@@ -172,16 +172,20 @@ fn sample_body(body:vec3f)->vec3f{
 }
 @compute @workgroup_size(8,8)
 fn render(@builtin(global_invocation_id) id:vec3u){
+    // Independent RGBA8 pixels use contiguous stores and keep one
+    // sample live per lane. RGB48 still needs aligned pairs.
+    if p[0].w==0. {
+        if id.x<u32(p[0].x) && id.y<u32(p[0].y) {
+            dst[id.y*u32(p[0].x)+id.x]=pack4x8unorm(vec4f(pixel(id.x,id.y),1.));
+        }
+        return;
+    }
     let x=id.x*2u;
     if x>=u32(p[0].x)||id.y>=u32(p[0].y){return;}
     let i=id.y*u32(p[0].x)+x;
     let a=pixel(x,id.y);let b=pixel(x+1u,id.y);
-    if p[0].w>0.{
-        let j=(i/2u)*3u;
-        dst[j]=pack2x16unorm(a.xy);dst[j+1u]=pack2x16unorm(vec2f(a.z,b.x));dst[j+2u]=pack2x16unorm(b.yz);
-    }else{
-        dst[i]=pack4x8unorm(vec4f(a,1.));dst[i+1u]=pack4x8unorm(vec4f(b,1.));
-    }
+    let j=(i/2u)*3u;
+    dst[j]=pack2x16unorm(a.xy);dst[j+1u]=pack2x16unorm(vec2f(a.z,b.x));dst[j+2u]=pack2x16unorm(b.yz);
 }
 
 // Each group covers 64 x 2 pixels. A halo column supplies the left neighbor for a

@@ -289,6 +289,7 @@ impl Decoder {
         Self::monitor_stride(c, start, 1)
     }
     pub(crate) fn monitor_stride(c: &Clip, start: usize, stride: usize) -> Result<Self> {
+        crate::gpu::prewarm();
         Self::open(c, start, true, false, false, stride).map(Self::with_rewind)
     }
     fn with_rewind(mut self) -> Self {
@@ -928,6 +929,7 @@ pub fn encode(
         .suffix(".mp4")
         .tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
     let (w, h) = edit.dimensions(preview);
+    crate::gpu::prewarm();
     let mut dec = if preview {
         Decoder::playback(c, edit.start)?
     } else {

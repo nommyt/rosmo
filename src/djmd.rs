@@ -330,7 +330,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             (1.809017 * pair(1.) + 1.309017 * pair(2.) + 0.690983 * pair(3.) + 0.190983 * pair(4.))
                 / 10.;
         // Ignore sensor noise and reject large, abrupt head movements.
-        let small = (bend / 0.1f32.to_radians()).powi(2);
+        let small = (bend / 0.12f32.to_radians()).powi(2);
         let large = (bend / 1.5f32.to_radians()).powi(2);
         coverage * stable * small / ((1. + small) * (1. + large))
     };
@@ -340,7 +340,9 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             let hi = (i + step).min(raw.len() - 1);
             let velocity = (raw[hi] - raw[lo]) * fps / (hi - lo).max(1) as f32;
             let rate = velocity / 100f32.to_radians();
-            let turn = 0.7 * curvature(i) / (1. + rate * rate);
+            // Let a clear direction reversal contribute up to twice
+            // the settled weight before contrast and floor are applied.
+            let turn = curvature(i) / (1. + rate * rate);
             // Prefer the settled part of a carve over a brief head
             // turn. Keep a floor on the final weight so a sustained
             // spin still follows the rider in the absence of a hold.

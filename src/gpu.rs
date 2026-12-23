@@ -52,6 +52,21 @@ fn device() -> Option<&'static Engine> {
         .as_ref()
         .ok()
 }
+/// Overlap device discovery and pipeline creation with decoder startup.
+/// The normal render path initializes synchronously if spawning fails.
+pub fn prewarm() {
+    static START: std::sync::Once = std::sync::Once::new();
+    if DEVICE.get().is_none() && std::env::var_os("ROSMO_CPU").is_none() {
+        START.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("rosmo-gpu".into())
+                .spawn(|| {
+                    device();
+                });
+        });
+    }
+}
+
 pub fn label() -> String {
     match DEVICE.get() {
         Some(Ok(g)) => g.name.clone(),
@@ -146,6 +161,28 @@ pub(crate) fn prepare_flow<'a>(
             if mapped.is_err() {
                 *cache = None;
                 return history.at(frame, rig, f, enabled);
+            }
+            // Upload paired lens planes in parallel with each other and
+            // the overlap solver. Each worker owns a disjoint mapped range.
+            let split = frame.data.len() as u64;
+            if !frame.right.is_empty()
+                && split.is_multiple_of(MAP_ALIGNMENT)
+                && let Ok(mut left) = b.src.get_mapped_range_mut(..split)
+                && let Ok(mut right) = b.src.get_mapped_range_mut(split..frame.bytes() as u64)
+            {
+                let (flow, _) = rayon::join(
+                    || history.at(frame, rig, f, true),
+                    || {
+                        rayon::join(
+                            || left.copy_from_slice(&frame.data),
+                            || right.copy_from_slice(&frame.right),
+                        )
+                    },
+                );
+                drop((left, right));
+                b.src.unmap();
+                b.frame_id = frame.id;
+                return flow;
             }
             if let Ok(mut dst) = b.src.get_mapped_range_mut(..frame.bytes() as u64) {
                 let (flow, ()) = rayon::join(
@@ -458,7 +495,13 @@ impl Engine {
             pass.set_bind_group(0, &b.bind, &[]);
             // Video groups cover one chroma row with a single halo
             // column shared across 64 output pixels.
-            let (tw, th) = if video { (64, 2) } else { (16, 8) };
+            let (tw, th) = if video {
+                (64, 2)
+            } else if deep {
+                (16, 8)
+            } else {
+                (8, 8)
+            };
             pass.dispatch_workgroups((w as u32).div_ceil(tw), (h as u32).div_ceil(th), 1);
         }
         if !self.shared {
