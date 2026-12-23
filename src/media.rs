@@ -319,7 +319,14 @@ impl Decoder {
         lut: Option<&Lut>,
         dims: (usize, usize),
     ) -> Result<Vec<u8>> {
-        let source = f;
+        let (frame, motion) = self.display_source(f)?;
+        let flow = crate::gpu::prepare_flow(motion, frame, &c.rig, f, e.flow, None);
+        Ok(frame.with_flow(&c.rig, f, e, lut, dims, flow))
+    }
+    pub(crate) fn display_source(
+        &mut self,
+        source: usize,
+    ) -> Result<(&Frame, &mut crate::flow::History)> {
         let f = self
             .schedule
             .position(source)
@@ -339,8 +346,7 @@ impl Decoder {
             self.advance_position(f)?;
             (&self.frame, &mut self.motion)
         };
-        let flow = crate::gpu::prepare_flow(motion, frame, &c.rig, source, e.flow, None);
-        Ok(frame.with_flow(&c.rig, source, e, lut, dims, flow))
+        Ok((frame, motion))
     }
     pub fn playback(c: &Clip, start: usize) -> Result<Self> {
         Self::open(c, start, true, false, false, 1)

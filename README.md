@@ -1,4 +1,4 @@
-# rosmo 0.19
+# rosmo 0.19.1
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -22,9 +22,9 @@ The sequence and each agent project file have independent local history beside t
 
 In **Clip editor → Frame**, choose **Optical flow** and **Smooth** for a ride with broad changes in direction. Smooth gives extra weight to the ends of turns when the camera slows down. It suppresses sudden head movements and limits lag on fast spins. Use **Horizon** for a more immediate response to steering or **Lock** for a fixed compass direction relative to the first frame. Choose **Smooth** before saving a gyro view to reuse that response on the next ride. Check tree edges and nearby subjects in a short full-resolution export. Use **Fixed** to compare a difficult seam. Existing Horizon projects keep their original heading behavior.
 
-Smooth uses a raised cosine window over unwrapped heading. Rapid glances get less weight in the long window so they have less effect on travel direction. It follows turns with about 0.47 seconds of delay and limits lag in fast spins. Gravity correction still uses the current frame. Smooth edits and saved views from earlier versions pick up the new response when rendered again. Recheck the board position and any local fixes before delivery. The other stabilization modes keep their previous paths.
+Smooth uses a raised cosine window over unwrapped heading. Rapid glances get less weight in the long window so they have less effect on travel direction. It follows turns with about 0.54 seconds of delay and limits lag in fast spins. Gravity correction still uses the current frame. Smooth edits and saved views from earlier versions pick up the new response when rendered again. Recheck the board position and any local fixes before delivery. The other stabilization modes keep their previous paths.
 
-At the moving lens boundary Rosmo refines both components of displacement together. This helps when a branch, sleeve or board edge crosses the cut diagonally. It cannot recover a surface hidden from both lenses. Check the original-resolution result and compare Fixed if an object passes very close to the camera.
+At the moving lens boundary Rosmo refines both components of displacement together. Rosmo now samples brightness across the whole overlap strip and limits how much isolated edges can shift the brightness of neighboring snow. This helps when a branch, sleeve or board edge crosses the cut diagonally. It cannot recover a surface hidden from both lenses. Check the original-resolution result and compare Fixed if an object passes very close to the camera.
 
 ## Reuse a view on the next ride
 
@@ -62,6 +62,10 @@ Open **Sequence → Camera**. The inspector follows the shot under the playhead.
 - For a tracked shot choose **Convert track to keys** to sample the path every five source frames. This removes tracking from the sequence snapshot. Undo restores the track. Use a flat output aspect ratio to edit camera keys.
 
 Straight splits of the same recording at the same speed share the running decoder and optical flow history. The renderer applies each shot's own camera and color settings. Camera audio runs continuously across compatible cuts at equal volume.
+
+## Preview and export transitions
+
+During a dip to white or black, Rosmo renders only the visible shot. It keeps decoding and aligning the hidden shot so the seam stays steady as it fades in. For dissolves and spatial transitions, GPU export uses an extra reusable buffer during the overlap to process the incoming shot while the outgoing image finishes. Straight cuts keep the normal two-slot export pipeline.
 
 ## Camera effects
 
@@ -104,7 +108,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.19.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.19.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

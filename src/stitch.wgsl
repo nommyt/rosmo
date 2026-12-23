@@ -136,8 +136,16 @@ fn sample_body(body:vec3f)->vec3f{
         let j=select(0u,1u,uv.x>=0.5);
         return grade(sample_at(j,vec2f(2.*uv.x-f32(j),uv.y)));
     }
+    // Outside the warp band, flow assigns exactly one lens at full
+    // weight. Skip the overlap search and blending for the main image.
+    if p[1].z>0. && abs(body.y)>=0.19 {
+        let j=select(0u,1u,body.y>0.);
+        let d=normalize(matrix(5u+j*3u)*body);
+        if d.z < -0.075 {return grade(vec3f(0.));}
+        return grade(sample_lens(j,d,atan2(length(d.xy),d.z)));
+    }
     var offset=vec3f(0.);var seam=0.;var bias=0.;
-    if p[1].z>0. && abs(body.y)<0.19 {
+    if p[1].z>0. {
         let pos=(atan2(body.z,body.x)/6.283185307+1.)*p[1].z;
         let i=u32(pos);let n=u32(p[1].z);
         let correction=mix(field[i%n],field[(i+1u)%n],fract(pos));

@@ -190,7 +190,7 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&[Prior]>) -> Vec<f32> {
             let edge = |lens: usize| (taps[k + 1][lens] - taps[k + 3][lens]).abs();
             *score =
                 (error[k] + error[k + 4]) * 0.3 + error[k + 1] + error[k + 3] + 2.4 * error[k + 2];
-            *score += 0.45 * (edge(0) + edge(1)).min(0.4);
+            *score += 0.9 * (edge(0) + edge(1)).min(0.4);
             *score += 0.003 * x.abs();
             if let Some(p) = prev {
                 *score += 0.007 * p[i].trust * (x - p[i].field.y / STEP).abs().min(4.)
@@ -320,7 +320,7 @@ fn tangents(samples: &[Patch]) -> Vec<f32> {
 // symmetric image derivatives. Emphasize the cut itself and keep the
 // window short so branches do not inherit disparity from the background.
 // The ridge holds the coarse solution in untextured or ambiguous regions.
-fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f32]) {
+fn align(samples: &[Patch], tangent: &[f32]) -> Vec<Patch> {
     let patch = |i: usize, lens: usize, d: f32| {
         let p = (RING + i).wrapping_add_signed(d.floor() as isize) % RING;
         let a = samples[p][lens];
@@ -328,7 +328,7 @@ fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
         let t = d - d.floor();
         std::array::from_fn::<_, 5, _>(|x| a[x] + (b[x] - a[x]) * t)
     };
-    let aligned: Vec<_> = (0..RING)
+    (0..RING)
         .into_par_iter()
         .with_min_len(128)
         .map(|i| {
@@ -337,7 +337,10 @@ fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
             let d = (tangent[j] + (tangent[(j + 1) % N] - tangent[j]) * t) * RING as f32 / TAU;
             [patch(i, 0, -d), patch(i, 1, d)]
         })
-        .collect();
+        .collect()
+}
+
+fn polish(aligned: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f32]) {
     let steps: Vec<_> = (0..N)
         .into_par_iter()
         .with_min_len(32)
@@ -352,7 +355,7 @@ fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
                     let e = a[x] - b[x] - 2. * bias[i];
                     let u = (a[x + 1] - a[x - 1] + b[x + 1] - b[x - 1]) * 0.5;
                     let v = (up[0][x] - down[0][x] + up[1][x] - down[1][x]) * 0.5;
-                    let w = (if x == 2 { 2.0 } else { 0.5 }) / (1. + (e / 0.06).powi(2));
+                    let w = (if x == 2 { 2.5 } else { 0.35 }) / (1. + (e / 0.06).powi(2));
                     xx += w * u * u;
                     yy += w * v * v;
                     xy += w * u * v;
@@ -375,26 +378,31 @@ fn polish(samples: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
 // Low frequency brightness differences in flat snow or sky show up as
 // a hard exposure step. Suppress outliers at occlusions and split the
 // correction between lenses. Do not shift chroma or the body of the image.
-fn balance(samples: &[Patch], tangents: &[f32]) -> Vec<f32> {
-    let residual: Vec<_> = (0..N)
+fn balance(aligned: &[Patch]) -> Vec<f32> {
+    // Use every row of the aligned overlap, not just the center of each
+    // coarse cell. Bound each sample before filtering so a branch visible
+    // in only one lens cannot set exposure across the surrounding snow.
+    let residual: Vec<f32> = (0..N)
         .map(|i| {
-            let d = tangents[i] * RING as f32 / TAU;
-            let eval = |lens: usize, t: f32| {
-                let j = (RING + i * SUB).wrapping_add_signed(t.floor() as isize) % RING;
-                let a = &samples[j][lens];
-                let b = &samples[(j + 1) % RING][lens];
-                let mean = |p: &[f32; 5]| (p[0] + p[1] + p[2] + p[3] + p[4]) * 0.2;
-                mean(a) + (mean(b) - mean(a)) * (t - t.floor())
-            };
-            (eval(0, -d) - eval(1, d)).clamp(-0.06, 0.06)
+            let mut sum = 0.;
+            for k in 0..=SUB {
+                let [a, b] = aligned[(RING + i * SUB + k - SUB / 2) % RING];
+                let weight = if k == 0 || k == SUB { 0.5 } else { 1. };
+                for j in 0..5 {
+                    sum += weight * (a[j] - b[j]).clamp(-0.06, 0.06);
+                }
+            }
+            sum / (5 * SUB) as f32
         })
         .collect();
+    // A triangular filter splits the remaining exposure step equally.
+    const WIDTH: usize = 8;
     (0..N)
         .map(|i| {
-            (0..33)
-                .map(|j| residual[(i + N + j - 16) % N] * (17 - j.abs_diff(16)) as f32)
+            (1..2 * WIDTH)
+                .map(|j| residual[(i + N + j - WIDTH) % N] * (WIDTH - j.abs_diff(WIDTH)) as f32)
                 .sum::<f32>()
-                / 578.
+                / (2 * WIDTH * WIDTH) as f32
         })
         .collect()
 }
@@ -485,14 +493,18 @@ impl Flow {
                 *t += prev[i].trust * 0.65 * diff / (1. + (diff / 0.0016).powi(2));
             }
         }
-        let bias = balance(&samples, &tangent);
-        polish(&samples, &mut offsets, &mut tangent, &bias);
+        let aligned = align(&samples, &tangent);
+        let bias = balance(&aligned);
+        polish(&aligned, &mut offsets, &mut tangent, &bias);
         Self(
             (0..N)
                 .map(|i| {
                     let mut value = bias[i];
                     if let Some(p) = previous {
-                        value += 0.55 * p[i].trust * (p[i].field.w - value);
+                        // Release a transported estimate on a sudden change
+                        // of exposure, e.g. crossing from sky into trees.
+                        let delta = p[i].field.w - value;
+                        value += 0.55 * p[i].trust * delta / (1. + (delta / 0.012).powi(2));
                     }
                     [offsets[i], seam[i], tangent[i], value]
                 })
@@ -683,7 +695,7 @@ fn flat_regions_limit_luma_and_avoid_motion() {
     let field = tangents(&samples);
     assert!(field.iter().all(|&v| v == 0.));
     assert!(
-        balance(&samples, &field)
+        balance(&align(&samples, &field))
             .iter()
             .all(|v| (*v - 0.03).abs() < 1e-6)
     );
@@ -722,4 +734,18 @@ fn joint_step_aligns_diagonal_detail_and_ignores_flat_snow() {
         assert!((u / STEP - 0.25).abs() < 0.10);
         assert!((v * RING as f32 / TAU + 0.18).abs() < 0.10);
     }
+}
+
+#[test]
+fn brightness_uses_subrows_and_limits_isolated_occlusions() {
+    let mut patch = vec![[[0.5; 5]; 2]; RING];
+    for row in patch.iter_mut().skip(1).step_by(SUB) {
+        row[0].fill(0.54);
+    }
+    let field = balance(&patch);
+    assert!(field.iter().all(|b| (*b - 0.005).abs() < 1e-6));
+    patch[0][0].fill(1.);
+    let field = balance(&patch);
+    assert!(field[0] > 0.005 && field[0] < 0.006);
+    assert_eq!(field[1], field[N - 1]);
 }

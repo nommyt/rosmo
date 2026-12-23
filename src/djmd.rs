@@ -303,6 +303,22 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
     // heading curves but angular velocity is low. Use symmetric taps at
     // fixed times so a steady sweep produces no extra weight at any fps.
     let curvature = |i: usize| {
+        // Truncating the stencil manufactures a bend at a clip boundary.
+        // Fade in the curvature term only once both sides are available.
+        let support = 4. * fps / 30.;
+        let coverage = (i.min(raw.len() - 1 - i) as f32 / support - 1.).clamp(0., 1.);
+        if coverage == 0. {
+            return 0.;
+        }
+        // A sharp gyro jump can leave a false stationary peak on
+        // either side. Clear the turn bonus across its whole stencil.
+        let radius = support.ceil() as usize;
+        let peak = raw[i - radius..=i + radius]
+            .windows(2)
+            .map(|p| (p[1] - p[0]).abs())
+            .fold(0f32, f32::max)
+            * fps;
+        let stable = ((480f32.to_radians() - peak) / 180f32.to_radians()).clamp(0., 1.);
         let at = |n: f32| {
             let f = (i as f32 + n * fps / 30.).clamp(0., (raw.len() - 1) as f32);
             let j = f as usize;
@@ -316,16 +332,20 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
         // Ignore sensor noise and reject large, abrupt head movements.
         let small = (bend / 0.1f32.to_radians()).powi(2);
         let large = (bend / 1.5f32.to_radians()).powi(2);
-        small / ((1. + small) * (1. + large))
+        coverage * stable * small / ((1. + small) * (1. + large))
     };
     let confidence: Vec<_> = (0..raw.len())
         .map(|i| {
             let lo = i.saturating_sub(step);
             let hi = (i + step).min(raw.len() - 1);
             let velocity = (raw[hi] - raw[lo]) * fps / (hi - lo).max(1) as f32;
-            let rate = velocity / 60f32.to_radians();
-            let turn = 0.5 * curvature(i) / (1. + rate * rate);
-            (0.1 + 0.9 / (1. + rate * rate)) * (1. + turn)
+            let rate = velocity / 100f32.to_radians();
+            let turn = 0.7 * curvature(i) / (1. + rate * rate);
+            // Prefer the settled part of a carve over a brief head
+            // turn. Keep a floor on the final weight so a sustained
+            // spin still follows the rider in the absence of a hold.
+            let settled = (0.1 + 0.9 / (1. + rate * rate)) * (1. + turn);
+            0.08 + settled.powi(3)
         })
         .collect();
     // A raised cosine has zero slope at both ends of its support.
@@ -335,7 +355,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
         // Give the leading side of the slow window a longer taper.
         // Compensate for the centroid of the two half cosines so a
         // steady pan keeps the same delay at every capture rate.
-        let skew = if robust { 0.20 * fps } else { 0. };
+        let skew = if robust { 0.10 * fps } else { 0. };
         let radius = (span + skew).ceil() as usize + 1;
         let lag = delay * fps + skew * (1. - 4. / std::f32::consts::PI.powi(2));
         let weights: Vec<_> = (0..=2 * radius)
@@ -361,7 +381,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             })
             .collect::<Vec<_>>()
     };
-    let slow = filter(2.65, 0.5, true);
+    let slow = filter(2.65, 0.54, true);
     let fast = filter(0.56, 0., false);
     // A long filter alone can point backwards during spins. Limit lag
     // smoothly against a shorter path, without snapping to a gyro spike.
@@ -437,7 +457,7 @@ fn smooth_carves_keep_the_same_phase_at_different_rates() {
     }
     let raw: Vec<_> = (0..300).map(|i| i as f32 / 150.).collect();
     let y = smooth_heading(&raw, &raw, 30.);
-    assert!((y[150] - (1. - 0.2 * 0.5)).abs() < 0.0001);
+    assert!((y[150] - (1. - 0.2 * 0.54)).abs() < 0.0001);
 }
 
 #[test]

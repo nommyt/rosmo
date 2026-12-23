@@ -58,6 +58,7 @@ pub struct Mixer {
     next: Option<(usize, std::thread::JoinHandle<Result<Reader>>)>,
     previous: Option<usize>,
     deep: bool,
+    overlap: Option<Box<VideoSlot>>,
 }
 impl Mixer {
     /// A camera or audio change does not invalidate the decoded image.
@@ -84,14 +85,7 @@ impl Mixer {
             true
         });
     }
-    fn render(
-        &mut self,
-        t: &Timeline,
-        i: usize,
-        f: usize,
-        dims: (usize, usize),
-        slot: Option<VideoSlot>,
-    ) -> Result<Delivery> {
+    fn reader(&mut self, t: &Timeline, i: usize, f: usize) -> Result<(Reader, usize)> {
         let part = &t.clips[i];
         let f = part.source_frame(f, t.fps);
         let mut r = if let Some(n) = self.readers.iter().position(|r| r.index == i) {
@@ -109,6 +103,36 @@ impl Mixer {
         if !r.decoder.can_display(f) {
             r.decoder = Decoder::sequence(&r.clip, f, self.deep, part, t.fps)?;
         }
+        Ok((r, f))
+    }
+    // The invisible side of a dip still contributes temporal seam history.
+    // Advance its decoder and flow without a frame upload, projection or grade.
+    fn warm(&mut self, t: &Timeline, i: usize, local: usize) -> Result<()> {
+        let (mut r, f) = self.reader(t, i, local)?;
+        let (frame, history) = r.decoder.display_source(f)?;
+        history.at(frame, &r.clip.rig, f, r.edit.flow);
+        // Review manifests include both cameras throughout an overlap,
+        // even when one side currently contributes zero pixels.
+        if !self.deep {
+            let camera = if let Some((_, cam)) = self.live.filter(|l| l.0 == i) {
+                r.edit.effected(f, r.edit.with_bank(&r.clip.rig, f, cam))
+            } else {
+                r.edit.framed(&r.clip.rig, f)
+            };
+            r.shown = Some((f, camera));
+        }
+        self.readers.push(r);
+        Ok(())
+    }
+    fn render(
+        &mut self,
+        t: &Timeline,
+        i: usize,
+        f: usize,
+        dims: (usize, usize),
+        slot: Option<VideoSlot>,
+    ) -> Result<Delivery> {
+        let (mut r, f) = self.reader(t, i, f)?;
         let result = if let Some(mut slot) = slot {
             let d = &mut r.decoder;
             d.advance(f)?;
@@ -249,8 +273,9 @@ impl Mixer {
         }
         self.previous = Some(f);
         let offset = f - spans[i].start;
-        let first = self.render(t, i, offset, dims, slot)?;
         let Some(next) = incoming else {
+            self.overlap = None;
+            let first = self.render(t, i, offset, dims, slot)?;
             let mut count = 1;
             if self.deep {
                 let part = &t.clips[i];
@@ -265,6 +290,38 @@ impl Mixer {
         let local = f - next.start;
         let join = t.clips[i].join;
         let mix = (local as f32 + 1.) / (join.frames as f32 + 1.);
+        if matches!(join.kind, Kind::Dip | Kind::DipWhite) {
+            let (visible, hidden) = if mix <= 0.5 {
+                ((i, offset), (i + 1, local))
+            } else {
+                ((i + 1, local), (i, offset))
+            };
+            let image = self.render(t, visible.0, visible.1, dims, slot)?;
+            self.warm(t, hidden.0, hidden.1)?;
+            let gain = (2. * mix - 1.).abs();
+            let white = join.kind == Kind::DipWhite;
+            let (mut pixels, slot) = match image {
+                Delivery::Bytes(bytes, _) => (bytes, None),
+                Delivery::Gpu(job) => {
+                    let mut bytes = Vec::new();
+                    let slot = job.consume(|v| {
+                        bytes.extend_from_slice(v);
+                        Ok(())
+                    })?;
+                    (bytes, Some(Box::new(slot)))
+                }
+            };
+            fade(
+                &mut pixels,
+                dims,
+                slot.as_ref().map(|_| t.output.hevc),
+                self.deep,
+                gain,
+                white,
+            );
+            return Ok((Delivery::Bytes(pixels, slot), 1));
+        }
+        let first = self.render(t, i, offset, dims, slot)?;
         let frame = match first {
             Delivery::Bytes(mut a, _) => {
                 let Delivery::Bytes(b, _) = self.render(t, i + 1, local, dims, None)? else {
@@ -274,20 +331,22 @@ impl Mixer {
                 Delivery::Bytes(a, None)
             }
             Delivery::Gpu(job) => {
-                // Only overlaps need a scratch copy. Blend directly against
-                // the mapped incoming plane and return the slot to the pool.
+                // Submit both sides before waiting on readback. The extra
+                // slot lives only for the duration of this overlap.
+                let incoming = self.overlap.take().map_or_else(VideoSlot::empty, |b| *b);
+                let Delivery::Gpu(right) = self.render(t, i + 1, local, dims, Some(incoming))?
+                else {
+                    unreachable!()
+                };
                 let mut a = vec![];
                 let slot = job.consume(|data| {
                     a.extend_from_slice(data);
                     Ok(())
                 })?;
-                let Delivery::Gpu(job) = self.render(t, i + 1, local, dims, Some(slot))? else {
-                    unreachable!()
-                };
-                let slot = job.consume(|b| {
+                self.overlap = Some(Box::new(right.consume(|b| {
                     blend_video(&mut a, b, dims, t.output.hevc, join.kind, mix);
                     Ok(())
-                })?;
+                })?));
                 Delivery::Bytes(a, Some(Box::new(slot)))
             }
         };
@@ -353,6 +412,59 @@ fn spatial(
     row[span.clone()].copy_from_slice(&right[span]);
     true
 }
+// Fade a single projected image in its native color range. A packed
+// frame uses limited-range Y and neutral chroma. Preview retains alpha.
+fn fade(
+    data: &mut [u8],
+    (w, h): (usize, usize),
+    packed: Option<bool>,
+    deep: bool,
+    gain: f32,
+    white: bool,
+) {
+    let stride = match packed {
+        Some(true) => 2,
+        Some(false) => 1,
+        None if deep => 6,
+        None => 4,
+    };
+    data.par_chunks_exact_mut(w * stride)
+        .enumerate()
+        .for_each(|(row, line)| {
+            let neutral = match packed {
+                Some(_) if row >= h => 128.,
+                Some(_) if white => 235.,
+                Some(_) => 16.,
+                None if !white => 0.,
+                None if deep => 65535.,
+                None => 255.,
+            };
+            let base = (1. - gain) * neutral;
+            match stride {
+                1 => {
+                    for p in line {
+                        *p = (*p as f32 * gain + base + 0.5) as u8
+                    }
+                }
+                4 => {
+                    for pixel in line.as_chunks_mut::<4>().0 {
+                        for p in &mut pixel[..3] {
+                            *p = (*p as f32 * gain + base + 0.5) as u8
+                        }
+                    }
+                }
+                _ => {
+                    let shift = if stride == 2 { 6 } else { 0 };
+                    let pedestal = if stride == 2 { 4. * base } else { base };
+                    for p in line.as_chunks_mut::<2>().0 {
+                        let v = (u16::from_le_bytes(*p) >> shift) as f32 * gain + pedestal;
+                        *p = (((v + 0.5) as u16) << shift).to_le_bytes();
+                    }
+                }
+            }
+        })
+}
+
 fn blend_video(a: &mut [u8], b: &[u8], (w, h): (usize, usize), hevc: bool, kind: Kind, mix: f32) {
     let stride = if hevc { 2 } else { 1 };
     let (x, y) = weights(kind, mix);
@@ -770,6 +882,60 @@ fn transitions_agree_in_rgb_and_subsampled_delivery() {
                         assert_eq!(get(uv), get(uv + 1));
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn single_image_dips_match_two_image_blending() {
+    let dims = (12, 8);
+    for (packed, deep, stride) in [
+        (Some(true), true, 3),
+        (Some(false), true, 0),
+        (None, true, 6),
+        (None, false, 4),
+    ] {
+        let n = if stride == 0 { 144 } else { 96 * stride };
+        let input = |seed: usize| {
+            let mut v: Vec<u8> = (0..n).map(|i| (i * 71 + seed) as u8).collect();
+            if packed == Some(true) {
+                for b in v.iter_mut().step_by(2) {
+                    *b &= 0xc0;
+                }
+            }
+            if !deep {
+                for b in v.iter_mut().skip(3).step_by(4) {
+                    *b = 255;
+                }
+            }
+            v
+        };
+        let left = input(1);
+        let right = input(83);
+        for kind in [Kind::Dip, Kind::DipWhite] {
+            for i in 0..=18 {
+                let mix = i as f32 / 18.;
+                let mut expected = left.clone();
+                if let Some(hevc) = packed {
+                    blend_video(&mut expected, &right, dims, hevc, kind, mix);
+                } else {
+                    blend(&mut expected, &right, dims.0, deep, kind, mix);
+                }
+                let mut result = if mix <= 0.5 {
+                    left.clone()
+                } else {
+                    right.clone()
+                };
+                fade(
+                    &mut result,
+                    dims,
+                    packed,
+                    deep,
+                    (2. * mix - 1.).abs(),
+                    kind == Kind::DipWhite,
+                );
+                assert_eq!(result, expected);
             }
         }
     }
