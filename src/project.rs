@@ -31,6 +31,7 @@ pub struct Patch {
     pub camera_move: Option<crate::sequence::CameraMove>,
     pub set: Option<Value>,
     pub keyframe: Option<Keyframe>,
+    pub connection: Option<crate::edit::Connection>,
 }
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,6 +247,13 @@ impl Project {
                 set.get("more_tracks").is_none(),
                 "Use tracking commands to change subject sections"
             );
+            ensure!(
+                set.get("connections").is_none(),
+                "Edit one connection using connection.frame and connection.curve"
+            );
+            if set.get("keys").is_some() {
+                e.connections.clear();
+            }
             let others = std::mem::take(&mut e.more_tracks);
             let current = e.tracking.take();
             let preserve = set.get("tracking").is_none();
@@ -291,6 +299,9 @@ impl Project {
                 "Keyframe outside source or covered by tracking"
             );
             e.set_camera(k.frame, k.camera, true);
+        }
+        if let Some(m) = patch.connection {
+            e.connect(m.frame, m.curve)?;
         }
         if let Some(path) = &mut e.lut {
             *path = path.canonicalize()?;

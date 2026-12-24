@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.22
+# Headless editing with rosmo 0.23
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -193,6 +193,24 @@ Send a `speed_ramp` operation with exactly one of `preset` or `points`. The pres
 Each pair gives an absolute source frame boundary and a multiplier from 0.25 through 8. Use 2–32 strictly increasing boundaries from zero through the exclusive source end. Speed changes linearly in playback time. Between two points the duration in seconds is twice their source frame distance divided by the source fps and the sum of the multipliers. The outer rates extend to uncovered frames. Trim and split keep the original path. A new curve replaces the path on the selected shot.
 
 `timeline DIR show` returns `curve` and a null `speed` for variable timing. For a constant rate it returns an empty curve and a numeric speed. Use `timeline DIR camera OUTPUT_FRAME` for the rate at the displayed source frame. Camera audio uses pitch correction on macOS and Linux. Slow motion repeats existing samples. Check the output ranges before adding transitions and music.
+
+### Edit camera connections
+
+Use the source frame of the **starting** key. The next key ends the move. Set one curve on a clip with `rosmo agent edit ride.rosmo -` and a patch like `{"revision":2,"connection":{"frame":120,"curve":"glide"}}`. For a sequence, pass a batch to `rosmo agent timeline DIR edit -`. Both keys must be in the shot.
+
+```json
+{"revision":1,"ops":[
+  {"op":"keyframe","index":0,"frame":10,"camera":[170,-47,0,165]},
+  {"op":"keyframe","index":0,"frame":50,"camera":[-170,-30,0,135]},
+  {"op":"keyframe","index":0,"frame":90,"camera":[170,-47,0,165]},
+  {"op":"connection","index":0,"frame":10,"curve":{"custom":[0.55,0,0.85,1]}},
+  {"op":"connection","index":0,"frame":50,"curve":"fast_both"}
+]}
+```
+
+Choose `smooth`, `linear`, `ease_in`, `ease_out`, `hold`, `fast_both`, `glide` or `inherit`. Inherit removes the override. For cubic Bézier controls use `{"custom":[x1,y1,x2,y2]}` with every value in [0,1] and x1 ≤ x2. Time is normalized between the two keys. The curve sets progress for pan, tilt, roll and field of view. Subject tracking can take over individual axes. The shot speed and audio timing stay unchanged.
+
+Read `connection` in `summary PROJECT FRAME` or `timeline DIR camera OUTPUT_FRAME INDEX` for the active source endpoints, effective curve, inheritance flag and progress. The `connections` map contains explicit overrides keyed by source frame. A complete replacement via `set.keys` clears that map. Use `keyframe` for a single adjustment. The `path` option of `load-view` rescales the keys and their curves, while `angle` loads a static view.
 
 ### Apply camera effects
 

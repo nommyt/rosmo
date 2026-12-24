@@ -5,8 +5,8 @@
 <key>CFBundleExecutable</key><string>rosmo</string>
 <key>CFBundleName</key><string>rosmo</string>
 <key>CFBundleIconFile</key><string>rosmo.icns</string>
-<key>CFBundleShortVersionString</key><string>0.22.0</string>
-<key>CFBundleVersion</key><string>220</string>
+<key>CFBundleShortVersionString</key><string>0.23.0</string>
+<key>CFBundleVersion</key><string>230</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMoviesFolderUsageDescription</key><string>Open your Osmo 360 originals and their camera proxies.</string>

@@ -1034,3 +1034,57 @@ fn manual_gap_keys_stay_between_subjects_at_nonuniform_speed() {
         }
     }
 }
+
+#[test]
+fn camera_connections_survive_split_retiming_and_duplicate_edits() {
+    use rosmo::edit::Curve;
+    let mut doc = Timeline::default();
+    doc.insert(0, segment(30., 120)).unwrap();
+    for frame in [10, 90] {
+        doc.change(Change::Keyframe {
+            index: 0,
+            frame,
+            camera: Some([frame as f32, 0., 0., 100.]),
+            radius: None,
+        })
+        .unwrap();
+    }
+    doc.change(Change::Connection {
+        index: 0,
+        frame: 10,
+        curve: Curve::EaseIn,
+    })
+    .unwrap();
+    doc.change(Change::Duplicate { index: 0 }).unwrap();
+    doc.change(Change::Connection {
+        index: 1,
+        frame: 10,
+        curve: Curve::Hold,
+    })
+    .unwrap();
+    doc.change(Change::MoveKeyframe {
+        index: 1,
+        frame: 10,
+        to: 12,
+    })
+    .unwrap();
+    assert_eq!(doc.clips[1].edit.curve_from(12), Curve::Hold);
+    assert_eq!(doc.clips[0].edit.at(50)[0], 30.);
+    doc.change(Change::Split {
+        index: 0,
+        frame: 45,
+    })
+    .unwrap();
+    doc.change(Change::Speed {
+        index: 1,
+        speed: 0.5,
+    })
+    .unwrap();
+    let doc: Timeline = serde_json::from_value(serde_json::to_value(doc).unwrap()).unwrap();
+    doc.validate().unwrap();
+    let f = doc.spans()[1].start + doc.clips[1].local_frame(50, doc.fps);
+    let (i, source) = doc.locate(f, 1).unwrap();
+    assert_eq!((i, source), (1, 50));
+    assert_eq!(doc.clips[i].edit.at(source)[0], 30.);
+    assert_eq!(doc.clips[2].edit.at(source)[0], 10.);
+}

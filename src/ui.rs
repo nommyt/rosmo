@@ -1,3 +1,4 @@
+pub(crate) mod connection;
 mod fx;
 pub mod guide;
 mod repair;
@@ -1128,6 +1129,9 @@ fn reframe(s: &State) -> El {
         );
     if s.edit.format != 3 {
         p = p.child(fx::button(s.edit.effects.len()));
+        if !s.edit.tracking_at(f) {
+            p = connection::panel(s, p, None, &s.edit, f, 0..s.frames());
+        }
     }
     if s.edit.format == 1 {
         p = p
@@ -1436,7 +1440,7 @@ fn reframe(s: &State) -> El {
         }
     }
     p.child(line())
-        .child(heading("Keyframe easing"))
+        .child(heading("Default keyframe easing"))
         .child(segment(
             "ease",
             ["Smooth", "Linear", "In", "Out", "Hold"],
@@ -2389,6 +2393,10 @@ fn timeline(s: &State, w: f32) -> El {
                 {
                     d.data = 10. + i as f32;
                     d.data_rect[2] = k.0 as f32;
+                } else if (73.0..=98.).contains(&d.y) && s.edit.keys.len() >= 2 {
+                    s.curve_open = true;
+                    s.fx_open = false;
+                    s.tab = 0;
                 } else if (24.0..73.).contains(&d.y) && (x(s.edit.start) - d.x).abs() < 9. {
                     d.data = 1.;
                     d.data_rect[2] = s.edit.start as f32;
@@ -2554,6 +2562,7 @@ fn timeline(s: &State, w: f32) -> El {
     if e.keys.is_empty() {
         track = track.child(label("K   Add camera keyframe", 11., 500., DIM).absolute(9., 79.))
     }
+    track = connection::lane(track, e, &e.keys, at, width, 78., Some(s.frame));
     for (i, (f, _)) in e.keys.iter().enumerate() {
         if (left..right).contains(f) {
             let x = at(*f);

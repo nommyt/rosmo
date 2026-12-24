@@ -178,12 +178,12 @@ impl Render<'_> {
     // physical sensor pose fixed, so stabilization doesn't add blur.
     pub(crate) fn motion(&self, base: f32) -> Option<Mat3> {
         let e = self.e;
-        if e.blur == 0 || e.easing == 4 {
+        if e.blur == 0 || (e.easing == 4 && e.connections.is_empty()) {
             return None;
         }
         let lo = self.f.saturating_sub(1).max(e.start);
         let hi = (self.f + 1).min(e.end.saturating_sub(1));
-        if hi <= lo {
+        if hi <= lo || e.crosses_hold(lo, hi) {
             return None;
         }
         let pose = self.rig.pose(self.f, e.level);

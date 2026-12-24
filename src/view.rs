@@ -1,6 +1,11 @@
 //! Portable camera views. Store directions in the rider's stabilized frame,
 //! never a recording's absolute compass heading or its IMU samples.
-use crate::{edit::Edit, media::Clip, project, track::orientation};
+use crate::{
+    edit::{Connections, Curve, Edit},
+    media::Clip,
+    project,
+    track::orientation,
+};
 use anyhow::{Result, ensure};
 use glam::{EulerRot, Quat};
 use serde::{Deserialize, Serialize};
@@ -20,6 +25,8 @@ pub struct View {
     bank: f32,
     format: u8,
     easing: u8,
+    #[serde(default, skip_serializing_if = "Connections::is_empty")]
+    connections: Connections,
     // Integer offsets in the source trim, including its two endpoints.
     frames: usize,
     keys: Vec<(usize, [f32; 4])>,
@@ -64,7 +71,17 @@ impl View {
             }
             keys.push((e.end - e.start - 1, angle(e.end - 1)));
         }
+        // Saved keys are relative to the trim. If the first key was
+        // synthesized at a trim boundary, keep its parent move's style.
+        let connections = keys
+            .windows(2)
+            .filter_map(|w| {
+                let m = e.connection(e.start + w[0].0)?;
+                (!m.inherited).then_some((w[0].0, m.curve))
+            })
+            .collect();
         Ok(Self {
+            connections,
             version: 1,
             smooth: e.level == 3,
             camera: angle(frame),
@@ -117,6 +134,7 @@ impl View {
                         && (1.0..179.).contains(&v[3])),
             "Invalid gyro view"
         );
+        Edit::check_curves(&self.keys, &self.connections)?;
         let mut out = e.clone();
         out.camera = self.camera;
         out.format = self.format;
@@ -141,6 +159,9 @@ impl View {
                     "Trim too short for distinct keys. Extend the trim or load the angle"
                 );
                 out.keys.push((f, cam));
+                if let Some(&curve) = self.connections.get(&offset) {
+                    out.connections.insert(f, curve);
+                }
             }
         }
         out.validate(frames)?;
@@ -176,7 +197,10 @@ pub fn correction(e: &Edit, frames: usize, f: usize, radius: usize, cam: [f32; 4
             continue;
         }
         let i = e.keys.partition_point(|k| k.0 < edge);
-        if i > 0 && i < e.keys.len() && !matches!(e.easing, 1 | 4) {
+        if i > 0
+            && i < e.keys.len()
+            && !matches!(e.curve_from(e.keys[i - 1].0), Curve::Linear | Curve::Hold)
+        {
             ensure!(
                 e.keys[i - 1].1 == e.keys[i].1,
                 "This span already has eased motion. Adjust its existing keys or choose a wider interval"
@@ -245,10 +269,13 @@ mod tests {
             action_lens: true,
             bank: 45.,
             easing: 1,
+            connections: [(4, Curve::FastBoth)].into(),
             frames: 11,
             keys: vec![(0, cam), (4, [0., -12., 0., 140.]), (10, cam)],
         };
         let result = preset.apply(&e, 200, true).unwrap();
+        assert_eq!(result.connection(61).unwrap().curve, Curve::FastBoth);
+        assert_eq!(result.connection(59).unwrap().curve, Curve::Linear);
         assert!(result.action_lens);
         assert_eq!(result.bank, 45.);
         let mut legacy = serde_json::to_value(&preset).unwrap();
@@ -266,7 +293,7 @@ mod tests {
         assert_eq!((result.size, result.level, result.grade), (2, 1, e.grade));
         let single = preset.apply(&e, 200, false).unwrap();
         assert_eq!(single.at(60), cam);
-        assert!(single.keys.is_empty());
+        assert!(single.keys.is_empty() && single.connections.is_empty());
         e.end = 22;
         assert!(preset.apply(&e, 200, true).is_err());
         preset.version = 2;

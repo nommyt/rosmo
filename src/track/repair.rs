@@ -133,7 +133,7 @@ impl Tool {
         // resolved base camera before narrowing the decoder's analysis window.
         view.camera = view.with_bank(&clip.rig, seed, view.at(seed));
         view.bank = 0.;
-        view.keys.clear();
+        view.clear_keys();
         view.clear_subjects();
         view.start = range.start;
         view.end = range.end;
@@ -164,7 +164,7 @@ pub fn scout(e: &mut Edit, [pan, tilt, fov]: [f32; 3]) -> Result<()> {
         "Search view requires pan ±180°, tilt ±90° and horizontal FOV 15–175°"
     );
     e.camera = [pan, tilt, 0., fov];
-    e.keys.clear();
+    e.clear_keys();
     e.effects.clear();
     e.clear_subjects();
     e.bank = 0.;

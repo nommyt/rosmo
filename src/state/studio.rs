@@ -232,6 +232,23 @@ impl Studio {
         }
         self.submit(self.doc.clone());
     }
+    pub fn preview_connection(
+        &mut self,
+        index: usize,
+        frame: usize,
+        curve: Option<rosmo::edit::Curve>,
+    ) {
+        let Some(curve) = curve else {
+            return self.refresh();
+        };
+        let mut doc = (*self.doc).clone();
+        let Some(part) = doc.clips.get_mut(index) else {
+            return;
+        };
+        if Arc::make_mut(&mut part.edit).connect(frame, curve).is_ok() {
+            self.submit(Arc::new(doc));
+        }
+    }
     pub(super) fn preview_effect(&mut self, kind: Option<rosmo::effects::Kind>) {
         let Some(kind) = kind else {
             return self.refresh();
@@ -419,6 +436,22 @@ impl Studio {
             self.audition = audition;
         }
     }
+    pub fn preview_move(&mut self, index: usize, first: usize, last: usize) {
+        let Some(c) = self.doc.clips.get(index) else {
+            return;
+        };
+        let Some(range) = c.output_range(first..last + 1, self.doc.fps) else {
+            return;
+        };
+        let offset = self.doc.spans()[index].start;
+        let back = self.frame;
+        self.index = index;
+        self.seek(offset + range.start);
+        self.toggle();
+        if self.playing.is_some() {
+            self.audition = Some((offset + range.end, back));
+        }
+    }
     pub fn preview_transition(&mut self) {
         let i = self.index;
         let spans = self.doc.spans();
@@ -488,6 +521,7 @@ impl Studio {
     pub fn change(&mut self, op: Change) {
         if let Change::CameraMove { index, .. }
         | Change::CameraEffect { index, .. }
+        | Change::Connection { index, .. }
         | Change::Bank { index, .. }
         | Change::Follow { index, .. }
         | Change::BakeTrack { index }
@@ -582,6 +616,8 @@ impl Studio {
         self.live = None;
         let action = if matches!(op, Change::CameraEffect { .. }) {
             Action::Edit("Camera effect")
+        } else if matches!(op, Change::Connection { .. }) {
+            Action::Edit("Camera curve")
         } else if merge {
             Action::Merge("Camera")
         } else {

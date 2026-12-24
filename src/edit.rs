@@ -1,5 +1,7 @@
 //! Serializable edits, camera automation and timeline geometry.
+mod connection;
 use anyhow::{Result, ensure};
+pub use connection::{Connection, Connections, Curve, Move};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -24,6 +26,8 @@ pub struct Edit {
     pub transition: Option<crate::sequence::CameraTransition>,
     #[serde(default)]
     pub easing: u8,
+    #[serde(default, skip_serializing_if = "Connections::is_empty")]
+    pub connections: Connections,
     #[serde(default)]
     pub blur: u8,
     #[serde(default)]
@@ -96,6 +100,7 @@ impl Edit {
             effects: vec![],
             transition: None,
             easing: 0,
+            connections: Connections::new(),
             blur: 0,
             color: crate::color::Color::neutral(1),
             tracking: None,
@@ -118,6 +123,9 @@ impl Edit {
             audio: true,
         }
     }
+    pub(crate) fn check_curves(keys: &[(usize, [f32; 4])], curves: &Connections) -> Result<()> {
+        connection::check(keys, curves)
+    }
     pub fn validate(&self, frames: usize) -> Result<()> {
         ensure!(
             self.start < self.end
@@ -136,6 +144,7 @@ impl Edit {
             self.keys.windows(2).all(|k| k[0].0 < k[1].0) && self.keys.iter().all(|k| k.0 < frames),
             "Invalid keyframe order"
         );
+        Self::check_curves(&self.keys, &self.connections)?;
         self.check_subjects(frames)?;
         self.check_effects(frames)?;
         self.color.validate()?;
@@ -193,6 +202,7 @@ impl Edit {
                 .collect();
             let a = self.keys.partition_point(|k| k.0 < first);
             let b = self.keys.partition_point(|k| k.0 <= last);
+            self.connections.retain(|&f, _| f < first || f >= last);
             self.keys.splice(a..b, keys);
         }
         self.clear_subjects();
@@ -207,7 +217,11 @@ impl Edit {
             self.keys[index - 1].0 + 1
         };
         let max = self.keys.get(index + 1).map_or(frames, |k| k.0) - 1;
-        self.keys[index].0 = frame.clamp(min, max);
+        let moved = frame.clamp(min, max);
+        if let Some(curve) = self.connections.remove(&self.keys[index].0) {
+            self.connections.insert(moved, curve);
+        }
+        self.keys[index].0 = moved;
         self.keys[index].0
     }
     pub fn at(&self, f: usize) -> [f32; 4] {
@@ -239,7 +253,7 @@ impl Edit {
         let step = (rig.fps / 15.).round().max(1.) as usize;
         let tracked = self.tracking_at(f);
         let bearing = |i| {
-            let yaw = if self.easing == 4 && !tracked {
+            let yaw = if self.easing == 4 && self.connections.is_empty() && !tracked {
                 cam[0]
             } else {
                 self.at(i)[0]
@@ -256,6 +270,13 @@ impl Edit {
             if self.tracking_at(i) != tracked {
                 previous = None;
                 continue;
+            }
+            if !tracked
+                && previous.is_some()
+                && !self.connections.is_empty()
+                && self.crosses_hold(i.saturating_sub(step), i)
+            {
+                previous = None;
             }
             let yaw = bearing(i);
             if let Some(last) = previous {
@@ -305,13 +326,7 @@ impl Edit {
             (Some((a, x)), Some(&(b, y))) => {
                 let (x, y) = (convert(x), convert(y));
                 let t = (f - a) as f32 / (b - a) as f32;
-                let t = match self.easing {
-                    1 => t,
-                    2 => t * t,
-                    3 => t * (2. - t),
-                    4 => 0.,
-                    _ => t * t * (3. - 2. * t),
-                };
+                let t = self.curve_from(a).sample(t);
                 std::array::from_fn(|i| {
                     let delta = y[i] - x[i];
                     if i == 0 {
@@ -348,7 +363,14 @@ impl Edit {
         }
         match self.keys.binary_search_by_key(&f, |k| k.0) {
             Ok(i) => self.keys[i].1 = v,
-            Err(i) => self.keys.insert(i, (f, v)),
+            Err(i) => {
+                if i > 0
+                    && let Some(&curve) = self.connections.get(&self.keys[i - 1].0)
+                {
+                    self.connections.insert(f, curve);
+                }
+                self.keys.insert(i, (f, v));
+            }
         }
     }
     pub fn toggle_key(&mut self, f: usize) {
@@ -358,6 +380,12 @@ impl Edit {
         self.camera = self.at(f);
         if let Ok(i) = self.keys.binary_search_by_key(&f, |k| k.0) {
             self.keys.remove(i);
+            self.connections.remove(&f);
+            if i == self.keys.len()
+                && let Some(k) = self.keys.last()
+            {
+                self.connections.remove(&k.0);
+            }
         } else {
             self.set_camera(f, self.camera, true)
         }

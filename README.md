@@ -1,4 +1,4 @@
-# rosmo 0.22
+# rosmo 0.23
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -104,6 +104,14 @@ Try **Tiny planet** on a snowboard run, **Sky tunnel** on a lift, or a twist to 
 
 Drag the gold block on the timeline to move it, or drag its ends to trim. The inspector strip seeks within one shot. **Set in** and **Set out** include the displayed frame. **Pulse** returns to the original framing. **In** builds to the effect, **Out** starts at its peak, and **Hold** keeps it steady. Use In and Out on opposite sides of a cut. Adjust strength, play from the start or remove the effect independently of the underlying camera. Timing follows the original recording through speed changes, trims and splits.
 
+## Shape the motion between two keys
+
+Click the line between the camera diamonds. In **Frame** or **Sequence → Camera**, open **Motion curve**. The left key owns the move, so at a key you edit the move that starts there. The graph shows time along the bottom and progress toward the next camera angle up the side. A steep line means fast camera movement. **Play this move** previews the interval and returns to the playhead.
+
+Choose **Smooth**, **Linear**, **Ease in**, **Ease out** or **Hold** for one move. **Fast ends** slows in the middle. **Glide** rounds off the start and finish of a nearly steady pan. Drag either blue handle to customize the curve. For a held cut choose a moving preset first. Release to save one undo step. **Default** removes that move’s override. Changing **Default keyframe easing** leaves overrides in place.
+
+The timeline draws each source curve between its keys, with the active interval in mint. The shot’s speed ramp still controls when each source frame appears. Dragging a key moves its outgoing curve. Adding a key inside a custom move gives both intervals the same curve. Removing a key removes its outgoing curve. A saved gyro path carries the curves to the new trim. At a trim that cuts through a move, the saved style runs between the clipped endpoints. Use Rosmo 0.23 or newer to preserve these edits.
+
 ## Speed and camera motion
 
 **Sequence → Clip → Speed** retimes the selected segment from 0.25× through 8×. For a gradual change open **Sequence → Clip → Speed curve**. Pick Ramp up, Ramp down, Highlight, Rush, Montage or Pulse. Highlight slows the middle of the shot. Use the graph to line up that interval with a turn.
@@ -114,7 +122,7 @@ Drag the gold block on the timeline to move it, or drag its ends to trim. The in
 
 Tracking, stabilization and camera keys stay in source time. Camera sound follows the speed with pitch correction. At extreme speeds fast transients can smear or repeat. Music stays on the sequence clock. Check transitions and music placement after a change. Slow motion repeats frames when the recording rate is insufficient. Use Rosmo 0.18 or later to reopen a sequence with curves.
 
-**Keyframe easing** controls camera moves between keys. Choose Smooth for a gentle start and stop, Linear for constant speed, In to accelerate, Out to decelerate or Hold to cut at the next key. **Camera motion blur** samples the virtual pan, tilt, roll and zoom five times inside the same video frame. Try 90° for a subtle effect or 180° for a longer trail. A stationary camera path, Hold and Off use one sample. This effect cannot reconstruct motion of an independently moving subject. Both controls are available in the clip editor and the sequence inspector. The defaults preserve older projects. Use 0.8 or later to reopen a project saved with these fields.
+**Default keyframe easing** controls camera moves without a local override. Choose Smooth for a gentle start and stop, Linear for constant speed, In to accelerate, Out to decelerate or Hold to cut at the next key. **Camera motion blur** samples the virtual pan, tilt, roll and zoom five times inside the same video frame. Try 90° for a subtle effect or 180° for a longer trail. A stationary camera path, Hold and Off use one sample. This effect cannot reconstruct motion of an independently moving subject. Both controls are available in the clip editor and the sequence inspector. The defaults preserve older projects. Use 0.8 or later to reopen a project saved with these fields.
 
 ## Automation
 
@@ -137,7 +145,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.22.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.23.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

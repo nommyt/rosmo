@@ -502,7 +502,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                     }));
                 }
                 pane = pane
-                    .child(heading("Keyframe easing"))
+                    .child(heading("Default keyframe easing"))
                     .child(segment(
                         "sequence-ease",
                         ["Smooth", "Linear", "In", "Out", "Hold"],
@@ -692,6 +692,14 @@ pub fn inspector(s: &State, h: f32) -> El {
                             .child(label("Return within 2 s", 11., 450., DIM)),
                     )
                     .child(line());
+                pane = connection::panel(
+                    s,
+                    pane,
+                    Some(index),
+                    &part.edit,
+                    frame,
+                    part.start..part.end,
+                );
                 for (k, (name, lo, hi)) in [
                     ("Pan", -180., 180.),
                     ("Tilt", -90., 90.),
@@ -707,20 +715,22 @@ pub fn inspector(s: &State, h: f32) -> El {
                     pane = pane.child(line()).child(heading("Camera moves"));
                     pane = pane.child(moves(Some(index)));
                 }
-                pane = pane.child(heading("Keyframe easing")).child(segment(
-                    "camera-ease",
-                    ["Smooth", "Linear", "In", "Out", "Hold"],
-                    part.edit.easing,
-                    |s, v| {
-                        if let Some((index, _, _)) = s.studio.camera() {
-                            s.studio.change(Change::Motion {
-                                index,
-                                easing: Some(v),
-                                blur: None,
-                            });
-                        }
-                    },
-                ));
+                pane = pane
+                    .child(heading("Default keyframe easing"))
+                    .child(segment(
+                        "camera-ease",
+                        ["Smooth", "Linear", "In", "Out", "Hold"],
+                        part.edit.easing,
+                        |s, v| {
+                            if let Some((index, _, _)) = s.studio.camera() {
+                                s.studio.change(Change::Motion {
+                                    index,
+                                    easing: Some(v),
+                                    blur: None,
+                                });
+                            }
+                        },
+                    ));
             } else if t.output.format != 3
                 && let Some((index, frame)) = t.locate(st.frame, st.index)
                 && let Some(track) = t.clips[index].edit.nearby(frame)
@@ -981,6 +991,14 @@ fn drag(s: &mut State, d: &mut Drag) {
                         d.data_xy = [(key >> 16) as f32, (key & 65535) as f32];
                     }
                 }
+            }
+            if d.data == 0.
+                && st
+                    .doc
+                    .locate(f, i)
+                    .is_some_and(|(n, f)| st.doc.clips[n].edit.connection(f).is_some())
+            {
+                s.curve_open = true;
             }
         } else if (29.0..80.).contains(&d.y) {
             st.index = i;
@@ -1342,6 +1360,7 @@ pub fn timeline(s: &State, w: f32) -> El {
                 .fill(c(0x1e2b30)),
         );
         let mut count = 0;
+        let selected = t.locate(st.frame, st.index);
         for (index, (part, p)) in t.clips.iter().zip(&spans).enumerate() {
             if p.end < st.left || p.start > st.left + span {
                 continue;
@@ -1395,6 +1414,15 @@ pub fn timeline(s: &State, w: f32) -> El {
                     }
                 }
             }
+            bar = connection::lane(
+                bar,
+                &part.edit,
+                part.visible_keys(),
+                |key| at(p.start + part.local_frame(key, t.fps)),
+                width,
+                83.,
+                selected.filter(|(i, _)| *i == index).map(|(_, f)| f),
+            );
             let mut last = -10.;
             for &(key, _) in part.visible_keys() {
                 if part.edit.tracking_at(key) {

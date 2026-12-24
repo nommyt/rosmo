@@ -417,12 +417,17 @@ impl CameraMove {
                     }
                     e.set_camera(frame, v, true);
                 }
+                // Generated rotation samples already contain acceleration.
+                // Do not inherit an outer curve on each of their small arcs.
+                e.connections
+                    .retain(|&frame, _| !(first..last).contains(&frame));
                 return Ok(());
             }
         }
         e.easing = 0;
         e.set_camera(first, a, true);
         e.set_camera(last, b, true);
+        e.connections.remove(&first);
         Ok(())
     }
 }
@@ -504,6 +509,11 @@ pub enum Change {
     Bank {
         index: usize,
         strength: f32,
+    },
+    Connection {
+        index: usize,
+        frame: usize,
+        curve: crate::edit::Curve,
     },
     Motion {
         index: usize,
@@ -1031,7 +1041,20 @@ impl Timeline {
                     (k == 0 || e.keys[k - 1].0 < to) && e.keys.get(k + 1).is_none_or(|v| v.0 > to),
                     "Cannot cross another camera key"
                 );
-                e.keys[k].0 = to;
+                e.retime(k, to, c.frames);
+            }
+            Change::Connection {
+                index,
+                frame,
+                curve,
+            } => {
+                let c = self.camera_clip(index, frame)?;
+                let edit = Arc::make_mut(&mut c.edit);
+                ensure!(
+                    edit.connection(frame).is_some_and(|m| m.end < c.end),
+                    "Choose a pair of keys inside this shot"
+                );
+                edit.connect(frame, curve)?;
             }
             Change::Bank { index, strength } => {
                 clip(index)?;

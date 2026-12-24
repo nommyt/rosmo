@@ -146,6 +146,7 @@ pub struct State {
     pub undo: Vec<History>,
     pub redo: Vec<History>,
     pub playing: Option<(Instant, usize)>,
+    audition: Option<(usize, usize)>,
     pub ready: bool,
     pub hq: bool,
     pub proxy: bool,
@@ -173,6 +174,8 @@ pub struct State {
     pub show_box: bool,
     pub moves_open: bool,
     pub fx_open: bool,
+    pub curve_open: bool,
+    pub curve_drag: Option<crate::ui::connection::Draft>,
     pub fx_hover: Option<rosmo::effects::Kind>,
     pub zoom: usize,
     pub left: usize,
@@ -299,6 +302,7 @@ impl State {
             undo: vec![],
             redo: vec![],
             playing: None,
+            audition: None,
             ready: false,
             hq: true,
             proxy: false,
@@ -326,6 +330,8 @@ impl State {
             show_box: false,
             moves_open: false,
             fx_open: false,
+            curve_open: false,
+            curve_drag: None,
             fx_hover: None,
             zoom: 1,
             left: 0,
@@ -534,6 +540,7 @@ impl State {
         }
         self.pause();
         self.stop_strip.store(true, Ordering::Relaxed);
+        self.curve_drag = None;
         self.generation += 1;
         self.armed = false;
         self.selection = None;
@@ -830,6 +837,11 @@ impl State {
         if let Some(c) = self.clip.clone() {
             self.seq += 1;
             let mut edit = self.edit.clone();
+            if let Some(d) = self.curve_drag
+                && d.shot.is_none()
+            {
+                let _ = edit.connect(d.first, crate::edit::Curve::Custom(d.points));
+            }
             if let Some(kind) = self.fx_hover {
                 edit.audition(kind, self.frame, c.frames);
             }
@@ -837,7 +849,7 @@ impl State {
                 edit.camera = edit.with_bank(&c.rig, self.frame, cam);
                 edit.bank = 0.;
                 edit.clear_subjects();
-                edit.keys.clear()
+                edit.clear_keys()
             }
             if self.armed
                 && let Some(view) = self.search
@@ -945,7 +957,12 @@ impl State {
         }
         if let (Some((at, start)), Some(c)) = (self.playing, &self.clip) {
             let f = start + (at.elapsed().as_secs_f64() * c.fps) as usize;
-            if f >= self.edit.end {
+            if let Some((end, back)) = self.audition
+                && f >= end
+            {
+                self.seek(back);
+                changed = true;
+            } else if f >= self.edit.end {
                 self.pause();
                 self.frame = self.edit.end - 1;
                 self.refresh();
@@ -1024,7 +1041,16 @@ impl State {
             self.status = format!("Could not save edit: {e}");
         }
     }
+    pub fn preview_move(&mut self, first: usize, last: usize) {
+        let back = self.frame;
+        self.seek(first);
+        self.toggle();
+        if self.playing.is_some() {
+            self.audition = Some((last + 1, back));
+        }
+    }
     pub fn pause(&mut self) {
+        self.audition = None;
         self.playing = None;
         self.scrub_at = None;
         self.audio.clear();
@@ -1316,6 +1342,7 @@ impl State {
         }
     }
     pub fn scrub(&mut self, f: usize) {
+        self.audition = None;
         if !self.proxy
             && self.clip.as_ref().is_some_and(|c| c.proxy.is_some())
             && (self.scrub_at.is_some() || f.abs_diff(self.frame) > 3)

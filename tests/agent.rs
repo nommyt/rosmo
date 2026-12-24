@@ -24,6 +24,19 @@ fn machine_contract() {
                 v["timeline"]["effect_shapes"],
                 json!(["pulse", "enter", "exit", "hold"])
             );
+            assert_eq!(
+                v["timeline"]["connection_curves"],
+                json!([
+                    "inherit",
+                    "smooth",
+                    "linear",
+                    "ease_in",
+                    "ease_out",
+                    "hold",
+                    "fast_both",
+                    "glide"
+                ])
+            );
             for (key, required, len) in [
                 ("camera_moves", "sky_flip_cw", 12),
                 ("transitions", "whip_left", 20),
