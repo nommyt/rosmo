@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.23
+# Headless editing with rosmo 0.24
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -176,7 +176,7 @@ rosmo agent status winter-job
 - A transition follows the specified index. Use `cut` with zero frames. Use positive output frames for `dissolve`, `wipe`, `dip`, `dip_white`, `slide_left`, `slide_right`, `iris`, `wipe_right`, `wipe_down`, `split` or `diagonal`. A split transition reveals the center and expands outward. The separate split operation divides a clip. Timeline ranges include overlaps. Leave a non-overlapping frame on every shot.
 - Camera transitions also take positive output frames. Use `whip_left`, `whip_right`, `spin_left`, `spin_right`, `zoom_in`, `zoom_out`, `planet` or `tunnel` with a reframed output (formats 0–2). For example, `{"op":"transition","index":0,"kind":"planet","frames":35}` joins shots 0 and 1. The camera move runs on both shots after source effects. Rotation covers 360°. Prefer spherical footage. Flat footage can reveal black borders.
 - Use `timeline DIR camera FRAME INDEX` for each side. During a camera move, `transition` reports `kind`, `phase` and `incoming`. Compare `render_camera` and `render_curvature` for the projected result. Keep `camera` for key edits. Use `timeline DIR review joins.png cuts` to see the before, middle and after frames.
-- Music times are in seconds. Gain is a percentage from 0 through 200. `music` replaces the sequence soundtrack. Omit duration to use the remaining audio, or send `{"op":"clear_music"}` to remove it. `volume` sets camera gain per clip. The output fields follow the single-clip schema. Explicit document, music and destination paths resolve from the current working directory.
+- Music times are in seconds. Gain is a percentage from 0 through 200. Legacy `music` replaces layer zero. Omit duration to use the remaining audio. `clear_music` removes the first layer and shifts the others down. `volume` sets camera gain per clip. The output fields follow the single-clip schema. Explicit document, music and destination paths resolve from the current working directory.
 - `export [OUTPUT.mp4] [--background NEW_JOB_DIRECTORY]` defaults to a fresh `Timeline-rosmo.mp4` in the project folder. A detached render uses an immutable snapshot and supports the same status and cancel commands as a single-clip job. Use a new job directory on every run.
 
 ### Retime a sequence
@@ -254,6 +254,21 @@ rosmo agent timeline "$dir" still 52 preview.png
 - `keyframe` inserts or replaces a source frame. Omit `camera` to hold the interpolated view. A camera array contains pan, tilt, roll and horizontal field of view in degrees using the output lens. Add a positive `radius` in source frames for local return keys. On a portrait timeline the snapshot adopts the converted portrait lens on first insertion.
 - `move_keyframe` uses absolute source frames for both `frame` and `to`. Crossing another key or leaving the trim fails the batch. `remove_keyframe` requires `index` and an existing source `frame`.
 - Camera keys can be edited inside manual gaps. To edit a tracked frame explicitly request `{"op":"bake_track","index":0}` before editing. This replaces tracking with sampled camera keys on that snapshot. Choose a reframed output before editing a 360° panorama.
+
+## Edit audio layers
+
+Read `rosmo agent timeline DIR show` for the revision, frame rate and zero-based `audio_layers` in mix order. Use `timeline DIR edit -` with the current revision. For a sequence with one audible shot longer than 90 output frames and no existing music, try
+
+```json
+{"revision":1,"ops":[
+  {"op":"detach_audio","index":0},
+  {"op":"split_audio","lane":0,"frame":90},
+  {"op":"audio","lane":1,"settings":{"volume":52,"fade_in":0.12}},
+  {"op":"add_audio","path":"song.wav","settings":{"start":0,"offset":1,"volume":25}}
+]}
+```
+
+Detaching appends a layer, mutes the picture and snapshots its original speed, gain and transition fades. Split uses an absolute output frame outside both fades and appends the right half. Each layer stays fixed when the picture changes. Overlapping layers mix through the end of the video. `settings` accepts any subset of `start`, `offset`, `duration`, `fade_in`, `fade_out` (seconds), `volume` (0–200 percent) and `muted` (boolean). Offset uses the retimed source clock. Add without a duration to use the rest of the file. `{"op":"remove_audio","lane":1}` closes the gap in lane numbers. Removing detached audio leaves the camera muted. Use `volume` on the shot to restore it. Check the result with `timeline DIR verify FILE --decode`.
 
 ## Switch tracked subjects
 

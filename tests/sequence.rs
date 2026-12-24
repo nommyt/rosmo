@@ -427,6 +427,26 @@ fn retimed_camera_audio_preserves_pitch() {
     assert!(report["clips"][1]["speed"].is_null());
     assert_eq!(report["clips"][1]["curve"][1][1], 5.);
     check("curve.mp4", 20, [24000, 65500]);
+    // Append detached ramps in reverse order. The second ramp starts at
+    // a non-zero knot. An overlapping muted layer must not enter the mix.
+    let layers = json!({"revision":2,"ops":[
+        {"op":"detach_audio","index":1},{"op":"detach_audio","index":0},
+        {"op":"add_audio","path":"tone.mp4","settings":{"volume":100,"muted":true}}
+    ]});
+    fs::write(root.join("layers.json"), layers.to_string()).unwrap();
+    let result = cli(&["edit", "layers.json"]);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["audio_layers"].as_array().unwrap().len(), 3);
+    check("detached.mp4", 20, [24000, 65500]);
+    let pcm = |name: &str| {
+        rosmo::media::tool("ffmpeg")
+            .current_dir(root)
+            .args(["-v", "error", "-i", name, "-f", "s16le", "-"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    assert!(pcm("curve.mp4") == pcm("detached.mp4"));
 }
 
 #[test]
@@ -1087,4 +1107,82 @@ fn camera_connections_survive_split_retiming_and_duplicate_edits() {
     assert_eq!((i, source), (1, 50));
     assert_eq!(doc.clips[i].edit.at(source)[0], 30.);
     assert_eq!(doc.clips[2].edit.at(source)[0], 10.);
+}
+
+#[test]
+fn detached_layers_survive_picture_changes_and_restore_legacy_music() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut t = Timeline::default();
+    for (i, fps) in [30., 24., 60.].into_iter().enumerate() {
+        let mut c = segment(fps, 240);
+        c.source = root.path().join(format!("{i}.osv"));
+        t.insert(i, c)?;
+    }
+    let before = serde_json::to_value(&t)?;
+    assert!(before.get("more_music").is_none());
+    t = serde_json::from_value(before)?;
+    let change = |t: &mut Timeline, v: Value| t.change(serde_json::from_value(v)?);
+    change(&mut t, json!({"op":"trim","index":1,"start":48,"end":192}))?;
+    change(&mut t, json!({"op":"speed","index":1,"speed":2.0}))?;
+    for (index, frames) in [(0, 6), (1, 15)] {
+        change(
+            &mut t,
+            json!({"op":"transition","index":index,"frames":frames,"kind":"dissolve"}),
+        )?;
+    }
+    change(&mut t, json!({"op":"detach_audio","index":1}))?;
+    let m = t.layer(0).unwrap();
+    assert_eq!(
+        (m.start, m.offset, m.duration, m.fade_in, m.fade_out),
+        (7.8, 1., 3., 0.2, 0.5)
+    );
+    assert_eq!(t.clips[1].volume, 0.);
+    assert!(t.change(Change::DetachAudio { index: 1 }).is_err());
+    let snapshot = serde_json::to_value(&t.music)?;
+    t.change(Change::Speed {
+        index: 1,
+        speed: 1.,
+    })?;
+    t.change(Change::Remove { index: 1 })?;
+    assert_eq!(snapshot, serde_json::to_value(&t.music)?);
+    change(
+        &mut t,
+        json!({"op":"audio","lane":0,"settings":{"muted":true,"start":0.,"volume":42.}}),
+    )?;
+    assert!(!t.layer(0).unwrap().audible(0., 1.));
+    assert!(t.change(Change::SplitAudio { lane: 0, frame: 1 }).is_err());
+    t.change(Change::SplitAudio { lane: 0, frame: 30 })?;
+    let right = t.layer(1).unwrap();
+    assert_eq!(
+        (
+            right.start,
+            right.offset,
+            right.duration,
+            right.volume,
+            right.fade_out
+        ),
+        (1., 2., 2., 42., 0.5)
+    );
+    assert!(right.muted);
+    assert_eq!(t.layer(0).unwrap().fade_out, 0.);
+    t.save(root.path())?;
+    let stored: Value = serde_json::from_slice(&fs::read(Timeline::path(root.path()))?)?;
+    assert_eq!(stored["more_music"][0]["path"], "1.osv");
+    t = Timeline::open(root.path())?;
+    assert_eq!(t.layer(1).unwrap().path, root.path().join("1.osv"));
+    let snapshot = serde_json::to_value(&t)?;
+    assert!(
+        change(
+            &mut t,
+            json!({"op":"audio","lane":1,"settings":{"duration":20.}})
+        )
+        .is_err()
+    );
+    assert_eq!(snapshot, serde_json::to_value(&t)?);
+    t.change(Change::ClearMusic)?;
+    assert!(t.layer(1).is_none());
+    assert_eq!(t.layer(0).unwrap().offset, 2.);
+    t.change(Change::RemoveAudio { lane: 0 })?;
+    assert_eq!(t.audio_layers().count(), 0);
+    Ok(())
 }

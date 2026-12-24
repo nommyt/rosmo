@@ -1,11 +1,12 @@
 use super::*;
+mod sound;
 mod speed;
 use rosmo::{
     project::Follow,
     sequence::{Change, Kind},
 };
 pub fn height(s: &State) -> f32 {
-    246. + fx::extra(s)
+    246. + fx::extra(s) + sound::extra(s)
 }
 fn short(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -371,6 +372,11 @@ pub fn inspector(s: &State, h: f32) -> El {
                         },
                     ))
                     .child(line());
+                if part.has_audio && part.volume > 0. {
+                    pane = pane.child(btn("detach-audio", "Detach clip audio", move |s| {
+                        s.studio.change(Change::DetachAudio { index: i })
+                    }));
+                }
                 if i + 1 < t.clips.len() {
                     pane = pane.child(heading("Transition to next clip"));
                     let incoming = i.checked_sub(1).map_or(0, |prev| t.clips[prev].join.frames);
@@ -544,49 +550,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                 ));
             }
         }
-        1 => {
-            pane = pane
-                .child(heading("Sequence music"))
-                .child(btn_music(t.music.is_some()));
-            if let Some(m) = &t.music {
-                pane = pane
-                    .child(label(project_title(&m.path, 29), 13., 550., 0xcbbcff))
-                    .child(step("Volume", format!("{}%", m.volume), |s, d| {
-                        s.studio.update(|t| {
-                            if let Some(m) = &mut t.music {
-                                m.volume = (m.volume + 5. * d as f64).clamp(0., 200.)
-                            }
-                        })
-                    }))
-                    .child(step("Start", format!("{:.2}s", m.start), |s, d| {
-                        s.studio.update(|t| {
-                            if let Some(m) = &mut t.music {
-                                m.start = (m.start + 0.1 * d as f64).max(0.)
-                            }
-                        })
-                    }))
-                    .child(step("Fade in", format!("{:.1}s", m.fade_in), |s, d| {
-                        s.studio.update(|t| {
-                            if let Some(m) = &mut t.music {
-                                m.fade_in = (m.fade_in + 0.1 * d as f64).max(0.)
-                            }
-                        })
-                    }))
-                    .child(step("Fade out", format!("{:.1}s", m.fade_out), |s, d| {
-                        s.studio.update(|t| {
-                            if let Some(m) = &mut t.music {
-                                m.fade_out = (m.fade_out + 0.1 * d as f64).max(0.)
-                            }
-                        })
-                    }))
-                    .child(label("Drag the purple edges to trim.", 12., 450., DIM))
-                    .child(btn("remove-music", "Remove music", |s| {
-                        s.studio.change(Change::ClearMusic)
-                    }));
-            } else {
-                pane = pane.child(label("Music starts at the playhead.", 12., 450., DIM));
-            }
-        }
+        1 => pane = sound::panel(s, pane),
         3 if s.fx_open && t.output.format != 3 && !t.clips.is_empty() => {
             pane = pane.child(fx::panel(s))
         }
@@ -905,7 +869,7 @@ pub fn inspector(s: &State, h: f32) -> El {
         .fill(c(PANEL))
         .child(row().w_full().h(60.).center().child(segment(
             "seq-tab",
-            ["Clip", "Camera", "Music", "Output"],
+            ["Clip", "Camera", "Audio", "Output"],
             [0, 2, 3, 1][st.tab as usize],
             |s, n| {
                 s.studio.cancel_selection();
@@ -916,6 +880,7 @@ pub fn inspector(s: &State, h: f32) -> El {
         .child(pane)
 }
 fn drag(s: &mut State, d: &mut Drag) {
+    let rows = sound::extra(s);
     let extra = fx::extra(s);
     if !d.cancelled
         && !d.escaped
@@ -1020,13 +985,15 @@ fn drag(s: &mut State, d: &mut Drag) {
             } else {
                 3.
             };
-        } else if (103. + extra..137. + extra).contains(&d.y)
-            && let Some(m) = &st.doc.music
+        } else if (103. + extra..137. + extra + rows).contains(&d.y)
+            && let lane = sound::page(st.lane) + ((d.y - 103. - extra) / 34.) as usize
+            && let Some(m) = st.doc.layer(lane)
         {
             let a = at((m.start * st.doc.fps) as usize);
             let b = at(((m.start + m.duration) * st.doc.fps) as usize).min(d.w);
             if d.x >= a - 2. && d.x <= b + 2. {
                 st.tab = 1;
+                st.lane = lane;
                 d.data = if d.x - a < 10. {
                     4.
                 } else if b - d.x < 10. {
@@ -1124,7 +1091,7 @@ fn drag(s: &mut State, d: &mut Drag) {
             1 => format!("In  {start}"),
             2 => format!("Out  {end}"),
             3 => format!("Move to {}", hit(f) + 1),
-            _ => format!("Music  {dt:+.2}s"),
+            _ => format!("Audio  {dt:+.2}s"),
         };
         st.ghost = Some((d.window[0], name));
         return;
@@ -1156,7 +1123,7 @@ fn drag(s: &mut State, d: &mut Drag) {
             }
         }
         _ => {
-            if let Some(m) = &st.doc.music {
+            if let Some(m) = st.doc.layer(st.lane) {
                 let mut m = m.clone();
                 match mode {
                     4 => {
@@ -1172,14 +1139,14 @@ fn drag(s: &mut State, d: &mut Drag) {
                     }
                     _ => m.start = (m.start + dt).max(0.),
                 }
-                st.change(Change::Music {
-                    path: m.path,
-                    start: Some(m.start),
-                    offset: Some(m.offset),
-                    duration: Some(m.duration),
-                    volume: Some(m.volume),
-                    fade_in: Some(m.fade_in),
-                    fade_out: Some(m.fade_out),
+                st.change(Change::Audio {
+                    lane: st.lane,
+                    settings: rosmo::sequence::AudioSettings {
+                        start: Some(m.start),
+                        offset: Some(m.offset),
+                        duration: Some(m.duration),
+                        ..Default::default()
+                    },
                 });
             }
         }
@@ -1227,13 +1194,13 @@ pub fn timeline(s: &State, w: f32) -> El {
             s.studio.camera_key(false)
         }))
         .child(btn("split", "Split  S", |s| s.studio.split()))
-        .child(btn("seq-music", "+ Music", |s| s.studio.tab = 1))
+        .child(btn("seq-music", "+ Audio", |s| s.studio.tab = 1))
         .child(btn("zoom-out", "−", |s| s.studio.scale(false)))
         .child(mono(format!("{}×", st.zoom), 11., DIM))
         .child(btn("zoom-in", "+", |s| s.studio.scale(true)));
     let mut bar = el()
         .key("sequence-track")
-        .size(width, 144. + extra)
+        .size(width, 144. + extra + sound::extra(s))
         .cursor(Cursor::Pointer)
         .on_drag(|s: &mut State, d: &mut Drag, _| drag(s, d));
     for k in 0..=10 {
@@ -1457,52 +1424,14 @@ pub fn timeline(s: &State, w: f32) -> El {
     if extra > 0. {
         bar = bar.child(fx::lane(s, width));
     }
-    bar = bar.child(
-        el().size(width, 32.)
-            .absolute(0., 103. + extra)
-            .radius(5.)
-            .fill(c(0x262432)),
-    );
-    if let Some(m) = &t.music {
-        let a = at((m.start * t.fps) as usize).max(0.);
-        let b = at(((m.start + m.duration) * t.fps) as usize).min(width);
-        if b > a {
-            let mut song = row()
-                .size(b - a, 32.)
-                .absolute(a, 103. + extra)
-                .px(12.)
-                .radius(5.)
-                .center_y()
-                .fill(c(0x55447b))
-                .border(1., c(0xb19be5));
-            if b - a > 130. {
-                song = song.child(label(
-                    project_title(&m.path, ((b - a - 25.) / 8.) as usize),
-                    12.,
-                    550.,
-                    LIGHT,
-                ));
-            }
-            bar = bar.child(song);
-            if b - a > 18. {
-                for x in [a + 4., b - 7.] {
-                    bar = bar.child(
-                        el().size(3., 17.)
-                            .absolute(x, 111. + extra)
-                            .fill(c(0xdbcaff)),
-                    );
-                }
-            }
-        }
-    } else {
-        bar = bar.child(
-            label("Music   ·   Add a soundtrack in Music", 12., 500., 0xbba5e0)
-                .absolute(12., 111. + extra),
-        );
-    }
+    bar = sound::lanes(s, bar, width, 103. + extra, at);
     let x = at(st.frame).clamp(0., width);
     bar = bar
-        .child(el().size(2., 122. + extra).absolute(x, 15.).fill(c(LIGHT)))
+        .child(
+            el().size(2., 122. + extra + sound::extra(s))
+                .absolute(x, 15.)
+                .fill(c(LIGHT)),
+        )
         .child(
             el().size(10., 7.)
                 .absolute(x - 4., 12.)

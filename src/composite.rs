@@ -703,6 +703,7 @@ impl Timeline {
                 part.end = self.clips[i - 1].end;
                 ramps.push(audio::ramp::Shot {
                     part,
+                    offset: 0.,
                     start: samples(start),
                     end: samples(end),
                     fade_in: samples(previous),
@@ -722,20 +723,37 @@ impl Timeline {
             }
             previous = outgoing;
         }
-        if let Some(m) = &self.music {
+        for m in self.audio_layers().filter(|m| m.audible(from, end)) {
+            if let Some((part, offset)) = m.ramp_window() {
+                let sr = |t: f64| (t * 48000.).round() as usize;
+                ramps.push(audio::ramp::Shot {
+                    part,
+                    offset,
+                    start: sr(m.start),
+                    end: sr(m.start + m.duration),
+                    fade_in: sr(m.fade_in),
+                    fade_out: sr(m.fade_out),
+                });
+                continue;
+            }
             add(AudioPart {
                 path: &m.path,
-                offset: m.offset,
+                offset: m.offset * m.rate(),
                 start: m.start,
                 duration: m.duration,
-                speed: 1.,
+                speed: m.rate(),
                 gain: m.volume,
                 fade_in: m.fade_in,
                 fade_out: m.fade_out,
             })?;
         }
         if !ramps.is_empty() {
-            *worker = Some(audio::ramp::connect(cmd, ramps, begin)?);
+            *worker = Some(audio::ramp::connect(
+                cmd,
+                ramps,
+                begin,
+                samples(self.total()),
+            )?);
             inputs += &format!("[{}:a:0]", base + n);
             n += 1;
         }

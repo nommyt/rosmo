@@ -2,6 +2,8 @@
 //! Split segments share an immutable edit so keyframes and tracking stay in source time.
 use crate::{audio, edit::Edit, project};
 mod retime;
+mod sound;
+pub use sound::{AudioClock, AudioSettings};
 mod transition;
 use anyhow::{Context, Result, ensure};
 pub use retime::Ramp;
@@ -261,6 +263,10 @@ impl Segment {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Music {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<AudioClock>,
     pub path: PathBuf,
     pub start: f64,
     pub offset: f64,
@@ -312,6 +318,8 @@ pub struct Timeline {
     pub fps: f64,
     pub clips: Vec<Segment>,
     pub music: Option<Music>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_music: Vec<Music>,
     pub output: Settings,
 }
 impl Default for Timeline {
@@ -322,6 +330,7 @@ impl Default for Timeline {
             fps: 30.,
             clips: vec![],
             music: None,
+            more_music: vec![],
             output: Settings::from_edit(&Edit::new(1)),
         }
     }
@@ -543,6 +552,24 @@ pub enum Change {
         fade_out: Option<f64>,
     },
     ClearMusic,
+    AddAudio {
+        path: PathBuf,
+        settings: Option<AudioSettings>,
+    },
+    DetachAudio {
+        index: usize,
+    },
+    Audio {
+        lane: usize,
+        settings: AudioSettings,
+    },
+    SplitAudio {
+        lane: usize,
+        frame: usize,
+    },
+    RemoveAudio {
+        lane: usize,
+    },
     Output {
         format: Option<u8>,
         size: Option<u8>,
@@ -575,10 +602,10 @@ impl Timeline {
                 clip.source = root.join(&clip.source);
             }
         }
-        if let Some(m) = &mut t.music
-            && m.path.is_relative()
-        {
-            m.path = root.join(&m.path);
+        for m in t.music.iter_mut().chain(&mut t.more_music) {
+            if m.path.is_relative() {
+                m.path = root.join(&m.path);
+            }
         }
         t.validate()?;
         Ok(t)
@@ -607,10 +634,10 @@ impl Timeline {
                 c.source = relative.into();
             }
         }
-        if let Some(m) = &mut doc.music
-            && let Ok(relative) = m.path.strip_prefix(root)
-        {
-            m.path = relative.into();
+        for m in doc.music.iter_mut().chain(&mut doc.more_music) {
+            if let Ok(relative) = m.path.strip_prefix(root) {
+                m.path = relative.into();
+            }
         }
         let restoring = matches!(
             action,
@@ -680,16 +707,12 @@ impl Timeline {
             incoming == 0,
             "The last clip cannot have an outgoing transition"
         );
-        if let Some(m) = &self.music {
-            ensure!(
-                [m.start, m.offset, m.duration, m.fade_in, m.fade_out]
-                    .iter()
-                    .all(|n| (0.0..=86400.).contains(n))
-                    && m.duration >= 0.001
-                    && m.fade_in + m.fade_out <= m.duration + 1e-6
-                    && (0.0..=200.).contains(&m.volume),
-                "Invalid music range, fades or volume"
-            );
+        ensure!(
+            self.music.is_some() || self.more_music.is_empty(),
+            "Missing primary audio layer"
+        );
+        for m in self.audio_layers() {
+            m.validate()?;
         }
         Ok(())
     }
@@ -1109,7 +1132,11 @@ impl Timeline {
                 );
                 self.clips[index].volume = volume;
             }
-            Change::ClearMusic => self.music = None,
+            Change::ClearMusic => {
+                if self.music.is_some() {
+                    self.remove_audio(0)?;
+                }
+            }
             Change::Music {
                 path,
                 start,
@@ -1119,24 +1146,26 @@ impl Timeline {
                 fade_in,
                 fade_out,
             } => {
-                let path = path.canonicalize()?;
-                let len = audio::duration(&path)? as f64;
-                let offset = offset.unwrap_or(0.);
-                let duration = duration.unwrap_or(len - offset);
-                ensure!(
-                    offset + duration <= len + 0.001,
-                    "Music trim exceeds file duration"
-                );
-                self.music = Some(Music {
+                self.music = Some(Music::open(
                     path,
-                    start: start.unwrap_or(0.),
-                    offset,
-                    duration,
-                    volume: volume.unwrap_or(65.),
-                    fade_in: fade_in.unwrap_or(0.),
-                    fade_out: fade_out.unwrap_or(0.),
-                });
+                    AudioSettings {
+                        start,
+                        offset,
+                        duration,
+                        volume,
+                        fade_in,
+                        fade_out,
+                        muted: None,
+                    },
+                )?);
             }
+            Change::AddAudio { path, settings } => {
+                self.append_audio(Music::open(path, settings.unwrap_or_default())?)
+            }
+            Change::DetachAudio { index } => self.detach_audio(index)?,
+            Change::RemoveAudio { lane } => self.remove_audio(lane)?,
+            Change::Audio { lane, settings } => self.edit_audio(lane, settings)?,
+            Change::SplitAudio { lane, frame } => self.split_audio(lane, frame)?,
             Change::Output {
                 format,
                 size,

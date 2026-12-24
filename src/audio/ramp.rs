@@ -20,6 +20,7 @@ pub(crate) struct Shot {
     pub part: Segment,
     pub start: usize,
     pub end: usize,
+    pub offset: f64,
     pub fade_in: usize,
     pub fade_out: usize,
 }
@@ -127,7 +128,7 @@ impl Voice {
     fn open(shot: Shot, from: usize) -> Result<Self> {
         let c = &shot.part;
         let skip = from.saturating_sub(shot.start) as f64 / SR;
-        let offset = c.elapsed(c.start as f64) + skip * c.fps;
+        let offset = c.elapsed(c.start as f64) + (skip + shot.offset) * c.fps;
         let source = c.source_at(offset);
         let child = Process(
             media::tool("ffmpeg")
@@ -216,8 +217,14 @@ impl Voice {
     }
 }
 
-fn stream(shots: Vec<Shot>, from: usize, mut writer: impl Write) -> Result<()> {
-    let end = shots.last().context("Missing speed curve")?.end;
+fn stream(mut shots: Vec<Shot>, from: usize, until: usize, mut writer: impl Write) -> Result<()> {
+    shots.sort_by_key(|s| s.start);
+    let end = shots
+        .iter()
+        .map(|s| s.end)
+        .max()
+        .context("Missing speed curve")?
+        .min(until);
     let mut shots = shots.into_iter().peekable();
     let mut active = Vec::<Voice>::new();
     for pos in (from..end).step_by(HOP) {
@@ -240,7 +247,12 @@ pub(crate) type Worker = JoinHandle<Result<()>>;
 /// One additional pipe for all ramps, regardless of the number of cuts.
 /// The encoder already consumes video on standard input.
 #[cfg(unix)]
-pub(crate) fn connect(cmd: &mut Command, shots: Vec<Shot>, from: usize) -> Result<Worker> {
+pub(crate) fn connect(
+    cmd: &mut Command,
+    shots: Vec<Shot>,
+    from: usize,
+    until: usize,
+) -> Result<Worker> {
     use command_fds::{CommandFdExt, FdMapping};
     let (read, write) = std::io::pipe()?;
     cmd.fd_mappings(vec![FdMapping {
@@ -250,9 +262,9 @@ pub(crate) fn connect(cmd: &mut Command, shots: Vec<Shot>, from: usize) -> Resul
     cmd.args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:3"]);
     Ok(std::thread::Builder::new()
         .name("rosmo-curve-audio".into())
-        .spawn(move || stream(shots, from, write))?)
+        .spawn(move || stream(shots, from, until, write))?)
 }
 #[cfg(not(unix))]
-pub(crate) fn connect(_: &mut Command, _: Vec<Shot>, _: usize) -> Result<Worker> {
+pub(crate) fn connect(_: &mut Command, _: Vec<Shot>, _: usize, _: usize) -> Result<Worker> {
     anyhow::bail!("Speed curve audio requires macOS or Linux. Mute camera audio for this shot.")
 }

@@ -45,6 +45,7 @@ pub struct Studio {
     pub track_tool: crate::track::Tool,
     pub selection: Option<[f32; 4]>,
     pub tab: u8,
+    pub lane: usize,
     pub history: Option<(u64, rosmo::history::Log)>,
     pub(super) live: Option<(usize, [f32; 4])>,
     wheel: Option<(Instant, usize, usize, u64)>,
@@ -135,6 +136,7 @@ impl Studio {
             track_tool: Default::default(),
             selection: None,
             tab: 0,
+            lane: 0,
             history: None,
             live: None,
             wheel: None,
@@ -171,6 +173,7 @@ impl Studio {
             Ok(t) => {
                 if self.doc.revision != t.revision {
                     self.doc = t.into();
+                    self.lane = 0;
                     self.index = 0;
                     self.left = 0;
                     self.zoom = 1;
@@ -484,6 +487,7 @@ impl Studio {
         self.stop();
         self.message.clear();
         self.curve.draft = None;
+        self.lane = self.lane.min(t.more_music.len());
         self.index = index.min(t.clips.len().saturating_sub(1));
         if jump && let Some(s) = t.spans().get(self.index) {
             self.frame = s.start;
@@ -539,6 +543,19 @@ impl Studio {
         };
         let resume = self.playing.is_some()
             && matches!(&op, Change::SpeedRamp { .. } | Change::Speed { .. });
+        let appending = matches!(
+            op,
+            Change::DetachAudio { .. } | Change::AddAudio { .. } | Change::SplitAudio { .. }
+        );
+        let sound = appending
+            || matches!(
+                op,
+                Change::Audio { .. }
+                    | Change::RemoveAudio { .. }
+                    | Change::Volume { .. }
+                    | Change::Music { .. }
+                    | Change::ClearMusic
+            );
         let color_only = matches!(&op, Change::Grade { .. } | Change::CopyColor { .. });
         let label = match &op {
             Change::Grade { .. } => "Grade shot",
@@ -553,6 +570,11 @@ impl Studio {
             Change::Transition { .. } => "Transition",
             Change::Trim { .. } => "Trim",
             Change::Music { .. } | Change::ClearMusic => "Music",
+            Change::DetachAudio { .. } => "Detach audio",
+            Change::Audio { .. } => "Edit audio",
+            Change::SplitAudio { .. } => "Split audio",
+            Change::AddAudio { .. } => "Add audio",
+            Change::RemoveAudio { .. } => "Remove audio",
             Change::Motion { .. } => "Camera motion",
             _ => "Camera keys",
         };
@@ -562,7 +584,28 @@ impl Studio {
         {
             self.message = e.to_string();
         } else {
-            if color_only {
+            if sound {
+                self.message.clear();
+                self.history = None;
+                self.lane = if appending {
+                    self.tab = 1;
+                    t.more_music.len()
+                } else {
+                    self.lane.min(t.more_music.len())
+                };
+                self.doc = t.into();
+                // Keep the video decoder and playback clock alive. Only restart the mix.
+                if self.playing.is_some() && !self.muted {
+                    self.audio.clear();
+                    match self.doc.listen(self.frame) {
+                        Ok(p) => self.audio = p,
+                        Err(e) => self.message = e.to_string(),
+                    }
+                }
+                if self.pending {
+                    self.refresh();
+                }
+            } else if color_only {
                 self.message.clear();
                 self.wheel = None;
                 self.doc = t.into();
@@ -771,14 +814,12 @@ impl Studio {
         }
     }
     pub fn music(&mut self, path: PathBuf) {
-        self.change(Change::Music {
+        self.change(Change::AddAudio {
             path,
-            start: Some(self.frame as f64 / self.doc.fps),
-            offset: None,
-            duration: None,
-            volume: None,
-            fade_in: None,
-            fade_out: None,
+            settings: Some(rosmo::sequence::AudioSettings {
+                start: Some(self.frame as f64 / self.doc.fps),
+                ..Default::default()
+            }),
         });
         self.tab = 1;
     }
