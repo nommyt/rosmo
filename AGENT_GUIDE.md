@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.24
+# Headless editing with rosmo 0.24.1
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 

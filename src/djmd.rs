@@ -135,6 +135,7 @@ pub struct Rig {
     pub(crate) fps: f32,
     pub(crate) lenses: [Lens; 2],
     pub(crate) strip: std::sync::OnceLock<crate::flow::Strip>,
+    pub(crate) luma_plan: std::sync::OnceLock<crate::flow::LumaPlan>,
     gyro: bool,
     poses: Vec<Quat>,
     headings: Vec<f32>,
@@ -153,6 +154,7 @@ impl Rig {
             headings: vec![0.],
             smooth: vec![0.],
             strip: Default::default(),
+            luma_plan: Default::default(),
             lenses: std::array::from_fn(|_| Lens {
                 rotation: Quat::IDENTITY,
                 center: Vec2::ZERO,
@@ -188,6 +190,7 @@ impl Rig {
             fps: 30.,
             lenses,
             strip: Default::default(),
+            luma_plan: Default::default(),
             gyro,
             poses,
             headings: vec![],
@@ -308,7 +311,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
         let support = 4. * fps / 30.;
         let coverage = (i.min(raw.len() - 1 - i) as f32 / support - 1.).clamp(0., 1.);
         if coverage == 0. {
-            return 0.;
+            return (0., 0.);
         }
         // A sharp gyro jump can leave a false stationary peak on
         // either side. Clear the turn bonus across its whole stencil.
@@ -324,15 +327,19 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             let j = f as usize;
             raw[j] - raw[i] + (raw[(j + 1).min(raw.len() - 1)] - raw[j]) * f.fract()
         };
-        // Central residual against a raised cosine with 167 ms radius.
+        // Two symmetric raised cosines share their samples. The
+        // shorter one distinguishes the apex of a tight carve from a
+        // nearby correction. Both reject sudden jumps in the stencil.
         let pair = |n| at(n) + at(-n);
-        let bend =
-            (1.809017 * pair(1.) + 1.309017 * pair(2.) + 0.690983 * pair(3.) + 0.190983 * pair(4.))
-                / 10.;
-        // Ignore sensor noise and reject large, abrupt head movements.
-        let small = (bend / 0.14f32.to_radians()).powi(2);
-        let large = (bend / 1.5f32.to_radians()).powi(2);
-        coverage * stable * small / ((1. + small) * (1. + large))
+        let [a, b, c, d] = [pair(1.), pair(2.), pair(3.), pair(4.)];
+        let wide = (1.809017 * a + 1.309017 * b + 0.690983 * c + 0.190983 * d) / 10.;
+        let short = (1.7071068 * a + b + 0.29289323 * c) / 8.;
+        let score = |bend: f32, noise: f32| {
+            let small = (bend / noise.to_radians()).powi(2);
+            let large = (bend / 1.5f32.to_radians()).powi(2);
+            coverage * stable * small / ((1. + small) * (1. + large))
+        };
+        (score(wide, 0.14), score(short, 0.10))
     };
     let confidence: Vec<_> = (0..raw.len())
         .map(|i| {
@@ -340,14 +347,17 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             let hi = (i + step).min(raw.len() - 1);
             let velocity = (raw[hi] - raw[lo]) * fps / (hi - lo).max(1) as f32;
             let rate = velocity / 90f32.to_radians();
-            // Let a clear direction reversal contribute up to twice
-            // the settled weight before contrast and floor are applied.
-            let turn = curvature(i) / (1. + rate * rate);
-            // Prefer the settled part of a carve over a brief head
-            // turn. Keep a floor on the final weight so a sustained
-            // spin still follows the rider in the absence of a hold.
-            let settled = (0.1 + 0.9 / (1. + rate * rate)) * (1. + turn);
-            0.08 + settled.powi(3)
+            let (wide, short) = curvature(i);
+            let weight = |turn: f32| {
+                let settled = (0.1 + 0.9 / (1. + rate * rate)) * (1. + turn / (1. + rate * rate));
+                0.08 + settled.powi(3)
+            };
+            // Prefer the short estimate only as the camera settles
+            // near a reversal. While panning keep the wider support so
+            // vibration doesn't pull the view off the travel direction.
+            let at_rest = 1. / (1. + (velocity / 4f32.to_radians()).powi(2));
+            let moving = weight(wide);
+            moving + at_rest * (weight(1.25 * short) - moving)
         })
         .collect();
     // A raised cosine has zero slope at both ends of its support.

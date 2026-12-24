@@ -1,4 +1,4 @@
-# rosmo 0.24
+# rosmo 0.24.1
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -145,7 +145,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.24.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.24.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -286,6 +286,12 @@ In a project sequence, choose **Clip → Detach clip audio** to put camera sound
 Open **Audio → Add music** to place a purple layer at the playhead. Drag a block to move it or drag either edge to trim. Short bars along the bottom show the fades. Select a block or use **Layer** to switch between sounds. The timeline shows three at a time. Start and duration step by one output frame. Source in slips the sound under the picture and uses seconds after speed changes. **Split audio at playhead** cuts outside the fades and selects the new right half. Start a sound before the matching shot to hear it coming, or let it run under the following shot.
 
 **Mute layer** affects playback and export. **M** only toggles monitoring. The mix ends with the video. Keep source files available and use Rosmo 0.24 or later when sharing layered timelines.
+
+## Evaluate stabilization and stitching
+
+Use **Smooth** to follow carving turns and **Horizon** to keep more of the original yaw. Smooth looks for steady points around the ends of turns and reduces their influence during quick head movements. The optical flow solver gives the surface at the cut extra weight when different depths meet, and follows local changes in lens brightness where neighboring samples agree. It cannot recover detail hidden from both lenses.
+
+When comparing builds, keep framing, input resolution, grade, stabilization and source frame range fixed. See **Compare stabilization and inspect stitching** in the agent guide for the playback benchmark and overlap measurements. Repeated playback and export reuse calibrated 10-bit sampling positions within a camera rig. The cache holds positions and interpolation weights, never video frames.
 
 ## Scope of this build
 

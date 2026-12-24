@@ -81,6 +81,12 @@ fn grade(rgb:vec3f)->vec3f{
     color=(color*p[17].xyz-0.45)*p[17].w+0.45;
     let l=saturate(dot(color,vec3f(0.2126,0.7152,0.0722)));
     let z=1.-l;
+    // A uniform fast path for footage with basic grades and optional
+    // LUTs. No hue rotation, vibrance, black/white lift or gamma.
+    if p[20].w>0. {
+        let lum=l+l*z*(z*p[18].y+l*p[18].z);
+        return saturate((color-l)*p[18].x+lum);
+    }
     let lum=l+l*z*(z*p[18].y+l*p[18].z)+p[19].x*z*z*z+p[19].y*l*l*l;
     let spread=saturate(max(color.r,max(color.g,color.b))-min(color.r,min(color.g,color.b)));
     let sat=p[18].x*(1.+p[19].w*(1.-spread));

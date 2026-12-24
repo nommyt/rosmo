@@ -35,6 +35,65 @@ fn coordinates(rig: &Rig, i: usize) -> Coordinates {
 fn row<const DEEP: bool>(frame: &Frame, points: &Coordinates) -> Row {
     std::array::from_fn(|j| std::array::from_fn(|x| frame.luma::<DEEP>(points[j][x], j)))
 }
+// The coarse P010 solve uses the same 133,120 bilinear samples on
+// every frame. Cache positions only, never frame data or buffer pointers.
+#[derive(Debug, Clone, Copy)]
+struct Tap {
+    byte: u32,
+    x: f32,
+    y: f32,
+}
+#[derive(Debug)]
+pub(crate) struct LumaPlan {
+    side: usize,
+    paired: bool,
+    rows: Vec<[[Tap; W]; 2]>,
+}
+impl LumaPlan {
+    fn new(frame: &Frame, points: &Strip) -> Self {
+        let side = frame.side;
+        let paired = !frame.right.is_empty();
+        let pitch = if paired { side } else { 2 * side };
+        let n = side as f32;
+        let rows = points
+            .par_iter()
+            .with_min_len(32)
+            .map(|coords| {
+                std::array::from_fn(|lens| {
+                    let origin = if paired { 0 } else { lens * side };
+                    coords[lens].map(|uv| {
+                        let pt = (uv * n - 0.5).clamp(Vec2::ZERO, Vec2::splat(n - 1.001));
+                        let byte = (2 * (origin + pt.x as usize + pt.y as usize * pitch)) as u32;
+                        Tap {
+                            byte,
+                            x: pt.x.fract(),
+                            y: pt.y.fract(),
+                        }
+                    })
+                })
+            })
+            .collect();
+        Self { side, paired, rows }
+    }
+    fn row(&self, frame: &Frame, i: usize) -> Row {
+        let pitch = self.side * if self.paired { 2 } else { 4 };
+        std::array::from_fn(|lens| {
+            let bytes = if self.paired && lens == 1 {
+                &frame.right
+            } else {
+                &frame.data
+            };
+            self.rows[i][lens].map(|Tap { byte, x, y }| {
+                let pair = |k: usize| {
+                    let p = u32::from_le_bytes(bytes[k..k + 4].try_into().unwrap());
+                    ((p >> 6) & 1023) as f32 * (1. - x) + (p >> 22) as f32 * x
+                };
+                let k = byte as usize;
+                (pair(k) * (1. - y) + pair(k + pitch) * y - 64.) / 876.
+            })
+        })
+    }
+}
 type Costs = [f32; D];
 // Each row contributes to five overlapping supports. Evaluate its patch
 // errors once, then gather the five partial sums around the seam.
@@ -367,7 +426,12 @@ fn polish(aligned: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
                     let v = (up[0][x] - down[0][x] + up[1][x] - down[1][x]) * 0.5;
                     // At depth boundaries give the actual cut more weight
                     // than samples from either side of it.
-                    let w = (if x == 2 { 3.0 } else { 0.25 }) / (1. + (e / 0.06).powi(2));
+                    // Detail a few rows away can belong to a different
+                    // surface (e.g. a branch across a skier). Taper the
+                    // outer rows while keeping the total support weight.
+                    let vertical = [0.35, 0.75, 1.5, 1.8, 1.5, 0.75, 0.35][j];
+                    let w =
+                        vertical * (if x == 2 { 3.25 } else { 0.125 }) / (1. + (e / 0.06).powi(2));
                     xx += w * u * u;
                     yy += w * v * v;
                     xy += w * u * v;
@@ -437,7 +501,11 @@ fn balance(aligned: &[Patch]) -> Balance {
             wide /= (2 * WIDTH * WIDTH) as f32;
             near /= 18.;
             let delta = near - wide;
-            (wide, wide + delta / (1. + (delta / 0.008).powi(2)))
+            // Reduce the lag across a consistent change in exposure.
+            // Obscured detail has weak support in the neighboring rows.
+            let agreement = (local[(i + N - 1) % N] - local[(i + 1) % N]).abs();
+            let scale = 0.008 + 0.008 / (1. + (agreement / 0.012).powi(2));
+            (wide, wide + delta / (1. + (delta / scale).powi(2)))
         })
         .unzip();
     Balance { broad, blend }
@@ -483,10 +551,19 @@ impl Flow {
                 .map(|i| coordinates(rig, i))
                 .collect()
         });
+        // A proxy can share the rig with the master. Never use a plan
+        // made for a different row stride or packed/paired lens layout.
+        let plan = (frame.p010 && frame.side <= 32768)
+            .then(|| rig.luma_plan.get_or_init(|| LumaPlan::new(frame, points)))
+            .filter(|p| p.side == frame.side && p.paired != frame.right.is_empty());
         let (strip, rows): (Vec<_>, Vec<_>) = points
             .par_iter()
-            .map(|coords| {
-                let line = if frame.deep {
+            .with_min_len(32)
+            .enumerate()
+            .map(|(i, coords)| {
+                let line = if let Some(p) = plan {
+                    p.row(frame, i)
+                } else if frame.deep {
                     row::<true>(frame, coords)
                 } else {
                     row::<false>(frame, coords)
@@ -813,4 +890,60 @@ fn brightness_uses_subrows_and_limits_isolated_occlusions() {
     let field = balance(&patch).blend;
     assert!(field[0] > 0.005 && field[0] < 0.006);
     assert_eq!(field[1], field[N - 1]);
+}
+
+#[test]
+fn planned_p010_matches_scalar_at_edges_and_inside_each_lens() {
+    let n = 30;
+    let points: Strip = (0..8)
+        .map(|i| {
+            std::array::from_fn(|lens| {
+                std::array::from_fn(|x| {
+                    Vec2::new(x as f32 / 57. - 0.05, (i as f32 + lens as f32) / 6. - 0.1)
+                })
+            })
+        })
+        .collect();
+    for paired in [false, true] {
+        let bytes = |count: usize, seed: usize| {
+            (0..count)
+                .map(|x| ((x * 117 + x * x + seed) % 251) as u8)
+                .collect()
+        };
+        let mut frame = Frame {
+            id: 0,
+            side: n,
+            deep: false,
+            p010: true,
+            data: bytes(n * n * if paired { 3 } else { 6 }, 0),
+            right: bytes(if paired { 3 * n * n } else { 0 }, 37),
+        };
+        let plan = LumaPlan::new(&frame, &points);
+        for _ in 0..2 {
+            for (i, line) in points.iter().enumerate() {
+                assert_eq!(plan.row(&frame, i), row::<false>(&frame, line));
+            }
+            frame.data.reverse();
+            frame.right.reverse();
+        }
+    }
+}
+
+#[test]
+fn joint_step_prefers_the_surface_at_the_seam() {
+    let patch: Vec<Patch> = (0..RING)
+        .map(|i| {
+            // A thin foreground object with a residual disparity opposite
+            // to the background. Only the center three rows see the object.
+            let delta = if i == RING - 1 || i <= 1 { 0.25 } else { -0.25 };
+            std::array::from_fn(|j| {
+                std::array::from_fn(|k| {
+                    0.5 + 0.08 * (k as f32 - 2. + if j == 0 { delta } else { -delta })
+                })
+            })
+        })
+        .collect();
+    let mut offsets = vec![0.; N];
+    polish(&patch, &mut offsets, &mut vec![0.; N], &vec![0.; N]);
+    assert!(offsets[0] > 0. && offsets[1] < 0. && offsets[N - 1] < 0.);
 }

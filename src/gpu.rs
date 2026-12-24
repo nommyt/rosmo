@@ -430,7 +430,7 @@ impl Engine {
             e.tone[3] * 0.01,
         ];
         let (s, c) = e.tone[4].to_radians().sin_cos();
-        p[20] = [s, c, lens.action, 0.];
+        p[20] = [s, c, lens.action, (e.tone == [0.; 5]) as u8 as f32];
         if let Some(l) = lut {
             p[21] = l.min.extend(l.size as f32).to_array();
             p[22] = l.scale.extend(0.).to_array();
