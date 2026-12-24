@@ -744,7 +744,7 @@ impl Timeline {
         self.output.apply(&mut view);
         let track = tool.run(&clip, &view, part.start..part.end, seed, selection, keep)?;
         ensure!(track.valid(part.frames), "Invalid tracking result");
-        Arc::make_mut(&mut part.edit).tracking = Some(track);
+        tool.install(Arc::make_mut(&mut part.edit), track)?;
         Ok(())
     }
     fn camera_clip(&mut self, index: usize, frame: usize) -> Result<&mut Segment> {
@@ -757,8 +757,8 @@ impl Timeline {
             "Camera key outside segment trim"
         );
         ensure!(
-            c.edit.tracking.is_none(),
-            "Edit or convert the subject track in the clip editor first"
+            !c.edit.tracking_at(frame),
+            "Choose a manual gap or convert the subject tracks to keys first"
         );
         ensure!(
             self.output.format != 3,
@@ -880,6 +880,9 @@ impl Timeline {
             Change::Follow { index, settings } => {
                 clip(index)?;
                 let c = &mut self.clips[index];
+                if let Some(f) = settings.split {
+                    ensure!(f > c.start && f < c.end, "Split inside shot trim");
+                }
                 if let Some([a, b]) = settings.bridge {
                     ensure!(a >= c.start && b < c.end, "Bridge outside shot trim");
                 }
@@ -968,8 +971,10 @@ impl Timeline {
             Change::MoveKeyframe { index, frame, to } => {
                 let c = self.camera_clip(index, frame)?;
                 ensure!(
-                    (c.start..c.end).contains(&to),
-                    "Destination outside segment trim"
+                    c.edit
+                        .vacant(frame, c.start..c.end)
+                        .is_some_and(|r| r.contains(&to)),
+                    "Move the key within the same manual interval"
                 );
                 let e = Arc::make_mut(&mut c.edit);
                 let k = e

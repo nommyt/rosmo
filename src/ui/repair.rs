@@ -29,6 +29,22 @@ fn seek(s: &mut State, shot: Option<usize>, f: usize) {
         s.seek(f)
     }
 }
+fn follow_edit(s: &mut State, shot: Option<usize>, settings: rosmo::project::Follow) {
+    if let Some(index) = shot {
+        s.studio
+            .change(rosmo::sequence::Change::Follow { index, settings });
+    } else {
+        let mut e = s.edit.clone();
+        if let Err(err) = settings.apply(&mut e, s.frames()) {
+            s.status = err.to_string();
+            return;
+        }
+        s.change(|edit| *edit = e);
+        s.status.clear();
+    }
+    s.track_mark = None;
+}
+
 pub(super) fn panel(s: &State, shot: Option<usize>, track: &Track) -> El {
     let (start, end, frame, fps) = if let Some(i) = shot {
         let st = &s.studio;
@@ -53,6 +69,73 @@ pub(super) fn panel(s: &State, shot: Option<usize>, track: &Track) -> El {
             .child(label(s.studio.track_tool.name(), 13., 600., MINT))
             .child(label("Drag a box over the subject", 12., 450., LIGHT));
     }
+    let edit = shot.map_or(&s.edit, |i| s.studio.doc.clips[i].edit.as_ref());
+    let number = edit.nearest(frame).unwrap();
+    let anchor = track.start;
+    let mut nav = row()
+        .center_y()
+        .gap(5.)
+        .child(label(
+            format!("Subject {} / {}", number + 1, edit.subject_count()),
+            12.,
+            600.,
+            LIGHT,
+        ))
+        .child(spacer());
+    let jump = move |s: &mut State, target: usize| {
+        if let Some(i) = shot {
+            s.studio.index = i;
+            s.studio.seek(target);
+        } else {
+            s.seek(target)
+        }
+    };
+    for (n, key, title) in [
+        (number.checked_sub(1), "prev-subject", "Prev"),
+        (Some(number + 1), "next-subject", "Next"),
+    ] {
+        let Some(path) = n.and_then(|i| edit.subject(i)) else {
+            continue;
+        };
+        let target = if let Some(i) = shot {
+            let st = &s.studio;
+            let part = &st.doc.clips[i];
+            let Some(r) = part.output_range(path.start..path.end, st.doc.fps) else {
+                continue;
+            };
+            let skip = i.checked_sub(1).map_or(0, |j| st.doc.clips[j].join.frames);
+            let from = r.start.max(skip);
+            let to = r.end.min(part.len_at(st.doc.fps) - part.join.frames);
+            if from >= to {
+                continue;
+            }
+            st.doc.spans()[i].start + from
+        } else {
+            path.start
+        };
+        nav = nav.child(btn(key, title, move |s| jump(s, target)));
+    }
+    pane = pane.child(nav);
+    if number > 0 && track.start > start && edit.subject(number - 1).unwrap().end == anchor {
+        pane = pane
+            .child(label("Transition from previous subject", 12., 500., DIM))
+            .child(segment(
+                "handoff",
+                ["Smooth", "Linear", "Cut", "Manual"],
+                track.handoff as u8,
+                move |s, v| {
+                    follow_edit(
+                        s,
+                        shot,
+                        rosmo::project::Follow {
+                            at: Some(anchor),
+                            handoff: Some(rosmo::track::Handoff::ALL[v as usize]),
+                            ..Default::default()
+                        },
+                    );
+                },
+            ));
+    }
     let x = |f: usize| TRACK * (f.clamp(start, end) - start) as f32 / (end - start) as f32;
     let mark = s
         .track_mark
@@ -70,6 +153,18 @@ pub(super) fn panel(s: &State, shot: Option<usize>, track: &Track) -> El {
         .radius(4.)
         .fill(c(BG))
         .cursor(Cursor::Pointer);
+    for t in edit.subjects().filter(|t| t.start != anchor) {
+        let l = x(t.start);
+        let r = x(t.end);
+        if r > l {
+            bar = bar.child(
+                el().size(r - l, 10.)
+                    .absolute(l, 5.)
+                    .radius(3.)
+                    .fill(c(0x284364)),
+            );
+        }
+    }
     let l = x(track.start);
     let r = x(track.end);
     if r > l {
@@ -181,6 +276,41 @@ pub(super) fn panel(s: &State, shot: Option<usize>, track: &Track) -> El {
             DIM,
         ));
     }
+    let mut ops = row().gap(6.);
+    if frame > track.start.max(start) && frame < track.end {
+        ops = ops.child(btn("split-subject", "Split here", move |s| {
+            follow_edit(
+                s,
+                shot,
+                rosmo::project::Follow {
+                    at: Some(anchor),
+                    split: Some(frame),
+                    ..Default::default()
+                },
+            )
+        }));
+    } else if let Some(free) = edit.vacant(frame, start..end)
+        && free.len() >= 2
+    {
+        let tool = Tool::Add(free.start, free.end);
+        ops = ops.child(btn("add-subject", "Add subject", move |s| {
+            arm(s, shot, tool)
+        }));
+    }
+    if shot.is_some() {
+        ops = ops.child(btn("remove-subject", "Remove", move |s| {
+            follow_edit(
+                s,
+                shot,
+                rosmo::project::Follow {
+                    at: Some(anchor),
+                    remove: Some(true),
+                    ..Default::default()
+                },
+            )
+        }));
+    }
+    pane = pane.child(ops);
     if track.estimated(frame) || !track.contains(frame) {
         pane = pane.child(
             btn("join-track", "Reacquire subject", move |s| {

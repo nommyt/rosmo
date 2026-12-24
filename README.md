@@ -1,4 +1,4 @@
-# rosmo 0.20.1
+# rosmo 0.21
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -60,14 +60,24 @@ Open **Sequence → Camera**. The inspector follows the shot under the playhead.
 - Open **Camera moves** to push in, pull out, pan, tilt, roll, orbit or flip over the sky. Tilt up rises from the ground to level. Sky flips look up, spin and finish facing back. CW and CCW choose direction. Orbit and sky flip use several linear keys to preserve a continuous turn through 360°. Leave easing on Linear for these moves to avoid a pause at each key. Adjust the diamonds to retime the effect.
 - In **Clip editor → Frame → Camera moves**, the same presets cover the current trim. Begin with a clean camera path and a reframed output. Use a 360 source for full rotations. A flat video can show black outside its recorded view.
 - To start tracking from the sequence, pause on a clear frame outside a transition. In **Camera** choose **Track subject** and draw a box in the monitor. Analysis runs in both directions across the shot trim. Use **AI on** if you have installed an extension. **Replace track** starts over from a new box. Undo restores the previous track. Other timeline edits during analysis discard the pending result.
-- For a tracked shot, choose **Both**, **Pan only** or **Tilt only**. Pan only holds the manual tilt, useful when someone moves over bumps. Tilt only leaves the manual heading intact. Drag the ends of the blue Subject track lane or trim the follow range at the playhead and adjust smoothing and the time spent easing into and out of the range. **Next estimate** jumps to a span where the tracker filled in motion. Show the box for a visual check. The source clip retains its original track.
-- For a tracked shot choose **Convert track to keys** to sample the path every five source frames. This removes tracking from the sequence snapshot. Undo restores the track. Use a flat output aspect ratio to edit camera keys.
+- For a tracked shot, choose **Both**, **Pan only** or **Tilt only**. Pan only holds the manual tilt, useful when someone moves over bumps. Tilt only leaves the manual heading intact. Drag the ends of the blue Subject track lane or trim the follow range at the playhead and adjust smoothing and the time spent easing into and out of the range. **Next** beside an estimate jumps to a span where the tracker filled in motion. Show the box for a visual check. The source clip retains its original track.
+- For a tracked shot choose **Convert all tracks to keys** to sample the path every five source frames. This removes tracking from the sequence snapshot. Undo restores the track. Use a flat output aspect ratio to edit camera keys.
 
 Straight splits of the same recording at the same speed share the running decoder and optical flow history. The renderer applies each shot's own camera and color settings. Camera audio runs continuously across compatible cuts at equal volume.
 
 ## Preview and export transitions
 
 During a dip to white or black, Rosmo renders only the visible shot. It keeps decoding and aligning the hidden shot so the seam stays steady as it fades in. For dissolves and spatial transitions, GPU export uses an extra reusable buffer during the overlap to process the incoming shot while the outgoing image finishes. Straight cuts keep the normal two-slot export pipeline.
+
+## Switch subjects in one shot
+
+1. Track the first subject. In **Frame** or **Sequence → Camera**, pause where the second subject should take over. Click **Split here** in Subject tracking. The recording stays in one piece.
+2. The playhead now belongs to the second section. Choose **Replace track** and draw a box around the new subject. Each section has its own smoothing, follow axes, offset and ease duration. Use **Prev** and **Next** beside the subject number to jump between them.
+3. If the sections touch, choose the transition on the incoming subject. **Smooth** eases the pan at both ends, **Linear** blends at a constant rate, **Cut** switches immediately and **Manual** returns through the keyed camera. Direct pans follow the shorter longitude arc. Their duration on each side is limited by the shorter easing setting and a third of the shorter section. Zero ease gives a cut.
+4. For a gap, drag either end of a blue section inwards. Add manual keys in the gap or choose **Add subject** there to analyze the available interval. **Reacquire subject** instead extends the nearer existing path. The lane follows the playback speed, while the source positions stay fixed.
+5. **Remove** affects the selected section. Undo restores it. A split partitions the available samples, so undo the split to recover the original full handles. If a target becomes obscured, analysis can finish short of the requested boundary. Inspect both ends before export.
+
+Only one subject drives the camera at a time. Keep projects with multiple paths in Rosmo 0.21 or newer. Earlier versions can lose extra sections when saving.
 
 ## Repair a subject track
 
@@ -78,7 +88,7 @@ Open **Frame** on a clip or **Camera** on a timeline shot. Drag the strip to ins
 - **Reacquire subject** searches an estimated gap or extends the track toward the clip edge. Check identity before accepting a match, especially around trees and passing riders.
 - If the subject disappears behind someone, select a clear frame and click **Mark before occlusion**. Seek to a clear match after the obstruction and choose **Bridge to here**. This replaces all intervening positions with estimates along the shorter arc between those two directions. Correct either endpoint first if necessary.
 
-While drawing a new box, use **Look wider**, right-drag around the sphere and scroll to zoom. Drag with the left button to select. The search view leaves the camera keys and effects intact. Undo restores the previous track. Smoothing can affect framing just outside a repaired section. Each shot has one subject path.
+While drawing a new box, use **Look wider**, right-drag around the sphere and scroll to zoom. Drag with the left button to select. The search view leaves the camera keys and effects intact. Undo restores the previous track. Smoothing can affect framing just outside a repaired section.
 
 ## Camera effects
 
@@ -121,7 +131,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.20.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.21.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -191,7 +201,7 @@ Draft, Balanced and Master control encoder speed and compression. For landscape 
    - Use **Camera smoothing** to trade quicker response for steadier motion. Drag the picture to adjust composition. **Hide box** hides the preview overlay. The box never appears in the export.
    - Amber segments in the blue lane indicate estimated positions. The box disappears there. Seek to a clear frame within a gap or beyond the track and choose **Reacquire subject** to draw a new box and join the sections. Check both sides of each obstruction for identity changes. A new **Track subject** analysis can replace the current track. Undo restores it.
    - **Frame → Load track** imports a .rosmotrack for the same source filename and frame count. It keeps the current grade, manual keys, trim and format. The track is adapted to the current stabilization setting. Check the correct recording is open before importing.
-   - **Remove** reveals the underlying camera animation. **To keys** or K inside the track converts the follow into editable camera keys, replacing keys within that interval. To follow a subject across separate shots, convert the first section to keys before tracking the next one.
+   - **Remove** reveals the underlying camera animation. **To keys** or K inside the track converts the follow into editable camera keys, replacing keys within that interval. With several sections this converts all paths together.
 5. Choose **Color**. Apply the DJI conversion only to matching D-Log M footage, or load a 3D .cube LUT. Adjust LUT strength, exposure, contrast, saturation, temperature, tint, shadows, highlights, blacks, whites, gamma, vibrance and hue. Scroll down for the lower controls. These apply to the whole clip. Double-click a slider to reset it. Compare toggles an ungraded preview. The histogram samples the preview. Export always uses the edited grade. Choose **Presets → Save as…** to write a fresh .rosmolook file with the 12 adjustments, LUT strength and optional embedded cube. **Load** applies it to the current clip and caches the cube locally. Undo restores the previous grade. Only share presets containing LUTs you may redistribute.
 6. Open **Audio**. Load a song or a video with an audio stream at the playhead. Drag the purple block to move it. Adjust music start, source trim, duration, fades and volume. Turn off the camera track to replace it, or mix the two with independent levels. Press **M** to hear the monitor mix. Music timing stays relative to the original clip when the in point changes. Keep the music file available for preview and export.
 7. Click the camera icon for a 16-bit PNG, or open **Export** and choose the resolution, codec and audio. The video encoder reads the original file. H.264 produces 8-bit 4:2:0 and HEVC produces 10-bit 4:2:0. The mix is embedded as stereo AAC when an active track overlaps the export. Software encoding is the default. Select VideoToolbox on macOS or NVENC on supported NVIDIA Linux systems for hardware encoding. If your FFmpeg or GPU lacks that codec, select Software. Choose 360° in Frame for a 2:1 equirectangular MP4 with spherical video metadata. Larger output sizes can upscale the source. Existing files are never replaced. Keep the window open until rendering completes.

@@ -25,6 +25,8 @@ pub struct Edit {
     pub blur: u8,
     #[serde(default)]
     pub tracking: Option<crate::track::Track>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_tracks: Vec<crate::track::Track>,
     #[serde(default)]
     pub hardware: bool,
     #[serde(default = "balanced")]
@@ -93,6 +95,7 @@ impl Edit {
             blur: 0,
             color: crate::color::Color::neutral(1),
             tracking: None,
+            more_tracks: vec![],
             hardware: false,
             quality: 1,
             tone: [0.; 5],
@@ -129,10 +132,7 @@ impl Edit {
             self.keys.windows(2).all(|k| k[0].0 < k[1].0) && self.keys.iter().all(|k| k.0 < frames),
             "Invalid keyframe order"
         );
-        ensure!(
-            self.tracking.as_ref().is_none_or(|t| t.valid(frames)),
-            "Invalid subject track"
-        );
+        self.check_subjects(frames)?;
         self.check_effects(frames)?;
         self.color.validate()?;
         ensure!(
@@ -169,20 +169,32 @@ impl Edit {
         Ok(())
     }
     pub fn bake_track(&mut self) {
-        if let Some(t) = &self.tracking {
+        let snapshot = self.clone();
+        let mut previous = None;
+        for t in snapshot.subjects() {
+            // Anchor the manual path on both sides of every gap. Otherwise
+            // baking would interpolate directly between unrelated subjects.
+            if let Some(from) = previous
+                && from < t.start
+            {
+                for f in [from, t.start - 1] {
+                    self.set_camera(f, snapshot.at(f), true);
+                }
+            }
+            previous = Some(t.end);
             let (first, last) = (t.start, t.end - 1);
             let keys: Vec<_> = (first..=last)
                 .filter(|&f| (f - first).is_multiple_of(5) || f == last)
-                .map(|f| (f, self.at(f)))
+                .map(|f| (f, snapshot.at(f)))
                 .collect();
             let a = self.keys.partition_point(|k| k.0 < first);
             let b = self.keys.partition_point(|k| k.0 <= last);
             self.keys.splice(a..b, keys);
-            self.tracking = None;
         }
+        self.clear_subjects();
     }
     pub fn tracking_at(&self, f: usize) -> bool {
-        self.tracking.as_ref().is_some_and(|t| t.contains(f))
+        self.subject_at(f).is_some()
     }
     pub fn retime(&mut self, index: usize, frame: usize, frames: usize) -> usize {
         let min = if index == 0 {
@@ -196,10 +208,8 @@ impl Edit {
     }
     pub fn at(&self, f: usize) -> [f32; 4] {
         let mut cam = self.manual(f);
-        if let Some(track) = &self.tracking
-            && track.contains(f)
-        {
-            track.apply(f, (self.start, self.end), &mut cam);
+        if self.tracking_at(f) {
+            self.follow_subject(f, &mut cam);
             // In an equirectangular export turn the view in longitude only.
             // Tilting toward the subject would rotate the entire horizon.
             if self.format == 3 {
@@ -315,7 +325,7 @@ impl Edit {
         if self.tracking_at(f) && !force_key {
             let manual = self.manual(f);
             let shown = self.at(f);
-            let t = self.tracking.as_mut().unwrap();
+            let t = self.subject_mut(self.nearest(f).unwrap()).unwrap();
             if t.mode != crate::track::FollowMode::Tilt {
                 t.offset[0] = wrap(t.offset[0] + wrap(v[0] - shown[0]));
                 v[0] = manual[0];

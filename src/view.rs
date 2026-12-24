@@ -153,7 +153,7 @@ impl View {
 pub fn correction(e: &Edit, frames: usize, f: usize, radius: usize, cam: [f32; 4]) -> Result<Edit> {
     e.validate(frames)?;
     ensure!(
-        e.tracking.is_none() && e.format != 3 && radius > 0 && (e.start..e.end).contains(&f),
+        !e.tracking_at(f) && e.format != 3 && radius > 0 && (e.start..e.end).contains(&f),
         "Choose a frame in a reframed trim without subject tracking"
     );
     let mut out = e.clone();
@@ -166,7 +166,8 @@ pub fn correction(e: &Edit, frames: usize, f: usize, radius: usize, cam: [f32; 4
         .saturating_add(radius)
         .min(e.end - 1)
         .max((f + 1).min(frames - 1));
-    for edge in [a, b] {
+    let open = e.vacant(f, 0..frames).unwrap();
+    for edge in [a.max(open.start), b.min(open.end - 1)] {
         if edge == f
             || e.keys
                 .iter()

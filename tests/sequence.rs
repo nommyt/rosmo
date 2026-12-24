@@ -991,3 +991,46 @@ fn timed_effect_is_source_locked_across_retiming_tracking_and_splits() {
     assert_eq!(*t.clips[0].edit, original);
     assert_eq!(t.clips[1].edit.effects, [fx]);
 }
+
+#[test]
+fn manual_gap_keys_stay_between_subjects_at_nonuniform_speed() {
+    use rosmo::track::Track;
+    let mut c = segment(30., 120);
+    let e = std::sync::Arc::make_mut(&mut c.edit);
+    e.tracking = Some(Track::world(0, vec![[27., 0., 1., 1.]; 30], 30.));
+    e.more_tracks
+        .push(Track::world(55, vec![[-60., 0., 1., 1.]; 65], 30.));
+    let original = c.edit.clone();
+    let mut t = Timeline::default();
+    t.insert(0, c).unwrap();
+    let op = |value| serde_json::from_value::<Change>(value).unwrap();
+    t.change(op(
+        json!({"op":"speed_ramp","index":0,"points":[[0,0.5],[55,2.0],[120,1.0]]}),
+    ))
+    .unwrap();
+    t.change(op(
+        json!({"op":"keyframe","index":0,"frame":40,"camera":[13,10,0,90]}),
+    ))
+    .unwrap();
+    assert!(
+        t.change(op(
+            json!({"op":"move_keyframe","index":0,"frame":40,"to":55})
+        ))
+        .is_err()
+    );
+    t.change(op(
+        json!({"op":"follow","index":0,"settings":{"at":60,"mode":"tilt"}}),
+    ))
+    .unwrap();
+    let c = &t.clips[0];
+    assert_eq!(c.edit.at(40)[0], 13.);
+    assert!(original.keys.is_empty());
+    assert_eq!(original.at(90)[0], -60.);
+    assert_eq!(c.edit.at(90)[0], 13.);
+    for tr in c.edit.subjects() {
+        let shown = c.output_range(tr.start..tr.end, t.fps).unwrap();
+        for i in 0..t.total() {
+            assert_eq!(shown.contains(&i), tr.contains(c.source_frame(i, t.fps)));
+        }
+    }
+}

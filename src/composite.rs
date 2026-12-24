@@ -192,8 +192,7 @@ impl Mixer {
     }
     pub fn tracking_box(&self, index: usize, f: usize) -> Option<[f32; 4]> {
         let edit = &self.readers.iter().find(|r| r.index == index)?.edit;
-        edit.tracking
-            .as_ref()?
+        edit.subject_at(f)?
             .overlay_at(edit, f, self.shown_camera(index, f)?)
     }
     pub fn preview(

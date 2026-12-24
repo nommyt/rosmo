@@ -706,7 +706,7 @@ fn segment<const N: usize>(
     id: &'static str,
     options: [&str; N],
     active: u8,
-    change: fn(&mut State, u8),
+    change: impl Fn(&mut State, u8) + Copy + 'static,
 ) -> El {
     let mut r = row()
         .size(TRACK, 34.)
@@ -750,8 +750,8 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
         29..=31 => s.edit.color.bands[s.band][i - 29],
         32 => s.edit.curvature * 100.,
         34 => s.edit.bank,
-        33 => s.edit.tracking.as_ref().map_or(0.32, |t| t.ease_seconds),
-        24 => s.edit.tracking.as_ref().map_or(65., |t| t.smooth),
+        33 => s.edit.nearby(s.frame).map_or(0.32, |t| t.ease_seconds),
+        24 => s.edit.nearby(s.frame).map_or(65., |t| t.smooth),
         _ => unreachable!(),
     };
     // Keep the unwrapped endpoint of a full roll adjustable.
@@ -815,7 +815,7 @@ fn slider(s: &State, name: &'static str, i: usize, lo: f32, hi: f32) -> El {
             32 => s.edit.curvature = v / 100.,
             34 => s.edit.bank = v,
             24 | 33 => {
-                if let Some(t) = &mut s.edit.tracking {
+                if let Some(t) = s.edit.nearest(s.frame).and_then(|n| s.edit.subject_mut(n)) {
                     if i == 24 {
                         t.smooth = v;
                     } else {
@@ -1055,7 +1055,7 @@ fn moves(index: Option<usize>) -> El {
     }
     panel
 }
-fn follow_axes(mode: rosmo::track::FollowMode, index: Option<usize>) -> El {
+fn follow_axes(at: usize, mode: rosmo::track::FollowMode, index: Option<usize>) -> El {
     let mut r = row().gap(6.);
     for (name, axis) in ["Both", "Pan only", "Tilt only"]
         .into_iter()
@@ -1073,13 +1073,16 @@ fn follow_axes(mode: rosmo::track::FollowMode, index: Option<usize>) -> El {
                         s.studio.change(rosmo::sequence::Change::Follow {
                             index,
                             settings: rosmo::project::Follow {
+                                at: Some(at),
                                 mode: Some(axis),
                                 ..Default::default()
                             },
                         });
                     } else {
                         s.change(|e| {
-                            if let Some(t) = &mut e.tracking {
+                            if let Some(i) = e.nearest(at)
+                                && let Some(t) = e.subject_mut(i)
+                            {
                                 t.mode = axis;
                             }
                         });
@@ -1198,10 +1201,10 @@ fn reframe(s: &State) -> El {
                 |s, i| {
                     let Some(c) = s.clip.clone() else { return };
                     s.change(|e| {
-                        if e.level != i
-                            && let Some(t) = &mut e.tracking
-                        {
-                            t.rebase(&c.rig, e.level, i)
+                        if e.level != i {
+                            for t in e.tracking.iter_mut().chain(&mut e.more_tracks) {
+                                t.rebase(&c.rig, e.level, i)
+                            }
                         }
                         e.level = i;
                     })
@@ -1304,7 +1307,11 @@ fn reframe(s: &State) -> El {
             .child(label("Drag a box around the subject.", 12., 500., BLUE))
             .child(label(
                 match s.track_tool {
+                    crate::track::Tool::Replace if !s.edit.more_tracks.is_empty() => {
+                        "Replace this subject section"
+                    }
                     crate::track::Tool::Replace => "Track both ways to the trim",
+                    crate::track::Tool::Add(..) => "Track inside the open section",
                     crate::track::Tool::Recover => "Follow through the missing section",
                     crate::track::Tool::Pin(_) => "Blend this correction into nearby frames",
                     crate::track::Tool::Retrack(_) => "Track only inside the chosen radius",
@@ -1315,7 +1322,8 @@ fn reframe(s: &State) -> El {
             ))
             .child(repair::search_buttons(s))
             .child(btn("disarm", "Cancel selection", State::arm))
-    } else if let Some(t) = &s.edit.tracking {
+    } else if let Some(t) = s.edit.nearby(f) {
+        let selected = s.edit.nearest(f).unwrap();
         let fps = s.fps() as f64;
         if t.estimated(f) {
             p = p.child(label("Estimated path · check subject", 12., 550., 0xffbf75))
@@ -1356,17 +1364,19 @@ fn reframe(s: &State) -> El {
                         "reset-track",
                         "Restore full tracking range",
                         &RESET,
-                        |s| {
+                        move |s| {
                             s.change(|e| {
-                                if let Some(t) = &mut e.tracking {
-                                    t.start = t.first;
-                                    t.end = t.limit()
+                                if let Some(r) = e.handles(selected)
+                                    && let Some(t) = e.subject_mut(selected)
+                                {
+                                    t.start = r.start;
+                                    t.end = r.end;
                                 }
                             })
                         },
                     )),
             )
-            .child(follow_axes(t.mode, None))
+            .child(follow_axes(t.start, t.mode, None))
             .child(slider(s, "Camera smoothing", 24, 0., 100.))
             .child(slider(s, "Ease into and out of track", 33, 0., 5.))
             .child(
@@ -1377,12 +1387,20 @@ fn reframe(s: &State) -> El {
                         if s.show_box { "Hide box" } else { "Show box" },
                         |s| s.show_box = !s.show_box,
                     ))
-                    .child(btn("bake", "To keys", |s| {
-                        s.change(Edit::bake_track);
-                        s.status = "Converted subject track to camera keys".into()
-                    }))
-                    .child(btn("clear-track", "Remove", |s| {
-                        s.change(|e| e.tracking = None);
+                    .child(btn(
+                        "bake",
+                        if selected != 0 || !s.edit.more_tracks.is_empty() {
+                            "All to keys"
+                        } else {
+                            "To keys"
+                        },
+                        |s| {
+                            s.change(Edit::bake_track);
+                            s.status = "Converted subject track to camera keys".into()
+                        },
+                    ))
+                    .child(btn("clear-track", "Remove", move |s| {
+                        s.change(|e| e.remove_subject(selected));
                         s.status.clear()
                     })),
             );
@@ -1397,7 +1415,7 @@ fn reframe(s: &State) -> El {
                 s.change(|e| {
                     let mut cam = Edit::new(1).camera;
                     if e.tracking_at(f) {
-                        e.tracking.as_mut().unwrap().offset = [0.; 2];
+                        e.subject_mut(e.nearest(f).unwrap()).unwrap().offset = [0.; 2];
                         cam[..2].copy_from_slice(&e.at(f)[..2]);
                     }
                     e.set_camera(f, cam, false)
@@ -2068,7 +2086,7 @@ fn monitor(s: &State, w: f32, h: f32) -> El {
         let bounds = if s.armed {
             s.selection
         } else if s.show_box && s.fx_hover.is_none() {
-            s.edit.tracking.as_ref().and_then(|t| {
+            s.edit.subject_at(s.frame).and_then(|t| {
                 t.overlay_at(
                     &s.edit,
                     s.frame,
@@ -2191,6 +2209,10 @@ fn monitor(s: &State, w: f32, h: f32) -> El {
                 .child(label(
                     if s.armed {
                         "Drag a box · Cancel"
+                    } else if s.edit.tracking.is_some() && !s.edit.tracking_at(s.frame) {
+                        "Add subject"
+                    } else if s.edit.tracking_at(s.frame) {
+                        "Replace track"
                     } else {
                         "Track subject"
                     },
@@ -2373,14 +2395,18 @@ fn timeline(s: &State, w: f32) -> El {
                 } else if (24.0..73.).contains(&d.y) && (x(s.edit.end) - d.x).abs() < 9. {
                     d.data = 2.;
                     d.data_rect[2] = s.edit.end as f32;
-                } else if (123.0..148.).contains(&d.y)
-                    && let Some(t) = &s.edit.tracking
-                {
-                    let a = (x(t.start) - d.x).abs();
-                    let b = (x(t.end) - d.x).abs();
-                    if a.min(b) < 11. {
-                        d.data = if a <= b { 6. } else { 7. };
-                        d.data_rect[2] = if a <= b { t.start as f32 } else { t.end as f32 };
+                } else if (123.0..148.).contains(&d.y) && s.edit.tracking.is_some() {
+                    let mut best = 11.;
+                    for (n, t) in s.edit.subjects().enumerate() {
+                        for (edge, mode) in [(t.start, 6.), (t.end, 7.)] {
+                            let dist = (x(edge) - d.x).abs();
+                            if dist < best || (dist == best && mode == 6. && d.x >= x(edge)) {
+                                best = dist;
+                                d.data = mode;
+                                d.data_xy[0] = n as f32;
+                                d.data_rect[2] = edge as f32;
+                            }
+                        }
                     }
                     s.tab = 0;
                 } else if d.y > 123. + extra && s.zoom > 1 {
@@ -2433,10 +2459,9 @@ fn timeline(s: &State, w: f32) -> El {
                         .min(frames - span)
                 }
                 6 | 7 if d.data_rect[3] != 0. => {
-                    if let Some(t) = &mut s.edit.tracking {
-                        t.trim(mode == 6, moved);
+                    if let Some(f) = s.edit.trim_subject(d.data_xy[0] as usize, mode == 6, moved) {
                         if s.playing.is_none() {
-                            s.frame = if mode == 6 { t.start } else { t.end - 1 }
+                            s.frame = f;
                         }
                         s.changed();
                     }
@@ -2578,15 +2603,18 @@ fn timeline(s: &State, w: f32) -> El {
     } else {
         track = track.child(label("+   Add music", 11., 500., 0xc5b6ff).absolute(9., 104.))
     }
-    if let Some(t) = &e.tracking {
-        let a = at(t.first).max(0.);
-        let b = at(t.limit()).min(width);
+    if e.tracking.is_some() {
         track = track.child(
             el().size(width, 22.)
                 .absolute(0., 125.)
                 .fill(c(FAINT))
                 .radius(4.),
         );
+    }
+    for (i, t) in e.subjects().enumerate() {
+        let window = e.handles(i).unwrap();
+        let a = at(window.start).max(0.);
+        let b = at(window.end).min(width);
         if b > a {
             track = track.child(
                 el().size(b - a, 22.)
@@ -2598,11 +2626,19 @@ fn timeline(s: &State, w: f32) -> El {
         let x = at(t.start).max(0.);
         let y = at(t.end).min(width);
         if y > x {
-            let title = format!("Subject   ·   {:.2} s", (t.end - t.start) as f64 / fps);
+            let title = format!(
+                "Subject {}   ·   {:.2} s",
+                i + 1,
+                (t.end - t.start) as f64 / fps
+            );
             track = track.child(
                 el().size(y - x, 22.)
                     .absolute(x, 125.)
-                    .fill(c(0x2c547e))
+                    .fill(c(if t.contains(s.frame) {
+                        0x336796
+                    } else {
+                        0x2c547e
+                    }))
                     .clip_rounded(4.)
                     .child(label(title, 11., 550., LIGHT).absolute(12., 4.)),
             );

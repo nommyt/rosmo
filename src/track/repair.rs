@@ -8,6 +8,7 @@ use std::ops::Range;
 pub enum Tool {
     #[default]
     Replace,
+    Add(usize, usize),
     Recover,
     Pin(usize),
     Retrack(usize),
@@ -17,6 +18,7 @@ impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Self::Replace => "Track subject",
+            Self::Add(..) => "Add subject",
             Self::Recover => "Reacquire subject",
             Self::Pin(_) => "Correct position",
             Self::Retrack(_) => "Retrack section",
@@ -25,13 +27,33 @@ impl Tool {
 
     pub fn range(self, e: &Edit, trim: Range<usize>, seed: usize) -> Result<Range<usize>> {
         ensure!(trim.contains(&seed), "Choose a frame inside the shot");
-        if self == Self::Replace {
-            return Ok(trim);
+        if let Self::Add(start, end) = self {
+            let free = e.vacant(seed, trim).context("Choose an untracked frame")?;
+            ensure!(
+                start >= free.start
+                    && end <= free.end
+                    && (start..end).contains(&seed)
+                    && end - start >= 2,
+                "Choose at least two free frames including the seed"
+            );
+            return Ok(start..end);
         }
-        let t = e.tracking.as_ref().context("Track a subject first")?;
+        if self == Self::Replace {
+            if e.more_tracks.is_empty() {
+                return Ok(trim);
+            }
+            let t = e
+                .subject_at(seed)
+                .context("Choose a subject section or add a subject")?;
+            return Ok(trim.start.max(t.start)..trim.end.min(t.end));
+        }
+        let t = e.nearby(seed).context("Track a subject first")?;
         match self {
-            Self::Recover if seed < t.start => Ok(trim.start..trim.end.min(t.start)),
-            Self::Recover if seed >= t.end => Ok(trim.start.max(t.end)..trim.end),
+            // A free interval can be bounded by a different subject on
+            // either side. Never analyze through that subject on extension.
+            Self::Recover if !t.contains(seed) => {
+                e.vacant(seed, trim).context("No open tracking interval")
+            }
             Self::Recover => {
                 ensure!(
                     t.estimated(seed),
@@ -63,7 +85,7 @@ impl Tool {
                 );
                 Ok(range)
             }
-            Self::Replace => unreachable!(),
+            Self::Replace | Self::Add(..) => unreachable!(),
         }
     }
 
@@ -90,7 +112,7 @@ impl Tool {
         }
         if matches!(self, Self::Pin(_)) || self == Self::Recover && range.len() == 1 {
             let (pos, extent) = target(clip, &view, seed, bounds)?;
-            let old = e.tracking.as_ref().unwrap();
+            let old = e.nearby(seed).unwrap();
             let out = if let Self::Pin(radius) = self {
                 old.pin(range, seed, radius, pos, extent.y)
             } else {
@@ -112,18 +134,18 @@ impl Tool {
         view.camera = view.with_bank(&clip.rig, seed, view.at(seed));
         view.bank = 0.;
         view.keys.clear();
-        view.tracking = None;
+        view.clear_subjects();
         view.start = range.start;
         view.end = range.end;
         let found = follow(clip, &view, seed, bounds, model, keep)?;
         let result = match self {
-            Self::Replace => found,
+            Self::Replace | Self::Add(..) => found,
             Self::Recover => {
-                let mut path = e.tracking.as_ref().unwrap().join(&found, clip, e.level);
+                let mut path = e.nearby(seed).unwrap().join(&found, clip, e.level);
                 path.bridge(&found, range);
                 path
             }
-            Self::Retrack(_) => e.tracking.as_ref().unwrap().patch(&found, seed),
+            Self::Retrack(_) => e.nearby(seed).unwrap().patch(&found, seed),
             Self::Pin(_) => unreachable!(),
         };
         ensure!(result.valid(clip.frames), "Invalid tracking result");
@@ -144,7 +166,7 @@ pub fn scout(e: &mut Edit, [pan, tilt, fov]: [f32; 3]) -> Result<()> {
     e.camera = [pan, tilt, 0., fov];
     e.keys.clear();
     e.effects.clear();
-    e.tracking = None;
+    e.clear_subjects();
     e.bank = 0.;
     e.action_lens = false;
     e.curvature = 1.;

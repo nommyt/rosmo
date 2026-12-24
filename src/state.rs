@@ -658,7 +658,12 @@ impl State {
                         let n = t.end - t.start;
                         let partial = t.start != old.start || t.end != old.end;
                         self.show_box = true;
-                        self.change(|e| e.tracking = Some(t));
+                        let mut updated = (*old).clone();
+                        if let Err(err) = tool.install(&mut updated, t) {
+                            self.status = err.to_string();
+                            return;
+                        }
+                        self.change(|e| *e = updated);
                         if tool != crate::track::Tool::Replace {
                             self.status = format!("{} · Updated subject path", tool.name());
                             return;
@@ -831,7 +836,7 @@ impl State {
             if let Some(cam) = self.live {
                 edit.camera = edit.with_bank(&c.rig, self.frame, cam);
                 edit.bank = 0.;
-                edit.tracking = None;
+                edit.clear_subjects();
                 edit.keys.clear()
             }
             if self.armed
@@ -1098,8 +1103,8 @@ impl State {
     }
     pub fn trim_track(&mut self, left: bool, frame: usize) {
         self.change(|e| {
-            if let Some(t) = &mut e.tracking {
-                t.trim(left, frame + usize::from(!left))
+            if let Some(i) = e.nearest(frame) {
+                e.trim_subject(i, left, frame + usize::from(!left));
             }
         })
     }
@@ -1118,6 +1123,8 @@ impl State {
             if !(self.edit.start..self.edit.end).contains(&self.frame) {
                 self.seek(self.edit.start)
             }
+            self.track_tool =
+                crate::track::Tool::at(&self.edit, self.edit.start..self.edit.end, self.frame);
             self.tab = 0;
         }
     }
@@ -1394,7 +1401,10 @@ impl State {
     pub fn import_track(&mut self, path: &Path) -> Result<()> {
         let c = self.clip.as_deref().context("Select a clip")?;
         let t = rosmo::project::load_track(path, c, self.edit.level)?;
-        self.change(|e| e.tracking = Some(t));
+        self.change(|e| {
+            e.clear_subjects();
+            e.tracking = Some(t)
+        });
         self.show_box = true;
         Ok(())
     }

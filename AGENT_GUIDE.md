@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.20.1
+# Headless editing with rosmo 0.21
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -229,11 +229,30 @@ rosmo agent timeline "$dir" still 52 preview.png
 ```
 
 - Camera moves include `push_in`, `pull_out`, `pan_left`, `pan_right`, `tilt_up`, `tilt_down`, `sky_flip_cw`, `sky_flip_ccw`, `roll_cw`, `roll_ccw`, `orbit_cw` and `orbit_ccw`. Use `{"revision":0,"camera_move":"tilt_up"}` in a standalone edit or `{"op":"camera_move","index":0,"kind":"tilt_up"}` in a timeline batch. These create editable keys over the trim and reject existing keys inside it or active tracking. Orbits and flips need at least five source frames and set linear interpolation. Other moves set smooth easing. Easing applies to the whole edit.
-- To track directly from an unblended output frame, use `rosmo agent timeline DIR track REVISION INDEX OUTPUT_FRAME LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]`. Bounds are normalized in the output monitor. The analysis covers the shot trim in source time and replaces any previous track on that snapshot. Use `timeline DIR camera OUTPUT_FRAME INDEX` to check the resulting box. Undo with the new revision to recover a previous track.
+- To track directly from an unblended output frame, use `rosmo agent timeline DIR track REVISION INDEX OUTPUT_FRAME LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]`. Bounds are normalized in the output monitor. With zero or one subject the analysis covers the shot trim. With several sections it replaces only the one containing the seed. Use `timeline DIR camera OUTPUT_FRAME INDEX` to check the resulting box. Undo with the new revision to recover a previous track.
 - To change a tracked shot without baking, send `{"op":"follow","index":0,"settings":{"mode":"pan","ease_seconds":0.4,"smooth":75}}`. For standalone edits use the same settings in `follow`. Modes are `both`, `pan` or `tilt`. Easing takes 0–5 seconds per end, capped at a third of the active duration. Use absolute source frames for start and exclusive end inside the analyzed track. Read `follow.gaps` in the timeline camera response or `tracking.gaps` in the clip summary for estimated ranges, with exclusive ends.
 - `keyframe` inserts or replaces a source frame. Omit `camera` to hold the interpolated view. A camera array contains pan, tilt, roll and horizontal field of view in degrees using the output lens. Add a positive `radius` in source frames for local return keys. On a portrait timeline the snapshot adopts the converted portrait lens on first insertion.
 - `move_keyframe` uses absolute source frames for both `frame` and `to`. Crossing another key or leaving the trim fails the batch. `remove_keyframe` requires `index` and an existing source `frame`.
-- On a tracked segment explicitly request `{"op":"bake_track","index":0}` before editing. This replaces tracking with sampled camera keys on that snapshot. Choose a reframed output before editing a 360° panorama.
+- Camera keys can be edited inside manual gaps. To edit a tracked frame explicitly request `{"op":"bake_track","index":0}` before editing. This replaces tracking with sampled camera keys on that snapshot. Choose a reframed output before editing a 360° panorama.
+
+## Switch tracked subjects
+
+Read `subjects` in a clip summary or each clip of `timeline DIR show`. The sorted pairs are inclusive start and exclusive end in source frames. `summary PROJECT FRAME` and `timeline DIR camera OUTPUT_FRAME INDEX` report the nearest path and its `active` flag. Check that flag before assuming the subject controls the camera.
+
+Use `add-track` to analyze an empty interval. The following examples use two boxes from different views of the same shot. Replace the revisions and select your boxes with `scout` first. The seed and both bounds use source frames on a clip.
+
+```sh
+rosmo agent add-track run.rosmo 2 4520 4500 4540 .674 .475 .739 .70 --view -103 -15 126
+rosmo agent add-track run.rosmo 3 4580 4540 4650 .432 .475 .55 .826 --view -64 -15 126
+echo '{"revision":4,"follow":{"at":4580,"handoff":"smooth","ease_seconds":0.4}}' | rosmo agent edit run.rosmo -
+rosmo agent summary run.rosmo 4580
+```
+
+On a timeline use `rosmo agent timeline DIR add-track REVISION INDEX OUTPUT_FRAME SOURCE_START SOURCE_END LEFT TOP RIGHT BOTTOM [MODEL.rosmoext]`. Only the seed is in output time. A range that overlaps any active path is rejected. Inspect the result because matching can stop early.
+
+- Select a section with `follow.at` using a source frame it covers. Use the same properties under `settings` in a timeline `follow` operation. Set the incoming `handoff` to `smooth`, `linear`, `cut` or `manual`. A gap always uses the manual camera.
+- To divide a path at source frame 90 use `{"op":"follow","index":0,"settings":{"split":90}}`. Then `track` with a seed in the second section to replace only that path. Splitting partitions the samples and keeps their settings. Use undo to rejoin.
+- To delete one section use `{"op":"follow","index":0,"settings":{"at":90,"remove":true}}`. Split and remove are separate operations from adjustments. A clip patch with `set.tracking` set to null clears every section. A track file import also replaces all sections. For `rosmo track-pack INPUT.OSV EDIT.json SOURCE_FRAME` supply a covered source frame to export a single path from a multi-section edit.
 
 ## Repair a tracked shot
 
@@ -251,7 +270,7 @@ rosmo agent timeline "$dir" retrack 5 0 12 30 .456 .302 .534 .73 --view 0 -12 13
 Use your own revision, frames and box. The four normalized coordinates are left, top, right and bottom. Append the same `--view PAN TILT FOV` used for scouting, in degrees. Omit it for a selection from the current output. Scouting is read-only. Timeline commands take a zero-based shot index and an unblended output frame. Clip commands use a source frame. The remaining arguments are shared.
 
 - `pin-track` and `retrack` take a radius in **source frames** before the box, from one frame through 30 seconds. Both respect the cut and active tracking interval. Pin corrects the selected position and tapers the change. Retrack reanalyzes that neighborhood.
-- `recover-track` takes the box directly and searches the selected gap or extends the track. `track` replaces the entire track. All automatic searches accept a local model after the box.
+- `recover-track` takes the box directly and searches the selected gap or extends the track. `track` replaces a single path as described above. All automatic searches accept a local model after the box.
 - To interpolate across an obstruction, send `{"revision":2,"follow":{"bridge":[4628,4640]}}` to clip edit, or include `{"op":"follow","index":0,"settings":{"bridge":[4628,4640]}}` in a timeline edit. Both anchors must be observed **source frames** inside the active track and shot. The endpoints stay fixed. Every frame strictly between them becomes estimated, including any earlier false matches.
 
 Review the result and its boundaries. A blue match can still be the wrong person. Edits preserve manual camera keys, and applying them on a timeline leaves the source project unchanged.

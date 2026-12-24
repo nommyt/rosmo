@@ -35,6 +35,10 @@ pub struct Patch {
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Follow {
+    pub at: Option<usize>,
+    pub handoff: Option<track::Handoff>,
+    pub split: Option<usize>,
+    pub remove: Option<bool>,
     pub bridge: Option<[usize; 2]>,
     pub start: Option<usize>,
     pub end: Option<usize>,
@@ -45,7 +49,36 @@ pub struct Follow {
 }
 impl Follow {
     pub fn apply(self, e: &mut Edit, frames: usize) -> Result<()> {
-        let mut t = e.tracking.clone().context("No subject track")?;
+        let i = match self.at.or(self.split).or(self.bridge.map(|a| a[0])) {
+            Some(f) => e
+                .nearest(f)
+                .filter(|&i| e.subject(i).unwrap().contains(f))
+                .context("No subject at source frame")?,
+            None => {
+                ensure!(e.more_tracks.is_empty(), "Choose a subject with follow.at");
+                0
+            }
+        };
+        let mut t = e.subject(i).cloned().context("No subject track")?;
+        if self.remove == Some(true) || self.split.is_some() {
+            ensure!(
+                self.start.is_none()
+                    && self.end.is_none()
+                    && self.mode.is_none()
+                    && self.handoff.is_none()
+                    && self.ease_seconds.is_none()
+                    && self.smooth.is_none()
+                    && self.offset.is_none()
+                    && self.bridge.is_none(),
+                "Split or remove separately from follow adjustments"
+            );
+            if let Some(frame) = self.split {
+                ensure!(self.remove != Some(true), "Choose split or remove");
+                return e.split_subject(i, frame);
+            }
+            e.remove_subject(i);
+            return Ok(());
+        }
         if let Some(x) = self.start {
             t.start = x;
         }
@@ -58,6 +91,9 @@ impl Follow {
         if let Some(x) = self.offset {
             t.offset = x;
         }
+        if let Some(x) = self.handoff {
+            t.handoff = x;
+        }
         if let Some(x) = self.mode {
             t.mode = x;
         }
@@ -68,7 +104,12 @@ impl Follow {
         if let Some([a, b]) = self.bridge {
             t.occlusion(a, b)?;
         }
-        e.tracking = Some(t);
+        let window = e.handles(i).unwrap();
+        ensure!(
+            t.start >= window.start && t.end <= window.end,
+            "Subject tracks overlap"
+        );
+        *e.subject_mut(i).unwrap() = t;
         Ok(())
     }
 }
@@ -201,6 +242,11 @@ impl Project {
             }
             let level = e.level;
             // Keep dense per-frame tracking samples out of the JSON merge.
+            ensure!(
+                set.get("more_tracks").is_none(),
+                "Use tracking commands to change subject sections"
+            );
+            let others = std::mem::take(&mut e.more_tracks);
             let current = e.tracking.take();
             let preserve = set.get("tracking").is_none();
             let mut value = serde_json::to_value(e)?;
@@ -208,18 +254,23 @@ impl Project {
             e = serde_json::from_value(value)?;
             if preserve {
                 e.tracking = current;
+                e.more_tracks = others;
             }
             e.validate(c.frames)?;
-            if e.level != level
-                && let Some(t) = e.tracking.as_mut()
-            {
-                t.rebase(&c.rig, level, e.level)
+            if e.level != level {
+                for t in e.tracking.iter_mut().chain(&mut e.more_tracks) {
+                    t.rebase(&c.rig, level, e.level);
+                }
             }
         }
         if let Some(path) = patch.track_file {
+            e.clear_subjects();
             e.tracking = Some(load_track(&path, c, e.level)?)
         }
         if let Some(f) = patch.follow {
+            if let Some(frame) = f.split {
+                ensure!(frame > e.start && frame < e.end, "Split inside clip trim");
+            }
             if let Some([a, b]) = f.bridge {
                 ensure!(a >= e.start && b < e.end, "Bridge outside clip trim");
             }

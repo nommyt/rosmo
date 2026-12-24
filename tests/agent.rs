@@ -56,7 +56,7 @@ fn runner(cwd: &std::path::Path) -> impl Fn(&[&str], Option<Value>, bool) -> Val
         }
         let out = child.wait_with_output().unwrap();
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(out.status.success(), ok, "{v}");
+        assert_eq!(out.status.success(), ok, "{args:?} returned {v}");
         v
     }
 }
@@ -154,6 +154,66 @@ fn track_lift_repairs() {
             .as_u64()
             .unwrap()
             < 13
+    );
+    run(
+        &["edit", doc, "-"],
+        Some(json!({"revision":6,"follow":{"end":10}})),
+        true,
+    );
+    let add = |rev, first, ok| {
+        run(
+            &[
+                "add-track",
+                doc,
+                rev,
+                "15",
+                first,
+                "24",
+                "0.37",
+                "0.29",
+                "0.61",
+                "0.72",
+                "--view",
+                "-122",
+                "0",
+                "100",
+            ],
+            None,
+            ok,
+        )
+    };
+    let stale = add("6", "10", false);
+    assert_eq!(stale["error"], "Revision mismatch");
+    let overlap = add("7", "9", false);
+    assert!(overlap["error"].as_str().unwrap().contains("free frames"));
+    let paired = add("7", "10", true);
+    assert_eq!(paired["subjects"], json!([[0, 10], [10, 24]]));
+    run(
+        &["edit", doc, "-"],
+        Some(json!({"revision":8,"follow":{"at":15,"handoff":"cut","smooth":80}})),
+        true,
+    );
+    run(
+        &["edit", doc, "-"],
+        Some(json!({"revision":9,"follow":{"at":2,"end":11}})),
+        false,
+    );
+    run(
+        &["edit", doc, "-"],
+        Some(json!({"revision":9,"set":{"level":3}})),
+        true,
+    );
+    let second = run(&["summary", doc, "15"], None, true);
+    assert_eq!(second["tracking"]["handoff"], "cut");
+    assert_eq!(second["tracking"]["smooth"], 80.);
+    run(
+        &["edit", doc, "-"],
+        Some(json!({"revision":10,"set":{"tracking":null}})),
+        true,
+    );
+    assert_eq!(
+        run(&["summary", doc, "15"], None, true)["subjects"],
+        json!([])
     );
 }
 

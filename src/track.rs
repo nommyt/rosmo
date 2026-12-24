@@ -31,6 +31,22 @@ pub enum FollowMode {
 impl FollowMode {
     pub const ALL: [Self; 3] = [Self::Both, Self::Pan, Self::Tilt];
 }
+/// Incoming transition when the previous subject ends at our first frame.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Handoff {
+    #[default]
+    Smooth,
+    Linear,
+    Cut,
+    Manual,
+}
+impl Handoff {
+    pub const ALL: [Self; 4] = [Self::Smooth, Self::Linear, Self::Cut, Self::Manual];
+    fn is_default(&self) -> bool {
+        *self == Self::Smooth
+    }
+}
 fn default_ease() -> f32 {
     0.32
 }
@@ -44,6 +60,8 @@ pub struct Track {
     pub smooth: f32,
     #[serde(default)]
     pub mode: FollowMode,
+    #[serde(default, skip_serializing_if = "Handoff::is_default")]
+    pub handoff: Handoff,
     #[serde(default = "default_ease")]
     pub ease_seconds: f32,
     #[serde(default)]
@@ -65,6 +83,7 @@ impl Track {
             smooth: 80.,
             offset: [0.; 2],
             mode: FollowMode::Both,
+            handoff: Default::default(),
             ease_seconds: default_ease(),
             bearing: Arc::new(vec![0.; samples.len()]),
             extent: [0.63f32.to_radians(), 1f32.to_radians()],
@@ -612,6 +631,7 @@ impl Tracker {
 }
 
 mod repair;
+mod sections;
 pub use repair::{Selection, Tool, scout};
 
 fn target(c: &Clip, e: &Edit, seed: usize, selection: [f32; 4]) -> Result<(Vec3, Vec2)> {
@@ -787,6 +807,7 @@ pub fn follow(
         smooth: 65.,
         offset: [0.; 2],
         mode: FollowMode::Both,
+        handoff: Default::default(),
         ease_seconds: default_ease(),
         extent: extent.to_array(),
         samples: Arc::new(points),
@@ -806,6 +827,7 @@ mod tests {
             fps: 30.,
             offset: [0.; 2],
             mode: FollowMode::Both,
+            handoff: Default::default(),
             ease_seconds: default_ease(),
             extent: [0.3, 0.4],
             samples: Arc::new(

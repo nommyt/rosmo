@@ -198,7 +198,7 @@ pub fn monitor(s: &State, w: f32, h: f32) -> El {
         .child(row().h(44.).px(16.).center_y().child(label(
             if st.message.is_empty() {
                 if t.locate(st.frame, st.index)
-                    .is_some_and(|(i, _)| t.clips[i].edit.tracking.is_some())
+                    .is_some_and(|(i, f)| t.clips[i].edit.tracking_at(f))
                 {
                     "Drag the blue track ends to trim   ·   Camera for follow settings".into()
                 } else {
@@ -577,19 +577,23 @@ pub fn inspector(s: &State, h: f32) -> El {
             pane = pane.child(fx::panel(s))
         }
         3 => {
-            if let Some((index, _)) = t.locate(st.frame, st.index)
+            if let Some((index, seed)) = t.locate(st.frame, st.index)
                 && s.job.is_none()
                 && t.output.format != 3
             {
+                let part = &t.clips[index];
+                let tool = crate::track::Tool::at(&part.edit, part.start..part.end, seed);
                 let title = if st.selecting {
                     "Cancel selection"
+                } else if matches!(tool, crate::track::Tool::Add(..)) {
+                    "Add subject"
                 } else if t.clips[index].edit.tracking.is_some() {
                     "Replace track"
                 } else {
                     "Track subject"
                 };
                 let mut controls = row().gap(6.).child(btn("shot-track", title, move |s| {
-                    s.studio.arm_subject(index, crate::track::Tool::Replace)
+                    s.studio.arm_subject(index, tool)
                 }));
                 if s.model.is_some() {
                     controls = controls.child(btn(
@@ -620,6 +624,13 @@ pub fn inspector(s: &State, h: f32) -> El {
             }
             if let Some((index, frame, _)) = st.camera() {
                 let part = &t.clips[index];
+                if let Some(track) = part.edit.nearby(frame) {
+                    pane = pane.child(heading("Manual framing")).child(repair::panel(
+                        s,
+                        Some(index),
+                        track,
+                    ));
+                }
                 let keys = part.visible_keys();
                 let keyed = keys.binary_search_by_key(&frame, |k| k.0).is_ok();
                 pane = pane
@@ -678,7 +689,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                 {
                     pane = pane.child(slider(s, name, k, lo, hi));
                 }
-                if keys.is_empty() && part.len_at(t.fps) > 1 {
+                if part.edit.tracking.is_none() && keys.is_empty() && part.len_at(t.fps) > 1 {
                     pane = pane.child(line()).child(heading("Camera moves"));
                     pane = pane.child(moves(Some(index)));
                 }
@@ -698,15 +709,18 @@ pub fn inspector(s: &State, h: f32) -> El {
                 ));
             } else if t.output.format != 3
                 && let Some((index, frame)) = t.locate(st.frame, st.index)
-                && let Some(track) = &t.clips[index].edit.tracking
+                && let Some(track) = t.clips[index].edit.nearby(frame)
             {
                 let cut = &t.clips[index];
                 let active = track.contains(frame);
-                let apply = move |s: &mut State, settings| {
+                let at = track.start;
+                let apply = move |s: &mut State, mut settings: Follow| {
+                    settings.at = Some(at);
                     s.studio.change(Change::Follow { index, settings })
                 };
                 let (smooth, ease) = (track.smooth, track.ease_seconds);
-                let (first, limit) = (track.first, track.limit());
+                let handles = cut.edit.handles(cut.edit.nearest(frame).unwrap()).unwrap();
+                let (first, limit) = (handles.start, handles.end);
                 pane = pane
                     .child(heading("Subject tracking"))
                     .child(repair::panel(s, Some(index), track))
@@ -727,7 +741,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                         },
                     ))
                     .child(mono(
-                        cut.follow_range(t.fps).map_or_else(
+                        cut.output_range(track.start..track.end, t.fps).map_or_else(
                             || "No overlap with this shot".into(),
                             |range| {
                                 let first = t.spans()[index].start;
@@ -741,7 +755,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                         11.,
                         DIM,
                     ))
-                    .child(follow_axes(track.mode, Some(index)))
+                    .child(follow_axes(track.start, track.mode, Some(index)))
                     .child(
                         row()
                             .gap(6.)
@@ -802,7 +816,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                         if s.show_box { "Hide box" } else { "Show box" },
                         |s| s.show_box = !s.show_box,
                     )))
-                    .child(btn("bake-track", "Convert track to keys", move |s| {
+                    .child(btn("bake-track", "Convert all tracks to keys", move |s| {
                         s.studio.change(Change::BakeTrack { index })
                     }))
                     .child(label("The source edit keeps its track.", 12., 450., DIM));
@@ -923,19 +937,27 @@ fn drag(s: &mut State, d: &mut Drag) {
                     continue;
                 }
                 if part.edit.tracking.is_some() {
-                    if let Some(range) = part.follow_range(st.doc.fps) {
+                    for (n, t) in part.edit.subjects().enumerate() {
+                        let Some(range) = part.output_range(t.start..t.end, st.doc.fps) else {
+                            continue;
+                        };
                         for (mode, edge) in [(8., range.start), (9., range.end)] {
                             let distance = (d.x - at(p.start + edge)).abs();
-                            if distance < best {
+                            if distance < best
+                                || (distance == best && mode == 8. && d.x >= at(p.start + edge))
+                            {
                                 best = distance;
+                                d.data_xy[0] = n as f32;
                                 st.index = index;
                                 d.data = mode;
                             }
                         }
                     }
-                    continue;
                 }
                 for &(key, _) in part.visible_keys() {
+                    if part.edit.tracking_at(key) {
+                        continue;
+                    }
                     let x = at(p.start + part.local_frame(key, st.doc.fps));
                     if (x - d.x).abs() < best {
                         best = (x - d.x).abs();
@@ -991,7 +1013,8 @@ fn drag(s: &mut State, d: &mut Drag) {
     let i = st.index;
     let c = &st.doc.clips[i];
     if d.data == 8. || d.data == 9. {
-        let Some(track) = &c.edit.tracking else {
+        let n = d.data_xy[0] as usize;
+        let Some(track) = c.edit.subject(n) else {
             return;
         };
         let start = d.data == 8.;
@@ -1003,10 +1026,11 @@ fn drag(s: &mut State, d: &mut Drag) {
             edge.saturating_sub(1).max(p.start)
         };
         let source = c.source_frame(target - p.start, st.doc.fps);
+        let limits = c.edit.handles(n).unwrap();
         let bound = if start {
-            source.clamp(track.first, track.end - 1)
+            source.clamp(limits.start, track.end - 1)
         } else {
-            (source + 1).clamp(track.start + 1, track.limit())
+            (source + 1).clamp(track.start + 1, limits.end)
         };
         if d.phase == Phase::Move {
             st.ghost = Some((
@@ -1019,6 +1043,7 @@ fn drag(s: &mut State, d: &mut Drag) {
                 st.change(Change::Follow {
                     index: i,
                     settings: Follow {
+                        at: Some(track.start),
                         start: start.then_some(bound),
                         end: (!start).then_some(bound),
                         ..Default::default()
@@ -1307,9 +1332,12 @@ pub fn timeline(s: &State, w: f32) -> El {
             if p.end < st.left || p.start > st.left + span {
                 continue;
             }
-            if let Some(track) = &part.edit.tracking {
-                count += 1;
-                if let Some(range) = part.follow_range(t.fps) {
+            if part.edit.tracking.is_some() {
+                for (n, track) in part.edit.subjects().enumerate() {
+                    let Some(range) = part.output_range(track.start..track.end, t.fps) else {
+                        continue;
+                    };
+                    count += 1;
                     let l = at(p.start + range.start);
                     let r = at(p.start + range.end);
                     let x = l.max(0.);
@@ -1336,7 +1364,8 @@ pub fn timeline(s: &State, w: f32) -> El {
                         }
                         if len > 112. {
                             bar = bar.child(
-                                label("Subject track", 11., 550., LIGHT).absolute(x + 10., 84.),
+                                label(format!("Subject {}", n + 1), 11., 550., LIGHT)
+                                    .absolute(x + 10., 84.),
                             );
                         }
                         for pos in [l, r - 4.] {
@@ -1351,10 +1380,12 @@ pub fn timeline(s: &State, w: f32) -> El {
                         }
                     }
                 }
-                continue;
             }
             let mut last = -10.;
             for &(key, _) in part.visible_keys() {
+                if part.edit.tracking_at(key) {
+                    continue;
+                }
                 let f = p.start + part.local_frame(key, t.fps);
                 let x = at(f);
                 if !(0.0..=width).contains(&x) || (x - last < 5. && f != st.frame) {

@@ -517,7 +517,7 @@ impl Studio {
     pub fn camera(&self) -> Option<(usize, usize, [f32; 4])> {
         let (i, f) = self.doc.locate(self.frame, self.index)?;
         let e = &self.doc.clips[i].edit;
-        if self.doc.output.format == 3 || e.tracking.is_some() {
+        if self.doc.output.format == 3 || e.tracking_at(f) {
             return None;
         }
         let cam = if let Some((_, cam)) = self.live.filter(|l| l.0 == i) {
@@ -531,7 +531,7 @@ impl Studio {
     }
     pub fn camera_key(&mut self, fix: bool) {
         let Some((index, frame, cam)) = self.camera() else {
-            self.message = "Choose a reframed clip without subject tracking".into();
+            self.message = "Choose a reframed, untracked frame".into();
             return;
         };
         let c = &self.doc.clips[index];
@@ -633,9 +633,6 @@ impl Studio {
     pub fn jump_key(&mut self, forward: bool) {
         let mut target = None;
         for (index, (part, s)) in self.doc.clips.iter().zip(self.doc.spans()).enumerate() {
-            if part.edit.tracking.is_some() {
-                continue;
-            }
             let keys = part.visible_keys();
             let at = |k: &(usize, [f32; 4])| s.start + part.local_frame(k.0, self.doc.fps);
             let pos = keys.partition_point(|k| {
@@ -645,10 +642,11 @@ impl Studio {
                     at(k) < self.frame
                 }
             });
+            let visible = |k: &&(usize, [f32; 4])| !part.edit.tracking_at(k.0);
             let key = if forward {
-                keys.get(pos)
+                keys[pos..].iter().find(visible)
             } else {
-                pos.checked_sub(1).and_then(|k| keys.get(k))
+                keys[..pos].iter().rev().find(visible)
             };
             if let Some(key) = key {
                 let f = at(key);

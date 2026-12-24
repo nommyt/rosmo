@@ -92,7 +92,7 @@ pub fn sheet(t: &Timeline, path: &Path, selection: &str, offset: usize) -> Resul
                 .shown_camera(index, source)
                 .context("Missing review camera")?;
             let camera = actual.map(|v| (v * 100.).round() as f64 / 100.);
-            let track = e.tracking.as_ref().filter(|x| x.contains(source)).map(|x| {
+            let track = e.subject_at(source).map(|x| {
                 if x.estimated(source) {
                     "estimated"
                 } else if x.overlay_at(&e, source, actual).is_none() {

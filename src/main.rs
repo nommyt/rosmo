@@ -46,13 +46,20 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.get(1).is_some_and(|s| s == "track-pack") {
-        ensure!(args.len() == 4, "rosmo track-pack INPUT.OSV EDIT.json");
+        ensure!(
+            (4..=5).contains(&args.len()),
+            "rosmo track-pack INPUT.OSV EDIT.json [SOURCE_FRAME]"
+        );
         let c = media::Clip::load(Path::new(&args[2]))?;
         let e: edit::Edit = serde_json::from_slice(&std::fs::read(&args[3])?)?;
         e.validate(c.frames)?;
-        let mut t = e
-            .tracking
-            .ok_or_else(|| anyhow::anyhow!("No subject track"))?;
+        let mut t = if let Some(frame) = args.get(4) {
+            e.subject_at(frame.to_string_lossy().parse()?).cloned()
+        } else {
+            ensure!(e.more_tracks.is_empty(), "Choose a subject by source frame");
+            e.tracking
+        }
+        .ok_or_else(|| anyhow::anyhow!("No subject track"))?;
         if e.level != 2 {
             t.rebase(&c.rig, e.level, 2)
         }
@@ -116,21 +123,27 @@ fn main() -> Result<()> {
                 point + glam::Vec2::new(0.065, 0.11),
             )
         };
-        let t = track::follow(
+        let tool = track::Tool::at(&e, e.start..e.end, start);
+        let t = tool.run(
             &c,
             &e,
+            e.start..e.end,
             start,
-            selection,
-            std::env::var_os("ROSMO_MODEL")
-                .map(|p| extensions::Model::load(Path::new(&p)))
-                .transpose()?,
+            track::Selection {
+                bounds: selection,
+                search: None,
+                model: std::env::var_os("ROSMO_MODEL")
+                    .map(|p| extensions::Model::load(Path::new(&p)))
+                    .transpose()?,
+            },
             |_| true,
         )?;
         eprintln!(
             "Subject track {}..{} (trim {}..{})",
             t.start, t.end, e.start, e.end
         );
-        e.tracking = Some(t);
+        tool.install(&mut e, t)?;
+        e.validate(c.frames)?;
         println!("{}", serde_json::to_string_pretty(&e)?);
         return Ok(());
     }
