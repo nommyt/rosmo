@@ -386,6 +386,12 @@ pub fn inspector(s: &State, h: f32) -> El {
                     };
                     let mut grid = col().gap(4.);
                     for choices in Kind::GRID {
+                        if choices[0] == Kind::WhipLeft {
+                            if t.output.format == 3 {
+                                break;
+                            }
+                            grid = grid.child(heading("360° camera transitions"));
+                        }
                         let mut r = row().gap(4.);
                         for kind in choices {
                             let on = kind == part.join.kind;
@@ -407,11 +413,19 @@ pub fn inspector(s: &State, h: f32) -> El {
                         }
                         grid = grid.child(r);
                     }
-                    pane = pane.child(grid);
+                    pane =
+                        pane.child(grid)
+                            .child(btn("preview-transition", "Play transition", |s| {
+                                s.studio.preview_transition()
+                            }));
                     if part.join.kind != Kind::Cut {
                         pane = pane.child(step(
                             "Overlap",
-                            format!("{} f", part.join.frames),
+                            format!(
+                                "{} f · {:.2} s",
+                                part.join.frames,
+                                part.join.frames as f64 / t.fps
+                            ),
                             move |s, d| {
                                 let j = s.studio.doc.clips[i].join;
                                 s.studio

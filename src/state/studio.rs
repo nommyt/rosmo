@@ -36,6 +36,8 @@ pub struct Studio {
     pub tracked_box: Option<[f32; 4]>,
     pub message: String,
     pub playing: Option<(Instant, usize)>,
+    // Exclusive end and return frame for a transition audition.
+    audition: Option<(usize, usize)>,
     pub muted: bool,
     pub ghost: Option<(f32, String)>,
     pub selecting: bool,
@@ -125,6 +127,7 @@ impl Studio {
             tracked_box: None,
             message: String::new(),
             playing: None,
+            audition: None,
             muted: true,
             ghost: None,
             selecting: false,
@@ -308,10 +311,15 @@ impl Studio {
         }
         if let Some((start, first)) = self.playing {
             let f = first + (start.elapsed().as_secs_f64() * self.doc.fps) as usize;
-            if f >= self.doc.total() {
-                self.stop();
-            }
-            if f != self.frame {
+            if let Some((end, center)) = self.audition
+                && f >= end
+            {
+                self.seek(center);
+                changed = true;
+            } else if f >= self.doc.total() {
+                self.seek(self.doc.total().saturating_sub(1));
+                changed = true;
+            } else if f != self.frame {
                 let repeated = self.live.is_none() && self.doc.repeated_sample(self.frame, f);
                 self.frame = f;
                 self.show(repeated);
@@ -326,6 +334,7 @@ impl Studio {
     pub fn stop(&mut self) {
         self.audio.clear();
         self.playing = None;
+        self.audition = None;
     }
     pub fn cancel_selection(&mut self) {
         if self.selecting {
@@ -404,8 +413,26 @@ impl Studio {
     pub fn mute(&mut self) {
         self.muted = !self.muted;
         if self.playing.is_some() {
+            let audition = self.audition;
             self.stop();
             self.toggle();
+            self.audition = audition;
+        }
+    }
+    pub fn preview_transition(&mut self) {
+        let i = self.index;
+        let spans = self.doc.spans();
+        let Some(next) = spans.get(i + 1) else { return };
+        let middle = next.start + self.doc.clips[i].join.frames / 2;
+        let pad = (self.doc.fps * 0.8).ceil() as usize;
+        let head = spans[i].start
+            + i.checked_sub(1)
+                .map_or(0, |p| self.doc.clips[p].join.frames);
+        let tail = next.end - self.doc.clips[i + 1].join.frames;
+        self.seek(next.start.saturating_sub(pad).max(head));
+        self.toggle();
+        if self.playing.is_some() {
+            self.audition = Some(((spans[i].end + pad).min(tail), middle));
         }
     }
     pub fn seek(&mut self, f: usize) {
@@ -903,6 +930,11 @@ fn live_camera_edits_survive_playback_and_undo() -> Result<()> {
         frame: 15,
     })?;
     st.commit(t, 0, false)?;
+    st.preview_transition();
+    assert!(st.playing.is_some());
+    assert_eq!(st.audition.unwrap().1, 15);
+    st.seek(0);
+    assert!(st.audition.is_none() && st.playing.is_none());
     st.toggle();
     let clock = st.playing;
     let cam = [30., -15., 0., 88.];

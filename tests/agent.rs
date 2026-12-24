@@ -24,10 +24,13 @@ fn machine_contract() {
                 v["timeline"]["effect_shapes"],
                 json!(["pulse", "enter", "exit", "hold"])
             );
-            for (key, required) in [("camera_moves", "sky_flip_cw"), ("transitions", "iris")] {
+            for (key, required, len) in [
+                ("camera_moves", "sky_flip_cw", 12),
+                ("transitions", "whip_left", 20),
+            ] {
                 let catalog = v["timeline"][key].as_array().unwrap();
                 assert!(catalog.contains(&json!(required)));
-                assert_eq!(catalog.len(), 12);
+                assert_eq!(catalog.len(), len);
             }
         } else {
             assert!(!out.status.success());

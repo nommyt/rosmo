@@ -2,6 +2,7 @@
 //! Split segments share an immutable edit so keyframes and tracking stay in source time.
 use crate::{audio, edit::Edit, project};
 mod retime;
+mod transition;
 use anyhow::{Context, Result, ensure};
 pub use retime::Ramp;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub use transition::CameraTransition;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -27,9 +29,17 @@ pub enum Kind {
     WipeDown,
     Split,
     Diagonal,
+    WhipLeft,
+    WhipRight,
+    SpinLeft,
+    SpinRight,
+    ZoomIn,
+    ZoomOut,
+    Planet,
+    Tunnel,
 }
 impl Kind {
-    pub const GRID: [[Self; 4]; 3] = [
+    pub const GRID: [[Self; 4]; 5] = [
         [Self::Cut, Self::Dissolve, Self::Wipe, Self::Dip],
         [
             Self::DipWhite,
@@ -38,6 +48,13 @@ impl Kind {
             Self::Iris,
         ],
         [Self::WipeRight, Self::WipeDown, Self::Split, Self::Diagonal],
+        [
+            Self::WhipLeft,
+            Self::WhipRight,
+            Self::SpinLeft,
+            Self::SpinRight,
+        ],
+        [Self::ZoomIn, Self::ZoomOut, Self::Planet, Self::Tunnel],
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -53,6 +70,14 @@ impl Kind {
             Self::WipeDown => "Down",
             Self::Split => "Split",
             Self::Diagonal => "Slant",
+            Self::WhipLeft => "Whip ←",
+            Self::WhipRight => "Whip →",
+            Self::SpinLeft => "Spin ←",
+            Self::SpinRight => "Spin →",
+            Self::ZoomIn => "Zoom +",
+            Self::ZoomOut => "Zoom −",
+            Self::Planet => "Planet",
+            Self::Tunnel => "Tunnel",
         }
     }
 }
@@ -98,6 +123,22 @@ impl Segment {
             && self.frames == next.frames
             && self.speed == next.speed
             && self.curve == next.curve
+    }
+    /// The two projections can share a decoder and temporal seam only
+    /// when every overlap tick addresses exactly the same source frame.
+    /// Limit this to a dense, native-rate grid with no retiming.
+    pub(crate) fn shares_overlap(&self, next: &Self, rate: f64) -> bool {
+        self.join.frames > 0
+            && self.source == next.source
+            && self.frames == next.frames
+            && self.fps == rate
+            && next.fps == rate
+            && self.speed == 1.
+            && next.speed == 1.
+            && self.curve.is_empty()
+            && next.curve.is_empty()
+            && self.end.checked_sub(self.join.frames) == Some(next.start)
+            && self.edit.flow == next.edit.flow
     }
     /// Short forward cuts can remain on the same decoder grid. The audio
     /// compositor still needs exact continuity and the same playback speed.
@@ -618,6 +659,10 @@ impl Timeline {
                     && c.join.frames < n - incoming
                     && (c.join.frames == 0) == (c.join.kind == Kind::Cut),
                 "Clip {i} is too short for its transitions"
+            );
+            ensure!(
+                self.output.format != 3 || !c.join.kind.camera(),
+                "Camera transitions need a reframed output. Replace the transition on clip {i} first."
             );
             incoming = c.join.frames;
         }

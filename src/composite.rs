@@ -12,13 +12,15 @@ use rayon::prelude::*;
 use std::{
     path::Path,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 struct Reader {
     index: usize,
     clip: Arc<Clip>,
-    decoder: Decoder,
+    // A matching pair of shots has two independent cameras and grades
+    // but a single physical frame. Access ends before the next submission.
+    decoder: Arc<Mutex<Decoder>>,
     lut: Option<Arc<Lut>>,
     edit: Edit,
     shown: Option<(usize, [f32; 4])>,
@@ -38,13 +40,23 @@ impl Reader {
             part.frames == c.frames && (c.fps - part.fps).abs() < 0.001,
             "Source changed since insertion"
         );
+        let decoder = Arc::new(Mutex::new(Decoder::sequence(&c, f, deep, part, rate)?));
+        Self::projection(index, part, output, c, decoder)
+    }
+    fn projection(
+        index: usize,
+        part: &Segment,
+        output: Settings,
+        c: Arc<Clip>,
+        decoder: Arc<Mutex<Decoder>>,
+    ) -> Result<Self> {
         let mut edit = (*part.edit).clone();
         output.apply(&mut edit);
         let lut = edit.lut.as_deref().map(Lut::read).transpose()?;
         Ok(Self {
             index,
             shown: None,
-            decoder: Decoder::sequence(&c, f, deep, part, rate)?,
+            decoder,
             clip: c,
             lut,
             edit,
@@ -66,6 +78,19 @@ impl Mixer {
     pub fn update(&mut self, old: &Timeline, new: &Timeline) {
         self.next = None;
         self.previous = None;
+        // Retiming or trimming can separate formerly identical clocks.
+        if self.readers.len() == 2
+            && Arc::ptr_eq(&self.readers[0].decoder, &self.readers[1].decoder)
+        {
+            let i = self.readers[0].index.min(self.readers[1].index);
+            if new
+                .clips
+                .get(i + 1)
+                .is_none_or(|b| !new.clips[i].shares_overlap(b, new.fps))
+            {
+                self.readers.retain(|r| r.index == i);
+            }
+        }
         self.readers.retain_mut(|r| {
             let Some((a, b)) = old.clips.get(r.index).zip(new.clips.get(r.index)) else {
                 return false;
@@ -87,7 +112,8 @@ impl Mixer {
     }
     fn reader(&mut self, t: &Timeline, i: usize, f: usize) -> Result<(Reader, usize)> {
         let part = &t.clips[i];
-        let f = part.source_frame(f, t.fps);
+        let local = f;
+        let f = part.source_frame(local, t.fps);
         let mut r = if let Some(n) = self.readers.iter().position(|r| r.index == i) {
             self.readers.remove(n)
         } else if self.next.as_ref().is_some_and(|(index, _)| *index == i) {
@@ -97,20 +123,31 @@ impl Mixer {
                 .1
                 .join()
                 .map_err(|_| anyhow::anyhow!("Clip preparation failed"))??
+        } else if let Some(other) = self.readers.iter().find(|r| {
+            let a = i.min(r.index);
+            i.abs_diff(r.index) == 1 && t.clips[a].shares_overlap(&t.clips[a + 1], t.fps)
+        }) {
+            Reader::projection(i, part, t.output, other.clip.clone(), other.decoder.clone())?
         } else {
             Reader::new(i, part, f, t.output, self.deep, t.fps)?
         };
-        if !r.decoder.can_display(f) {
-            r.decoder = Decoder::sequence(&r.clip, f, self.deep, part, t.fps)?;
+        {
+            let mut d = r.decoder.lock().unwrap();
+            if !d.can_display(f) {
+                *d = Decoder::sequence(&r.clip, f, self.deep, part, t.fps)?;
+            }
         }
+        r.edit.transition = t.camera_transition(i, local);
         Ok((r, f))
     }
-    // The invisible side of a dip still contributes temporal seam history.
+    // The invisible side of a transition still contributes temporal seam history.
     // Advance its decoder and flow without a frame upload, projection or grade.
     fn warm(&mut self, t: &Timeline, i: usize, local: usize) -> Result<()> {
         let (mut r, f) = self.reader(t, i, local)?;
-        let (frame, history) = r.decoder.display_source(f)?;
+        let mut decoder = r.decoder.lock().unwrap();
+        let (frame, history) = decoder.display_source(f)?;
         history.at(frame, &r.clip.rig, f, r.edit.flow);
+        drop(decoder);
         // Review manifests include both cameras throughout an overlap,
         // even when one side currently contributes zero pixels.
         if !self.deep {
@@ -134,7 +171,7 @@ impl Mixer {
     ) -> Result<Delivery> {
         let (mut r, f) = self.reader(t, i, f)?;
         let result = if let Some(mut slot) = slot {
-            let d = &mut r.decoder;
+            let d = &mut *r.decoder.lock().unwrap();
             d.advance(f)?;
             let flow = crate::gpu::prepare_flow(
                 &mut d.motion,
@@ -167,9 +204,11 @@ impl Mixer {
                     std::mem::take(&mut r.edit.bank),
                 )
             });
-            let pixels = r
-                .decoder
-                .display(&r.clip, f, &r.edit, r.lut.as_deref(), dims)?;
+            let pixels =
+                r.decoder
+                    .lock()
+                    .unwrap()
+                    .display(&r.clip, f, &r.edit, r.lut.as_deref(), dims)?;
             r.shown = Some((f, r.edit.framed(&r.clip.rig, f)));
             if let Some((camera, keys, bank)) = saved {
                 r.edit.bank = bank;
@@ -254,6 +293,7 @@ impl Mixer {
         if let Some(p) = spans.get(i + 1)
             && incoming.is_none()
             && !t.clips[i].stream_into(&t.clips[i + 1], t.fps)
+            && !t.clips[i].shares_overlap(&t.clips[i + 1], t.fps)
             && self.next.is_none()
             && self.previous.is_some_and(|last| f > last && f - last <= 4)
             && p.start - f <= (t.fps * 1.25).ceil() as usize
@@ -264,8 +304,8 @@ impl Mixer {
             self.next = Some((
                 i + 1,
                 std::thread::spawn(move || {
-                    let mut r = Reader::new(i + 1, &part, frame, output, deep, rate)?;
-                    r.decoder.advance(frame)?;
+                    let r = Reader::new(i + 1, &part, frame, output, deep, rate)?;
+                    r.decoder.lock().unwrap().advance(frame)?;
                     Ok(r)
                 }),
             ));
@@ -288,8 +328,9 @@ impl Mixer {
         };
         let local = f - next.start;
         let join = t.clips[i].join;
-        let mix = (local as f32 + 1.) / (join.frames as f32 + 1.);
-        if matches!(join.kind, Kind::Dip | Kind::DipWhite) {
+        let mix = join.mix(local);
+        let dip = matches!(join.kind, Kind::Dip | Kind::DipWhite);
+        if dip || mix == 0. || mix == 1. {
             let (visible, hidden) = if mix <= 0.5 {
                 ((i, offset), (i + 1, local))
             } else {
@@ -297,6 +338,9 @@ impl Mixer {
             };
             let image = self.render(t, visible.0, visible.1, dims, slot)?;
             self.warm(t, hidden.0, hidden.1)?;
+            if !dip {
+                return Ok((image, 1));
+            }
             let gain = (2. * mix - 1.).abs();
             let white = join.kind == Kind::DipWhite;
             let (mut pixels, slot) = match image {
@@ -862,7 +906,8 @@ fn transitions_agree_in_rgb_and_subsampled_delivery() {
                     if mix == 0. || mix == 1. {
                         assert_eq!(v, if mix == 0. { 20 } else { 200 });
                     }
-                    if matches!(kind, Kind::Dip | Kind::DipWhite | Kind::Dissolve) {
+                    if kind.camera() || matches!(kind, Kind::Dip | Kind::DipWhite | Kind::Dissolve)
+                    {
                         if mix == 0.5 {
                             let (value, luma) = match kind {
                                 Kind::Dip => (0, 16),
@@ -938,4 +983,56 @@ fn single_image_dips_match_two_image_blending() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "Requires ROSMO_TEST_CLIP"]
+fn matching_overlap_shares_decode_until_the_next_trim() -> Result<()> {
+    use crate::sequence::Join;
+    let file = std::env::var_os("ROSMO_TEST_CLIP").unwrap();
+    let c = Clip::load(file.as_ref())?;
+    let mut left = Segment {
+        source: c.path.clone(),
+        frames: c.frames,
+        fps: c.fps,
+        speed: 1.,
+        curve: vec![],
+        start: 0,
+        end: 20,
+        edit: Edit::new(c.frames).into(),
+        has_audio: c.has_audio,
+        volume: 100.,
+        join: Join {
+            kind: Kind::WhipRight,
+            frames: 9,
+        },
+    };
+    let mut right = left.clone();
+    right.start = 11;
+    right.end = 35;
+    right.join = Join::default();
+    Arc::make_mut(&mut left.edit).camera[1] = -20.;
+    let doc = Timeline {
+        fps: c.fps,
+        clips: vec![left, right],
+        ..Default::default()
+    };
+    doc.validate()?;
+    let mut m = Mixer::default();
+    let dims = (192, 108);
+    for i in [11, 15, 19] {
+        m.frame(&doc, i, dims)?;
+        assert!(Arc::ptr_eq(&m.readers[0].decoder, &m.readers[1].decoder));
+        assert_ne!(
+            m.shown_camera(0, i).unwrap()[1],
+            m.shown_camera(1, i).unwrap()[1]
+        );
+    }
+    let mut changed = doc.clone();
+    changed.clips[1].start += 1;
+    m.update(&doc, &changed);
+    m.frame(&changed, 15, dims)?;
+    assert!(!Arc::ptr_eq(&m.readers[0].decoder, &m.readers[1].decoder));
+    assert!(m.shown_camera(1, 16).is_some());
+    Ok(())
 }

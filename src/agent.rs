@@ -775,19 +775,20 @@ fn timeline(root: &Path, args: &[String]) -> Result<Value> {
             let cut = &t.clips[index];
             let mut e = (*cut.edit).clone();
             t.output.apply(&mut e);
+            let start = t.spans()[index].start;
+            e.transition = t.camera_transition(index, output_frame - start);
             let actual = if e.bank > 0. {
                 e.framed(&media::Clip::load(&cut.source)?.rig, source)
             } else {
                 e.effected(source, e.at(source))
             };
-            let start = t.spans()[index].start;
             let keys: Vec<_> = cut
                 .visible_keys()
                 .iter()
                 .map(|k| json!({"frame":k.0,"output_frame":start+cut.local_frame(k.0,t.fps)}))
                 .collect();
             return Ok(
-                json!({"revision":t.revision,"index":index,"output_frame":output_frame,"frame":source,"speed":cut.speed_at(source as f64),"camera":e.at(source),"render_camera":actual,"render_curvature":e.render_curvature(source),"effect":e.effect_at(source),"bank":e.bank,"keys":keys,"tracked":e.tracking.is_some(),"subjects":subjects(&e),"follow":e.nearby(source).map(|tr|json!({"active":tr.contains(source),"handoff":tr.handoff,"mode":tr.mode,"ease_seconds":tr.ease_seconds,"start":tr.start,"end":tr.end,"smooth":tr.smooth,"offset":tr.offset,"box":tr.overlay_at(&e,source,actual),"gaps":tr.gaps(cut.start,cut.end)}))}),
+                json!({"revision":t.revision,"index":index,"output_frame":output_frame,"frame":source,"speed":cut.speed_at(source as f64),"camera":e.at(source),"render_camera":actual,"render_curvature":e.render_curvature(source),"effect":e.effect_at(source),"transition":e.transition,"bank":e.bank,"keys":keys,"tracked":e.tracking.is_some(),"subjects":subjects(&e),"follow":e.nearby(source).map(|tr|json!({"active":tr.contains(source),"handoff":tr.handoff,"mode":tr.mode,"ease_seconds":tr.ease_seconds,"start":tr.start,"end":tr.end,"smooth":tr.smooth,"offset":tr.offset,"box":tr.overlay_at(&e,source,actual),"gaps":tr.gaps(cut.start,cut.end)}))}),
             );
         }
         ["edit", path] => {

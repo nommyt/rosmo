@@ -56,6 +56,8 @@ Use Command on macOS and Ctrl on Linux for Mod. Shortcuts apply to the current w
 
 ## Check a cut
 
+Select the outgoing shot in Sequence → Clip. Use a Whip or Spin to turn through 360°, Zoom to change the field of view, or Planet and Tunnel to open up the ground or sky. Set the overlap in frames. Play transition includes a short lead and tail, then returns to the middle. For a panorama, use a standard transition.
+
 Check the first and last frame and each side of a transition. Use [ and ] to check the camera path. Check fast pans, poles, people and tree edges in a short export at full resolution. A proxy can hide stitching issues. Listen for clicks and check that a song is still aligned after changing speed.
 
 If motion looks too sudden, increase the distance between camera keys or choose Smooth easing. For a short correction, use Fix here. An amber tracking lane means Rosmo estimated the position. Reacquire on a clear frame before trusting a long gap.

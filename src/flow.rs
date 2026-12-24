@@ -8,6 +8,7 @@ use std::f32::consts::TAU;
 
 const STEP: f32 = 0.002;
 pub(crate) const N: usize = 1024;
+const _: () = assert!(N.is_power_of_two()); // stitch.wgsl ring index mask
 const HALF: usize = 32;
 const W: usize = 2 * HALF + 1;
 const ZERO: usize = 22;
@@ -190,7 +191,13 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&[Prior]>) -> Vec<f32> {
         let error = taps.map(|[a, b]| (a - b).abs().min(0.18));
         for (k, score) in items.iter_mut().enumerate() {
             let x = k as f32 - SEARCH as f32;
-            let edge = |lens: usize| (taps[k + 1][lens] - taps[k + 3][lens]).abs();
+            // A thin branch can have the same background on both sides.
+            // Bound the contrast over the whole footprint of the cut so
+            // opposite slopes cannot cancel each other at its center.
+            let edge = |lens: usize| {
+                let [a, b, c] = [taps[k + 1][lens], taps[k + 2][lens], taps[k + 3][lens]];
+                a.max(b).max(c) - a.min(b).min(c)
+            };
             *score =
                 (error[k] + error[k + 4]) * 0.3 + error[k + 1] + error[k + 3] + 2.4 * error[k + 2];
             *score += 0.9 * (edge(0) + edge(1)).min(0.4);
@@ -706,6 +713,14 @@ fn tangent_shift_wraps_around_the_ring() {
     for d in field {
         assert!((d * RING as f32 / TAU - 2.).abs() < 0.2);
     }
+}
+
+#[test]
+fn cut_avoids_thin_branches_with_identical_backgrounds() {
+    let mut line = [0.8; W];
+    line[HALF] = 0.15;
+    let seam = cut(&vec![[line; 2]; N], &vec![0.; N], None);
+    assert!(seam.iter().all(|v| v.abs() >= STEP * 1.99));
 }
 
 #[test]

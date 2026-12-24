@@ -330,7 +330,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             (1.809017 * pair(1.) + 1.309017 * pair(2.) + 0.690983 * pair(3.) + 0.190983 * pair(4.))
                 / 10.;
         // Ignore sensor noise and reject large, abrupt head movements.
-        let small = (bend / 0.12f32.to_radians()).powi(2);
+        let small = (bend / 0.14f32.to_radians()).powi(2);
         let large = (bend / 1.5f32.to_radians()).powi(2);
         coverage * stable * small / ((1. + small) * (1. + large))
     };
@@ -339,7 +339,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             let lo = i.saturating_sub(step);
             let hi = (i + step).min(raw.len() - 1);
             let velocity = (raw[hi] - raw[lo]) * fps / (hi - lo).max(1) as f32;
-            let rate = velocity / 100f32.to_radians();
+            let rate = velocity / 90f32.to_radians();
             // Let a clear direction reversal contribute up to twice
             // the settled weight before contrast and floor are applied.
             let turn = curvature(i) / (1. + rate * rate);
@@ -354,17 +354,20 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
     // Use fractional-frame phase to keep lag consistent between frame rates.
     let filter = |seconds: f32, delay: f32, robust: bool| {
         let span = (seconds * fps).max(1.);
-        // Give the leading side of the slow window a longer taper.
-        // Compensate for the centroid of the two half cosines so a
-        // steady pan keeps the same delay at every capture rate.
-        let skew = if robust { 0.10 * fps } else { 0. };
-        let radius = (span + skew).ceil() as usize + 1;
-        let lag = delay * fps + skew * (1. - 4. / std::f32::consts::PI.powi(2));
+        let radius = span.ceil() as usize + 1;
+        let lag = delay * fps;
+        // Broaden the shoulders of the slow window without extending
+        // its tails into the next carve. The symmetric sin² term keeps
+        // both the centroid and the zero-slope endpoints intact.
         let weights: Vec<_> = (0..=2 * radius)
             .map(|k| {
                 let phase = k as f32 - radius as f32 + lag.fract();
-                let t = phase / (span + skew * phase.signum());
-                1. + (std::f32::consts::PI * t.clamp(-1., 1.)).cos()
+                let c = (std::f32::consts::PI * (phase / span).clamp(-1., 1.)).cos();
+                if robust {
+                    (1. + c) * (1. + 0.2 * (1. - c))
+                } else {
+                    1. + c
+                }
             })
             .collect();
         (0..raw.len())
@@ -383,7 +386,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             })
             .collect::<Vec<_>>()
     };
-    let slow = filter(2.65, 0.54, true);
+    let slow = filter(2.5, 0.54, true);
     let fast = filter(0.56, 0., false);
     // A long filter alone can point backwards during spins. Limit lag
     // smoothly against a shorter path, without snapping to a gyro spike.

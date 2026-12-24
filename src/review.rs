@@ -88,6 +88,7 @@ pub fn sheet(t: &Timeline, path: &Path, selection: &str, offset: usize) -> Resul
             let source = c.source_frame(f - s.start, t.fps);
             let mut e = (*c.edit).clone();
             t.output.apply(&mut e);
+            e.transition = t.camera_transition(index, f - s.start);
             let actual = mixer
                 .shown_camera(index, source)
                 .context("Missing review camera")?;

@@ -105,9 +105,44 @@ impl Effect {
         let t = (f - self.start) as f32 / (self.end - self.start - 1) as f32;
         self.shape.weight(t) * self.strength / 100.
     }
+}
+impl Kind {
+    pub(crate) fn angle(self) -> f32 {
+        match self {
+            Self::RollLeft | Self::RollRight => 90.,
+            Self::WhipLeft | Self::WhipRight => 135.,
+            _ => 0.,
+        }
+    }
+    fn apply(self, format: u8, mut cam: [f32; 4], w: f32) -> [f32; 4] {
+        match self {
+            Kind::PunchIn => cam[3] = (cam[3] * (1. - 0.55 * w)).max(1.),
+            Kind::PullWide => cam[3] += (176. - cam[3]).max(0.) * w,
+            Kind::RollLeft => cam[2] -= self.angle() * w,
+            Kind::RollRight => cam[2] += self.angle() * w,
+            Kind::WhipLeft => cam[0] = wrap(cam[0] - self.angle() * w),
+            Kind::WhipRight => cam[0] = wrap(cam[0] + self.angle() * w),
+            kind => {
+                let sky = matches!(kind, Kind::SkyTunnel | Kind::TunnelTwist);
+                cam[1] += ((if sky { 90. } else { -90. }) - cam[1]) * w;
+                if matches!(kind, Kind::PlanetTwist | Kind::TunnelTwist) {
+                    cam[2] += 180. * w;
+                }
+                // At full strength the horizon has a radius of one
+                // stereographic unit. Fit it to half the shorter side.
+                let target = if format == 0 {
+                    4. * (32f32 / 9.).atan()
+                } else {
+                    4. * 2f32.atan()
+                };
+                cam[3] += (target.to_degrees() - cam[3]) * w;
+            }
+        }
+        cam
+    }
     fn globe(self) -> bool {
         matches!(
-            self.kind,
+            self,
             Kind::TinyPlanet | Kind::SkyTunnel | Kind::PlanetTwist | Kind::TunnelTwist
         )
     }
@@ -178,53 +213,27 @@ impl Edit {
     /// Apply the effect to a banked camera. Keep the unmodified camera
     /// available for keyframe edits, track baking and reusable views.
     pub fn effected(&self, f: usize, mut cam: [f32; 4]) -> [f32; 4] {
-        if self.format == 3 {
-            return cam;
-        }
-        let Some(fx) = self.effect_at(f) else {
-            return cam;
-        };
-        let w = fx.amount(f);
-        if w == 0. {
-            return cam;
-        }
-        match fx.kind {
-            Kind::PunchIn => cam[3] = (cam[3] * (1. - 0.55 * w)).max(1.),
-            Kind::PullWide => cam[3] += (176. - cam[3]).max(0.) * w,
-            Kind::RollLeft => cam[2] -= 90. * w,
-            Kind::RollRight => cam[2] += 90. * w,
-            Kind::WhipLeft => cam[0] = wrap(cam[0] - 135. * w),
-            Kind::WhipRight => cam[0] = wrap(cam[0] + 135. * w),
-            kind => {
-                let sky = matches!(kind, Kind::SkyTunnel | Kind::TunnelTwist);
-                cam[1] += ((if sky { 90. } else { -90. }) - cam[1]) * w;
-                if matches!(kind, Kind::PlanetTwist | Kind::TunnelTwist) {
-                    cam[2] += 180. * w;
-                }
-                // At full strength the horizon has a radius of one
-                // stereographic unit. Fit it to half the shorter side.
-                let target = if self.format == 0 {
-                    4. * (32f32 / 9.).atan()
-                } else {
-                    4. * 2f32.atan()
-                };
-                cam[3] += (target.to_degrees() - cam[3]) * w;
-            }
+        for (kind, w) in self.layers(f) {
+            cam = kind.apply(self.format, cam, w);
         }
         cam
     }
+    fn layers(&self, f: usize) -> impl Iterator<Item = (Kind, f32)> {
+        let source = self.effect_at(f).map(|fx| (fx.kind, fx.amount(f)));
+        let overlap = self.transition.and_then(|t| t.effect());
+        [source, overlap]
+            .into_iter()
+            .flatten()
+            .filter(move |(_, w)| self.format != 3 && *w > 0.)
+    }
     pub(crate) fn lens(&self, f: usize) -> Lens {
         let mut lens = self.base_lens();
-        if self.format != 3
-            && let Some(fx) = self.effect_at(f)
-            && fx.globe()
-        {
-            let w = fx.amount(f);
-            // Open up the projection ahead of the FOV crossing 180°.
-            // At the apex k=1 gives a stereographic view, with the
-            // landscape-specific edge compression completely removed.
-            lens.curvature += (1. - lens.curvature) * w * (2. - w);
-            lens.action *= 1. - w;
+        for (kind, w) in self.layers(f) {
+            if kind.globe() {
+                // Open the lens ahead of the FOV crossing 180 degrees.
+                lens.curvature += (1. - lens.curvature) * w * (2. - w);
+                lens.action *= 1. - w;
+            }
         }
         lens
     }

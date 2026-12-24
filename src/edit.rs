@@ -19,6 +19,9 @@ pub struct Edit {
     pub bank: f32,
     #[serde(default)]
     pub effects: Vec<crate::effects::Effect>,
+    // Output-time projection lives only on a reader's render copy.
+    #[serde(skip)]
+    pub transition: Option<crate::sequence::CameraTransition>,
     #[serde(default)]
     pub easing: u8,
     #[serde(default)]
@@ -91,6 +94,7 @@ impl Edit {
             action_lens: false,
             bank: 0.,
             effects: vec![],
+            transition: None,
             easing: 0,
             blur: 0,
             color: crate::color::Color::neutral(1),

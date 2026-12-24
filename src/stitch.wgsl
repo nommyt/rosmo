@@ -148,11 +148,22 @@ fn sample_body(body:vec3f)->vec3f{
     if p[1].z>0. {
         let pos=(atan2(body.z,body.x)/6.283185307+1.)*p[1].z;
         let i=u32(pos);let n=u32(p[1].z);
-        let correction=mix(field[i%n],field[(i+1u)%n],fract(pos));
+        // The flow ring always has a power-of-two sample count.
+        let mask=n-1u;
+        let correction=mix(field[i&mask],field[(i+1u)&mask],fract(pos));
         let falloff=smoothstep(0.,0.15,0.19-abs(body.y));
         offset=vec3f(-body.z*correction.z,correction.x,body.x*correction.z)*falloff;
         seam=correction.y;
         bias=correction.w*falloff;
+        // Flow can still move a ray outside the narrow feather. In that
+        // region one lens has unit weight and the other has zero weight.
+        if abs(body.y-seam)>=0.00625 {
+            let j=select(0u,1u,body.y>seam);
+            let sign_y=2.*f32(j)-1.;
+            let d=normalize(matrix(5u+j*3u)*(body+sign_y*offset));
+            if d.z < -0.075 {return grade(vec3f(0.));}
+            return grade(sample_lens(j,d,atan2(length(d.xy),d.z))+vec3f(sign_y*bias));
+        }
     }
     var sum=vec3f(0.);var weight=0.;
     for(var j=0u;j<2u;j++){
