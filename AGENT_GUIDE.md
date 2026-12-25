@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.25
+# Headless editing with rosmo 0.25.1
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -81,9 +81,13 @@ Use `seams PROJECT [START_FRAME] [COUNT]` on a dual-lens recording. The read-onl
 
 Append `--summary` to omit per-frame rows and check up to 1800 consecutive frames. The mean p95 field averages the individual frame percentiles. Compare identical trims, start frames, sample counts and source files. Use the same version for judging two edits.
 
-The read-only `playback PROJECT [START_FRAME] [COUNT]` command runs the full-source monitor with the saved framing, stabilization, flow and color settings. It times the first frame separately, then reports steady throughput and frame times including decode waits, rendering and readback. The first frame is included in count (2–1800, default up to 121). Audio, display refresh and interactive UI work are excluded. The adapter and parallel_lenses fields identify the selected device and decoder path. Use `ROSMO_SERIAL_LENSES=1` before the command to compare the combined decoder.
+The read-only `playback PROJECT [START_FRAME] [COUNT]` command runs the full-source monitor with the saved framing, stabilization, flow and color settings. It times the first frame separately, then reports steady throughput and frame times including decode waits, rendering and readback. The first frame is included in count (2–1800, default up to 121). Audio, display refresh and interactive UI work are excluded. The adapter and parallel_lenses fields identify the selected device and decoder path. Use `ROSMO_SERIAL_LENSES=1` before the command to compare the combined decoder. To compare frame transfer on macOS or Linux, run the same command with `ROSMO_PIPES=1`. This switches both decode and encode to regular pipes and keeps the lens layout unchanged.
 
 The seams report samples 4096 directions on the selected cut in the full-resolution source. The three mean absolute differences compare lens brightness before alignment (`raw_mae`), after geometric correction (`warped_mae`) and after local brightness compensation (`balanced_mae`), scaled by 255. Per-frame `p95` gives the 95th percentile after compensation. The array starts at the requested source frame. Use `worst_frame` for a visual check of the largest mean residual. Uniform areas can score well even with incorrect geometry. Check a moving export for ghosting or flicker. The measurements are internal to Rosmo and do not require a DJI render.
+
+## Change stitching and stabilization per shot
+
+For an OSV timeline shot, use `{"op":"stabilize","index":0,"level":3,"flow":true}`. Supply at least one of `level` (0 Off, 1 Horizon, 2 Lock, 3 Smooth) and `flow` (true for optical flow, false for fixed). Omitted fields keep their values. The clip equivalent is `{"revision":0,"set":{"level":3,"flow":true}}`. Check both fields in `timeline DIR camera OUTPUT_FRAME` or `summary PROJECT FRAME`. Changing the level of a tracked shot needs the original OSV to preserve subject directions. Existing manual keys keep their relative angles.
 
 ## Follow a turn with FPV bank
 

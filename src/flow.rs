@@ -296,8 +296,19 @@ fn cut(strip: &[Row], offsets: &[f32], prev: Option<&[Prior]>) -> Vec<f32> {
         path[i] = (k as f32 - SEARCH as f32) * STEP;
         k = links[i][k] as usize;
     }
+    smooth_cut(&path)
+}
+
+fn smooth_cut(path: &[f32]) -> Vec<f32> {
+    // Smooth the cut around the circular boundary without giving a
+    // distant branch as much influence as the selected center row.
     (0..N)
-        .map(|i| (0..7).map(|n| path[(i + N + n - 3) % N]).sum::<f32>() / 7.)
+        .map(|i| {
+            (0..7)
+                .map(|n| path[(i + N + n - 3) % N] * (4 - n.abs_diff(3)) as f32)
+                .sum::<f32>()
+                / 16.
+        })
         .collect()
 }
 // The calibrated epipolar solve estimates the normal component of
@@ -798,6 +809,19 @@ fn cut_avoids_thin_branches_with_identical_backgrounds() {
     line[HALF] = 0.15;
     let seam = cut(&vec![[line; 2]; N], &vec![0.; N], None);
     assert!(seam.iter().all(|v| v.abs() >= STEP * 1.99));
+}
+
+#[test]
+fn cut_smoothing_preserves_a_local_detour_across_the_ring_origin() {
+    let mut path = vec![0.; N];
+    path[0] = STEP;
+    let seam = smooth_cut(&path);
+    assert!(seam[0] > seam[1] && seam[1] > seam[2] && seam[2] > seam[3]);
+    assert_eq!(seam[4], 0.);
+    for i in 1..=4 {
+        assert_eq!(seam[i], seam[N - i]);
+    }
+    assert!((seam.iter().sum::<f32>() - STEP).abs() < 1e-7);
 }
 
 #[test]

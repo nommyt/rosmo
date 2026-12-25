@@ -1189,7 +1189,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rosmo"
-version = "0.25.0"
+version = "0.25.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1200,6 +1200,7 @@ dependencies = [
  "prost",
  "rayon",
  "rune",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

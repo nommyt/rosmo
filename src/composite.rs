@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::{
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex},
 };
 
@@ -827,17 +827,16 @@ impl Timeline {
         let e = self.output.edit();
         let dims = e.dimensions(false);
         let mut worker = None;
-        let mut enc = media::encoder(&e, false, packed, &self.fps.to_string(), self.fps, |cmd| {
+        let enc = media::encoder(&e, false, packed, &self.fps.to_string(), self.fps, |cmd| {
             self.audio_graph(cmd, None, &mut worker)
         })?;
-        let mut process = Process(enc.arg(temp.path()).stdin(Stdio::piped()).spawn()?);
-        drop(enc);
+        let (mut process, input) = media::start_encoder(enc, temp.path())?;
         let mut mixer = Mixer {
             deep: true,
             ..Default::default()
         };
         let spans = self.spans();
-        media::pump(process.0.stdin.take().unwrap(), packed, total, |f, slot| {
+        media::pump(input, packed, total, |f, slot| {
             ensure!(progress(f), "Export canceled");
             mixer.compose(self, &spans, f, dims, slot)
         })?;

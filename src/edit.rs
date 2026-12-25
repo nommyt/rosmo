@@ -93,6 +93,16 @@ impl Default for Sound {
     }
 }
 impl Edit {
+    /// Keep every subject in world space when changing the gyro basis.
+    pub fn set_level(&mut self, rig: &crate::djmd::Rig, level: u8) {
+        if self.level != level {
+            for track in self.tracking.iter_mut().chain(&mut self.more_tracks) {
+                track.rebase(rig, self.level, level);
+            }
+            self.level = level;
+        }
+    }
+
     pub fn new(frames: usize) -> Self {
         Self {
             marks: vec![],

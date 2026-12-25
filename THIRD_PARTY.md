@@ -30,3 +30,6 @@ under the [MIT license](licenses/wsola-MIT.txt). On macOS and Linux,
 [command-fds](https://github.com/google/command-fds/) passes a streaming audio pipe
 to FFmpeg under [Apache 2.0](licenses/command-fds-Apache-2.0.txt). It uses
 [nix](https://github.com/nix-rust/nix) under the [MIT license](licenses/nix-MIT.txt).
+
+[rustix](https://github.com/bytecodealliance/rustix) configures local socket buffers
+under the [MIT license](licenses/rustix-MIT.txt).

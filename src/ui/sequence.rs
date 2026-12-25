@@ -555,6 +555,13 @@ pub fn inspector(s: &State, h: f32) -> El {
             pane = pane.child(fx::panel(s))
         }
         3 => {
+            if !st.selecting
+                && s.job.is_none()
+                && let Some((index, _)) = t.locate(st.frame, st.index)
+                && t.clips[index].is_osv()
+            {
+                pane = stabilization_controls(pane, &t.clips[index].edit, Some(index));
+            }
             if let Some((index, seed)) = t.locate(st.frame, st.index)
                 && s.job.is_none()
                 && t.output.format != 3

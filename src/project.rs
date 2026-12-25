@@ -266,11 +266,8 @@ impl Project {
                 e.more_tracks = others;
             }
             e.validate(c.frames)?;
-            if e.level != level {
-                for t in e.tracking.iter_mut().chain(&mut e.more_tracks) {
-                    t.rebase(&c.rig, level, e.level);
-                }
-            }
+            let next_level = std::mem::replace(&mut e.level, level);
+            e.set_level(&c.rig, next_level);
         }
         if let Some(marks) = patch.marks {
             for change in marks {

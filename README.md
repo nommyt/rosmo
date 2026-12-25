@@ -1,4 +1,4 @@
-# rosmo 0.25
+# rosmo 0.25.1
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -24,7 +24,7 @@ Optical flow steers the seam away from narrow branches even when both sides have
 
 In **Clip editor → Frame**, choose **Optical flow** and **Smooth** for a ride with broad changes in direction. Smooth gives extra weight to the ends of turns when the camera slows down. It suppresses sudden head movements and limits lag on fast spins. Use **Horizon** for a more immediate response to steering or **Lock** for a fixed compass direction relative to the first frame. Choose **Smooth** before saving a gyro view to reuse that response on the next ride. Check tree edges and nearby subjects in a short full-resolution export. Use **Fixed** to compare a difficult seam. Existing Horizon projects keep their original heading behavior.
 
-Smooth uses a raised cosine window over unwrapped heading. Rapid glances get less weight in the long window so they have less effect on travel direction. It follows turns with about 0.54 seconds of delay and limits lag in fast spins. Gravity correction still uses the current frame. Smooth edits and saved views from earlier versions pick up the new response when rendered again. Recheck the board position and any local fixes before delivery. The other stabilization modes keep their previous paths.
+Smooth uses a raised cosine window over unwrapped heading. Rapid glances get less weight in the long window so they have less effect on travel direction. The filter checks 200 ms on either side of a pause to tell a pause during a turn from small motions while standing still. It follows turns with about 0.54 seconds of delay and limits lag in fast spins. Gravity correction still uses the current frame. Smooth edits and saved views from earlier versions pick up the new response when rendered again. Recheck the board position and any local fixes before delivery. The other stabilization modes keep their previous paths.
 
 At the moving lens boundary Rosmo refines both components of displacement together. Rosmo now samples brightness across the whole overlap strip and limits how much isolated edges can shift the brightness of neighboring snow. This helps when a branch, sleeve or board edge crosses the cut diagonally. It cannot recover a surface hidden from both lenses. Check the original-resolution result and compare Fixed if an object passes very close to the camera.
 
@@ -52,7 +52,9 @@ For dual-lens Osmo footage, **Auto tilt** starts from the same preset and analyz
 
 ## Reframe a sequence shot
 
-Open **Sequence → Camera**. The inspector follows the shot under the playhead. At a transition select the clip you want to adjust. These edits belong to that occurrence of the recording. Other copies and the original clip edit stay unchanged.
+Open **Sequence → Camera**. On OSV shots the numbered stitching panel switches between Fixed and Optical flow. Choose Off, Horizon, Lock or Smooth for that shot. Each shot keeps its own settings, including after a split. Changing the gyro mode projects tracked subjects into the new view. Manual keyframe angles stay relative to the selected mode.
+
+The inspector follows the shot under the playhead. At a transition select the clip you want to adjust. These edits belong to that occurrence of the recording. Other copies and the original clip edit stay unchanged.
 
 - Drag the picture to look around. Scroll or pinch to zoom. Use the sliders for pan, tilt, roll and field of view. A drag previews the view while the movie continues playing and writes one key at release. A drag across a cut is discarded. For a moving shot, anchor the starting view with **K** before changing the angle later. A single key holds across the shot.
 - **K** adds or removes the current key. Drag a diamond on the camera lane to move it inside its trim without crossing another key. Use **[** and **]** to jump between keys, or zoom the timeline to separate nearby diamonds. Retimed shots can skip source frames, so the lane shows each key at the closest displayed frame.
@@ -161,7 +163,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.25.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.25.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 
@@ -202,6 +204,8 @@ The **Source** button switches between original-lens playback and a lighter prox
 | 9:16 | 1440 × 2560 | 2160 × 3840 | 720 × 1280 |
 | 1:1 | 2048 × 2048 | 2880 × 2880 | 864 × 864 |
 | 360° | 3072 × 1536 | 4096 × 2048 | 1536 × 768 |
+
+On macOS and Linux, Rosmo uses buffered local socket pairs to move full-resolution video frames between FFmpeg and the renderer. These streams stay inside the machine. No listening port is opened. If setup fails, Rosmo falls back to ordinary pipes. Use `ROSMO_PIPES=1 rosmo` to force pipes for comparison.
 
 Rosmo decodes matched, constant-rate, limited-range BT.709 Osmo lenses in parallel during source playback and export. Two bounded readers feed the GPU without joining the images on the CPU. This uses two FFmpeg processes per active source. On systems with limited decoding resources, launch with `ROSMO_SERIAL_LENSES=1 rosmo` to use one process per source. Proxy, single-frame, unmatched and RGB inputs retain their existing decode paths.
 

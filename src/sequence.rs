@@ -115,6 +115,12 @@ fn default_audio() -> bool {
     true
 }
 impl Segment {
+    pub fn is_osv(&self) -> bool {
+        self.source
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("osv"))
+    }
+
     /// A straight split has no discontinuity in source time. Camera and
     /// grading changes affect rendering but do not interrupt decoding.
     pub(crate) fn continues_into(&self, next: &Self) -> bool {
@@ -527,6 +533,11 @@ pub enum Change {
     RemoveKeyframe {
         index: usize,
         frame: usize,
+    },
+    Stabilize {
+        index: usize,
+        level: Option<u8>,
+        flow: Option<bool>,
     },
     Bank {
         index: usize,
@@ -1101,6 +1112,38 @@ impl Timeline {
                     "Choose a pair of keys inside this shot"
                 );
                 edit.connect(frame, curve)?;
+            }
+            Change::Stabilize { index, level, flow } => {
+                clip(index)?;
+                ensure!(level.is_some() || flow.is_some(), "Supply level or flow");
+                ensure!(
+                    level.is_none_or(|v| v <= 3),
+                    "Stabilization level must be 0–3"
+                );
+                let shot = &mut self.clips[index];
+                ensure!(
+                    shot.is_osv(),
+                    "Stitching and stabilization require an OSV shot"
+                );
+                if let Some(level) = level
+                    && level != shot.edit.level
+                {
+                    // Ordinary cuts need no file access. A tracked shot needs
+                    // the original poses to preserve all subject directions.
+                    if shot.edit.tracking.is_some() {
+                        let c = crate::media::Clip::load(&shot.source)?;
+                        ensure!(
+                            c.frames == shot.frames && (c.fps - shot.fps).abs() < 0.001,
+                            "Shot timing has changed"
+                        );
+                        Arc::make_mut(&mut shot.edit).set_level(&c.rig, level);
+                    } else {
+                        Arc::make_mut(&mut shot.edit).level = level;
+                    }
+                }
+                if let Some(flow) = flow {
+                    Arc::make_mut(&mut shot.edit).flow = flow;
+                }
             }
             Change::Bank { index, strength } => {
                 clip(index)?;

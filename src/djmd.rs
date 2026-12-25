@@ -357,7 +357,15 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             // vibration doesn't pull the view off the travel direction.
             let at_rest = 1. / (1. + (velocity / 4f32.to_radians()).powi(2));
             let moving = weight(wide);
-            moving + at_rest * (weight(1.25 * short) - moving)
+            // A short pause inside a longer turn is more informative
+            // than a stationary wobble. Compare the unwrapped heading
+            // across 400 ms, tapering to the available symmetric span.
+            let span = (0.2 * fps).round().max(1.) as usize;
+            let r = span.min(i).min(raw.len() - 1 - i);
+            let sweep = (raw[i + r] - raw[i - r]) * fps / (2 * span) as f32;
+            let progress = 1. - 1. / (1. + (sweep / 4f32.to_radians()).powi(2));
+            let apex = weight((1.25 + 0.375 * progress) * short);
+            moving + at_rest * (apex - moving)
         })
         .collect();
     // A raised cosine has zero slope at both ends of its support.
@@ -452,6 +460,29 @@ fn smooth_rejects_brief_head_motion() {
     heading[145..155].fill(0.5);
     let path = smooth_heading(&heading, &heading, 30.);
     assert!(path.iter().all(|x| (0.0..0.08).contains(x)));
+}
+
+#[test]
+fn smooth_stays_symmetric_through_a_pause_in_a_pan() {
+    // The two directions must follow mirrored paths even on short clips
+    // where the 400 ms sweep window extends past a boundary.
+    for hz in [24., 30., 60., 120.] {
+        for n in [2, 11, 50, 241] {
+            let raw: Vec<_> = (0..n)
+                .map(|i| {
+                    let t = (i as f32 - (n / 2) as f32) / hz;
+                    0.35 * (t - (5. * t).sin() / 5.)
+                })
+                .collect();
+            let reverse: Vec<_> = raw.iter().map(|x| -x).collect();
+            let a = smooth_heading(&raw, &raw, hz);
+            let b = smooth_heading(&reverse, &reverse, hz);
+            for (&left, &right) in a.iter().zip(&b) {
+                assert!((left + right).abs() < 1e-6);
+                assert!((raw[0]..=raw[n - 1]).contains(&left));
+            }
+        }
+    }
 }
 
 #[test]

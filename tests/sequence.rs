@@ -817,6 +817,40 @@ fn tracking_seeds_match_output_and_reject_blends() {
 }
 
 #[test]
+fn stabilization_changes_only_the_selected_osv_shot() -> anyhow::Result<()> {
+    let mut t = Timeline::default();
+    let mut a = segment(30., 60);
+    a.source = "Ride.OSV".into();
+    std::sync::Arc::make_mut(&mut a.edit).set_camera(32, [14., -30., 0., 116.], true);
+    t.insert(0, a)?;
+    t.change(Change::Split {
+        index: 0,
+        frame: 26,
+    })?;
+    let original = t.clips[0].edit.clone();
+    let change = |i, level, flow| Change::Stabilize {
+        index: i,
+        level,
+        flow,
+    };
+    t.change(change(1, Some(3), None))?;
+    assert!(t.clips[1].edit.flow);
+    t.change(change(1, None, Some(false)))?;
+    assert_eq!(t.clips[1].edit.level, 3);
+    assert!(!t.clips[1].edit.flow);
+    assert_eq!(t.clips[1].edit.keys, original.keys);
+    assert_eq!(t.clips[0].edit, original);
+    assert_eq!(t.total(), 60);
+    assert!(t.change(change(1, Some(4), Some(true))).is_err());
+    assert!(!t.clips[1].edit.flow);
+    assert!(t.change(change(1, None, None)).is_err());
+    assert!(t.change(change(2, Some(1), None)).is_err());
+    t.clips[1].source = "flat.MOV".into();
+    assert!(t.change(change(1, Some(1), Some(true))).is_err());
+    Ok(())
+}
+
+#[test]
 fn turn_banking_is_independent_per_shot_and_preserves_camera_keys() {
     let mut t = Timeline::default();
     t.insert(0, segment(30., 120)).unwrap();

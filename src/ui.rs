@@ -723,6 +723,64 @@ fn library(s: &State, h: f32, w: f32, height: f32) -> El {
         .child(list)
 }
 
+fn stabilization_controls(p: El, edit: &rosmo::edit::Edit, shot: Option<usize>) -> El {
+    let title = shot
+        .map(|i| format!("Shot {:02}   ·   Stitching", i + 1))
+        .unwrap_or_else(|| "Stitching".to_owned());
+    p.child(line())
+        .child(heading(&title))
+        .child(segment(
+            "stitch",
+            ["Fixed", "Optical flow"],
+            edit.flow as u8,
+            move |s, i| {
+                let flow = i == 1;
+                if let Some(index) = shot {
+                    if s.studio
+                        .doc
+                        .clips
+                        .get(index)
+                        .is_some_and(|c| c.edit.flow != flow)
+                    {
+                        s.studio.change(rosmo::sequence::Change::Stabilize {
+                            index,
+                            level: None,
+                            flow: Some(flow),
+                        });
+                    }
+                } else if s.edit.flow != flow {
+                    s.change(|e| e.flow = flow)
+                }
+            },
+        ))
+        .child(heading("Stabilization"))
+        .child(segment(
+            "stab",
+            ["Off", "Horizon", "Lock", "Smooth"],
+            edit.level,
+            move |s, i| {
+                if let Some(index) = shot {
+                    if s.studio
+                        .doc
+                        .clips
+                        .get(index)
+                        .is_some_and(|c| c.edit.level != i)
+                    {
+                        s.studio.change(rosmo::sequence::Change::Stabilize {
+                            index,
+                            level: Some(i),
+                            flow: None,
+                        });
+                    }
+                } else if s.edit.level != i
+                    && let Some(c) = s.clip.clone()
+                {
+                    s.change(|e| e.set_level(&c.rig, i))
+                }
+            },
+        ))
+}
+
 fn segment<const N: usize>(
     id: &'static str,
     options: [&str; N],
@@ -1208,32 +1266,7 @@ fn reframe(s: &State) -> El {
         p = p.child(line()).child(view_controls(s));
     }
     if s.clip.as_ref().is_some_and(|c| c.rig.projection == 0.) {
-        p = p
-            .child(line())
-            .child(heading("Stitching"))
-            .child(segment(
-                "stitch",
-                ["Fixed", "Optical flow"],
-                s.edit.flow as u8,
-                |s, i| s.change(|e| e.flow = i == 1),
-            ))
-            .child(heading("Stabilization"))
-            .child(segment(
-                "stab",
-                ["Off", "Horizon", "Lock", "Smooth"],
-                s.edit.level,
-                |s, i| {
-                    let Some(c) = s.clip.clone() else { return };
-                    s.change(|e| {
-                        if e.level != i {
-                            for t in e.tracking.iter_mut().chain(&mut e.more_tracks) {
-                                t.rebase(&c.rig, e.level, i)
-                            }
-                        }
-                        e.level = i;
-                    })
-                },
-            ));
+        p = stabilization_controls(p, &s.edit, None);
     } else {
         p = p.child(label(
             if s.clip.as_ref().is_some_and(|c| c.rig.projection < 0.) {

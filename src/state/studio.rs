@@ -526,6 +526,7 @@ impl Studio {
         if let Change::CameraMove { index, .. }
         | Change::CameraEffect { index, .. }
         | Change::Connection { index, .. }
+        | Change::Stabilize { index, .. }
         | Change::Bank { index, .. }
         | Change::Follow { index, .. }
         | Change::BakeTrack { index }
@@ -672,6 +673,8 @@ impl Studio {
         self.live = None;
         let action = if matches!(op, Change::CameraEffect { .. }) {
             Action::Edit("Camera effect")
+        } else if matches!(op, Change::Stabilize { .. }) {
+            Action::Edit("Stitching and stabilization")
         } else if matches!(op, Change::Connection { .. }) {
             Action::Edit("Camera curve")
         } else if merge {

@@ -232,6 +232,37 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+// A single original lens feeds 27 MB per frame to the renderer.
+// An anonymous socket pair gives FFmpeg room to keep writing while the
+// reader is running on another core. Keep the ordinary pipe as a fallback.
+#[cfg(unix)]
+fn frame_stream() -> Option<(File, File)> {
+    use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    if std::env::var_os("ROSMO_PIPES").is_some() {
+        return None;
+    }
+    let (rx, tx) = UnixStream::pair().ok()?;
+    set_socket_recv_buffer_size(&rx, 256 * 1024).ok()?;
+    set_socket_send_buffer_size(&tx, 256 * 1024).ok()?;
+    Some((OwnedFd::from(rx).into(), OwnedFd::from(tx).into()))
+}
+
+pub(crate) fn start_encoder(
+    mut command: Command,
+    path: &Path,
+) -> Result<(Process, Box<dyn Write + Send>)> {
+    command.arg(path);
+    #[cfg(unix)]
+    if let Some((rx, tx)) = frame_stream() {
+        let child = Process(command.stdin(rx).spawn()?);
+        return Ok((child, Box::new(tx)));
+    }
+    let mut child = Process(command.stdin(Stdio::piped()).spawn()?);
+    let input = child.0.stdin.take().unwrap();
+    Ok((child, Box::new(input)))
+}
+
 // Reusable frame slots. A blocked writer exits when its receiver
 // goes away. Dropping Process interrupts a pending read on a seek.
 struct Prefetch {
@@ -239,7 +270,7 @@ struct Prefetch {
     spare: mpsc::SyncSender<Vec<u8>>,
 }
 impl Prefetch {
-    fn start(mut pipe: std::process::ChildStdout, bytes: usize, ahead: bool) -> Self {
+    fn start(mut pipe: impl Read + Send + 'static, bytes: usize, ahead: bool) -> Self {
         let (send, ready) = mpsc::sync_channel(1);
         let (spare, slots) = mpsc::sync_channel(1 + usize::from(ahead));
         if ahead {
@@ -393,7 +424,16 @@ impl Decoder {
         let p010 = original && c.native_709 && std::env::var_os("ROSMO_RGB").is_none();
         let dual =
             p010 && !still && c.matched_tracks && std::env::var_os("ROSMO_SERIAL_LENSES").is_none();
-        let spawn = |lens: Option<usize>| -> Result<Process> {
+        let bytes = side
+            * side
+            * if dual {
+                3
+            } else if p010 || !deep {
+                6
+            } else {
+                12
+            };
+        let spawn = |lens: Option<usize>| -> Result<(Process, Option<Prefetch>)> {
             let mut cmd = ffmpeg();
             if cfg!(target_os = "macos") && !proxy && std::env::var_os("ROSMO_CPU").is_none() {
                 cmd.args(["-hwaccel", "videotoolbox"]);
@@ -438,40 +478,32 @@ impl Decoder {
             if still {
                 cmd.args(["-frames:v", "1"]);
             }
-            let child = cmd
-                .args([
-                    "-filter_complex",
-                    &filter,
-                    "-map",
-                    "[out]",
-                    "-threads:v",
-                    "1",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
-                .stdout(Stdio::piped())
-                .spawn()?;
-            Ok(Process(child))
+            cmd.args([
+                "-filter_complex",
+                &filter,
+                "-map",
+                "[out]",
+                "-threads:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            let streaming = original && !still;
+            #[cfg(unix)]
+            if streaming && let Some((rx, tx)) = frame_stream() {
+                let child = Process(cmd.stdout(tx).spawn()?);
+                return Ok((child, Some(Prefetch::start(rx, bytes, dual))));
+            }
+            let mut child = Process(cmd.stdout(Stdio::piped()).spawn()?);
+            let reader =
+                streaming.then(|| Prefetch::start(child.0.stdout.take().unwrap(), bytes, dual));
+            Ok((child, reader))
         };
-        // Pair the two bounded readers in advance(), avoiding the CPU
-        // hstack and retaining the same total frame allocation.
-        let bytes = side
-            * side
-            * if dual {
-                3
-            } else if p010 || !deep {
-                6
-            } else {
-                12
-            };
-        let mut child = spawn(dual.then_some(0))?;
-        let prefetch = (original && !still)
-            .then(|| Prefetch::start(child.0.stdout.take().unwrap(), bytes, dual));
+        let (child, prefetch) = spawn(dual.then_some(0))?;
         let right = if dual {
-            let mut other = spawn(Some(1))?;
-            let input = Prefetch::start(other.0.stdout.take().unwrap(), bytes, true);
-            Some((other, input))
+            let (other, input) = spawn(Some(1))?;
+            Some((other, input.context("No right lens reader")?))
         } else {
             None
         };
@@ -936,46 +968,41 @@ pub fn encode(
         Decoder::new(c, edit.start, true)?
     };
     let packed = crate::gpu::can_encode(dec.frame.bytes(), (w, h), edit.hevc, lut);
-    let mut enc = encoder(edit, preview, packed, &c.rate, c.fps, |enc| {
+    let enc = encoder(edit, preview, packed, &c.rate, c.fps, |enc| {
         crate::audio::mix(enc, c, edit, edit.start, false)
     })?;
-    let mut proc = Process(enc.arg(temp.path()).stdin(Stdio::piped()).spawn()?);
-    pump(
-        proc.0.stdin.take().unwrap(),
-        packed,
-        edit.end - edit.start,
-        |offset, slot| {
-            ensure!(progress(offset), "Export canceled");
-            let f = edit.start + offset;
-            dec.advance(f)?;
-            let output = if let Some(mut slot) = slot {
-                let flow = crate::gpu::prepare_flow(
-                    &mut dec.motion,
-                    &dec.frame,
-                    &c.rig,
-                    f,
-                    edit.flow,
-                    Some(&mut slot),
-                );
-                Delivery::Gpu(Box::new(slot.submit(&crate::video::Render {
-                    frame: &dec.frame,
-                    rig: &c.rig,
-                    f,
-                    e: edit,
-                    lut,
-                    dims: (w, h),
-                    flow,
-                })?))
-            } else {
-                let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
-                Delivery::Bytes(
-                    dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow),
-                    None,
-                )
-            };
-            Ok((output, 1))
-        },
-    )?;
+    let (mut proc, input) = start_encoder(enc, temp.path())?;
+    pump(input, packed, edit.end - edit.start, |offset, slot| {
+        ensure!(progress(offset), "Export canceled");
+        let f = edit.start + offset;
+        dec.advance(f)?;
+        let output = if let Some(mut slot) = slot {
+            let flow = crate::gpu::prepare_flow(
+                &mut dec.motion,
+                &dec.frame,
+                &c.rig,
+                f,
+                edit.flow,
+                Some(&mut slot),
+            );
+            Delivery::Gpu(Box::new(slot.submit(&crate::video::Render {
+                frame: &dec.frame,
+                rig: &c.rig,
+                f,
+                e: edit,
+                lut,
+                dims: (w, h),
+                flow,
+            })?))
+        } else {
+            let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
+            Delivery::Bytes(
+                dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow),
+                None,
+            )
+        };
+        Ok((output, 1))
+    })?;
     ensure!(proc.0.wait()?.success(), "FFmpeg encode failed");
     if !progress(edit.end - edit.start) {
         bail!("Export canceled")
@@ -1059,6 +1086,38 @@ pub(crate) fn tag_panorama(mut file: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn buffered_prefetch_keeps_frame_boundaries_and_rejects_short_reads() -> Result<()> {
+        let Some((rx, mut tx)) = frame_stream() else {
+            return Ok(());
+        };
+        // Cross the socket capacity and fragment both frames on purpose.
+        let size = 512 * 1024 + 7;
+        let reader = Prefetch::start(rx, size, true);
+        let writer = std::thread::spawn(move || -> std::io::Result<()> {
+            for value in [15u8, 93] {
+                for part in vec![value; size].chunks(4093) {
+                    tx.write_all(part)?;
+                }
+            }
+            tx.write_all(&[1; 17])
+        });
+        for value in [15u8, 93] {
+            let data = reader.ready.recv()??;
+            assert_eq!(data, vec![value; size]);
+            if value == 15 {
+                reader.spare.send(data).unwrap();
+            }
+        }
+        writer.join().unwrap()?;
+        assert_eq!(
+            reader.ready.recv()?.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
+
     /// Compare final YUV planes before lossy compression. Set
     /// ROSMO_TEST_PROJECT to audit a whole real edit on a GPU.
     #[test]

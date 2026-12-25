@@ -56,6 +56,7 @@ fn runner(cwd: &std::path::Path) -> impl Fn(&[&str], Option<Value>, bool) -> Val
     move |args: &[&str], body: Option<Value>, ok: bool| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rosmo"))
             .current_dir(cwd)
+            .env("XDG_DATA_HOME", cwd.join("data"))
             .arg("agent")
             .args(args)
             .stdin(Stdio::piped())
@@ -222,6 +223,36 @@ fn track_lift_repairs() {
     let second = run(&["summary", doc, "15"], None, true);
     assert_eq!(second["tracking"]["handoff"], "cut");
     assert_eq!(second["tracking"]["smooth"], 80.);
+    let shot = cwd.join(doc);
+    let root = cwd.join("stabilized");
+    fs::create_dir(&root).unwrap();
+    let root = root.to_str().unwrap();
+    run(
+        &["folder", root, second["source"].as_str().unwrap()],
+        None,
+        true,
+    );
+    run(
+        &["timeline", root, "edit", "-"],
+        Some(json!({"revision":0,"ops":[
+            {"op":"add","project":shot},{"op":"stabilize","index":0,"level":2,"flow":false},
+            {"op":"stabilize","index":0,"level":3}
+        ]})),
+        true,
+    );
+    let view = run(&["timeline", root, "camera", "15"], None, true);
+    assert_eq!(view["level"], 3);
+    assert_eq!(view["flow"], false);
+    assert_eq!(view["subjects"], second["subjects"]);
+    assert_eq!(view["follow"]["handoff"], "cut");
+    for (a, b) in view["camera"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(second["camera"].as_array().unwrap())
+    {
+        assert!((a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 0.001);
+    }
     run(
         &["edit", doc, "-"],
         Some(json!({"revision":10,"set":{"tracking":null}})),
