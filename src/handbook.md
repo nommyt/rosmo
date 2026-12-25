@@ -27,6 +27,9 @@ Use Command on macOS and Ctrl on Linux for Mod. Shortcuts apply to the current w
 | − / + | Zoom the timeline around the playhead |
 | 0 | Fit the timeline |
 | M | Toggle audio monitoring |
+| P | Add a marker at the current frame |
+| Shift + P | Open or close Markers |
+| Comma / Period | Previous or next marker |
 | Mod + 1, 2, 3, 4 | Switch inspector tabs in screen order |
 | Mod + E | Show export settings |
 | Mod + Z / Mod + Shift + Z | Undo / redo |

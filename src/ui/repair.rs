@@ -5,7 +5,7 @@ use super::*;
 use rosmo::track::{Tool, Track};
 pub(super) const AMBER: u32 = 0xffb961;
 
-fn arm(s: &mut State, shot: Option<usize>, tool: Tool) {
+pub(super) fn arm(s: &mut State, shot: Option<usize>, tool: Tool) {
     if let Some(i) = shot {
         s.studio.arm_subject(i, tool)
     } else {
@@ -135,6 +135,13 @@ pub(super) fn panel(s: &State, shot: Option<usize>, track: &Track) -> El {
                     );
                 },
             ));
+    }
+    if !gaps.is_empty() {
+        pane = pane.child(btn(
+            "review-gaps",
+            "Review tracking gaps",
+            markers::queue::open,
+        ));
     }
     let x = |f: usize| TRACK * (f.clamp(start, end) - start) as f32 / (end - start) as f32;
     let mark = s

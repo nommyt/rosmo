@@ -131,6 +131,8 @@ fn sequence_cli() {
         {"op":"split","index":0,"frame":12},{"op":"move","index":2,"to":1},{"op":"trim","index":2,"end":21},
         {"op":"transition","index":0,"kind":"dissolve","frames":5},{"op":"transition","index":1,"kind":"dip","frames":3},
         {"op":"music","path":"music.wav","start":0.25,"duration":1.0,"offset":0.1,"fade_out":0.1},
+        {"op":"mark","mark":{"frame":3,"label":"Beat"}},
+        {"op":"mark","index":1,"mark":{"frame":1,"label":"Cut","color":"mint"}},
         {"op":"output","size":0,"quality":0}]});
     let report = run(&edit, Some(batch.clone()), true);
     assert_eq!(report["frames"], 37);
@@ -173,6 +175,11 @@ fn sequence_cli() {
     run(&["export", file], None, false);
     let check = run(&["verify", file, "--decode"], None, true);
     assert_eq!(check["ok"], true, "{check}");
+    let marks = run(&["review", "marks.png", "marks"], None, true);
+    assert_eq!(marks["samples"][0][0], 3);
+    assert_eq!(marks["samples"][1][0], report["markers"][1]["output"]);
+    assert_eq!(run(&["gaps"], None, true)["gaps"], json!([]));
+    run(&["review", "gaps.png", "gaps"], None, false);
     let sheet = run(&["review", "shots.png", "cuts"], None, true);
     assert_eq!(sheet["samples"][2][1].as_array().unwrap().len(), 2);
     run(&["review", "shots.png", "cuts"], None, false);
@@ -1184,5 +1191,166 @@ fn detached_layers_survive_picture_changes_and_restore_legacy_music() -> anyhow:
     assert_eq!(t.layer(0).unwrap().offset, 2.);
     t.change(Change::RemoveAudio { lane: 0 })?;
     assert_eq!(t.audio_layers().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn shot_markers_follow_the_visible_source_clock_and_cuts() -> anyhow::Result<()> {
+    use rosmo::markers::{Color, Mark};
+    let mut t = Timeline::default();
+    t.insert(0, segment(30., 100))?;
+    t.insert(1, segment(60., 300))?;
+    t.change(Change::Trim {
+        index: 1,
+        start: Some(12),
+        end: Some(240),
+    })?;
+    t.change(Change::Transition {
+        index: 0,
+        frames: 10,
+        kind: Kind::Dissolve,
+    })?;
+    let change = |index, frame| Change::Mark {
+        index,
+        mark: Mark {
+            frame,
+            label: Some("Turn".into()),
+            color: Some(Color::Blue),
+            ..Default::default()
+        },
+    };
+    t.change(change(None, 90))?;
+    t.change(change(Some(1), 12))?;
+    t.change(change(Some(1), 123))?;
+    assert_eq!(
+        t.markers().iter().map(|p| p.output).collect::<Vec<_>>(),
+        [90, 90, 146]
+    );
+    t.change(serde_json::from_value(
+        json!({"op":"speed_ramp","index":1,"points":[[12,0.5],[45,2.0],[240,0.75]]}),
+    )?)?;
+    let marked = t.markers()[2].output;
+    assert_eq!(marked, 90 + t.clips[1].local_frame(123, 30.));
+    let total = t.total();
+    t.change(Change::Split {
+        index: 1,
+        frame: 123,
+    })?;
+    assert_eq!(t.total(), total);
+    assert_eq!(t.markers().len(), 3);
+    assert_eq!(t.markers()[2].index, Some(2));
+    assert_eq!(t.markers()[2].marker.frame, 123);
+    t.change(Change::Duplicate { index: 2 })?;
+    t.change(Change::Mark {
+        index: Some(2),
+        mark: Mark {
+            frame: 123,
+            to: Some(168),
+            ..Default::default()
+        },
+    })?;
+    assert_eq!(t.clips[3].visible_marks()[0].frame, 123);
+    assert_eq!(t.clips[2].visible_marks()[0].color, Color::Blue);
+    assert_eq!(t.clips[2].visible_marks()[0].label, "Turn");
+    t.change(Change::Move { index: 2, to: 0 })?;
+    assert_eq!(t.markers()[0].index, Some(0));
+    assert_eq!(t.marks[0].frame, 90);
+    Ok(())
+}
+
+#[test]
+fn highlight_cuts_merge_ranges_preserve_automation_and_reject_broken_joins() -> anyhow::Result<()> {
+    use rosmo::markers::{Color, Mark};
+    let mut t = Timeline::default();
+    let mut source = segment(30., 210);
+    source.start = 20;
+    source.end = 200;
+    let e = std::sync::Arc::make_mut(&mut source.edit);
+    e.set_camera(110, [4., 8., 0., 95.], true);
+    for frame in [5, 20, 35, 66, 100, 190, 201] {
+        Mark {
+            frame,
+            color: Some(if frame == 100 {
+                Color::Rose
+            } else {
+                Color::Blue
+            }),
+            ..Default::default()
+        }
+        .apply(&mut e.marks, 0..210)?;
+    }
+    assert_eq!(
+        source.highlights(10, 20, Some(Color::Blue)),
+        [20..87, 180..200]
+    );
+    t.insert(0, source)?;
+    t.insert(1, segment(30., 60))?;
+    t.change(Change::Transition {
+        index: 0,
+        frames: 15,
+        kind: Kind::Dissolve,
+    })?;
+    let snapshot = serde_json::to_value(&t)?;
+    let extract = |color, before| Change::Highlights {
+        index: 0,
+        before,
+        after: 20,
+        color: Some(color),
+    };
+    assert!(t.change(extract(Color::Mint, 10)).is_err());
+    assert!(t.change(extract(Color::Blue, 1)).is_err());
+    assert_eq!(snapshot, serde_json::to_value(&t)?);
+    t.change(extract(Color::Blue, 10))?;
+    assert_eq!(t.clips.len(), 3);
+    assert_eq!(t.clips[0].join.frames, 0);
+    assert_eq!(t.clips[1].join.frames, 15);
+    assert_eq!(t.clips[0].edit.at(110), [4., 8., 0., 95.]);
+    assert_eq!(t.clips[1].visible_marks()[0].frame, 190);
+    assert!(std::sync::Arc::ptr_eq(&t.clips[0].edit, &t.clips[1].edit));
+    Ok(())
+}
+
+#[test]
+fn tracking_queue_skips_invisible_estimates_and_maps_repeated_frames() -> anyhow::Result<()> {
+    let mut t = Timeline::default();
+    t.insert(0, segment(30., 30))?;
+    let mut c = segment(30., 60);
+    let mut samples = vec![[0., 0., 1., 1.]; 60];
+    for f in [3, 12, 13, 14, 18, 41, 42, 43, 44, 45, 46, 47, 48, 49] {
+        samples[f][3] = 0.;
+    }
+    std::sync::Arc::make_mut(&mut c.edit).tracking =
+        Some(rosmo::track::Track::world(0, samples, 30.));
+    c.start = 10;
+    c.end = 46;
+    t.insert(1, c)?;
+    t.change(Change::Transition {
+        index: 0,
+        kind: Kind::Dissolve,
+        frames: 3,
+    })?;
+    for speed in [0.25, 1., 4.] {
+        t.change(Change::Speed { index: 1, speed })?;
+        let gaps = t.tracking_gaps();
+        let mut covered = Vec::new();
+        for g in &gaps {
+            assert_eq!(g.index, Some(1));
+            assert_eq!(g.subject, 0);
+            assert_eq!(t.locate(g.frame, 1), Some((1, g.seed)));
+            assert!((g.source[0]..g.source[1]).contains(&g.seed));
+            covered.extend(g.range[0]..g.range[1]);
+        }
+        let expected: Vec<_> = (27..t.total())
+            .filter(|&f| {
+                t.clips[1]
+                    .edit
+                    .tracking
+                    .as_ref()
+                    .unwrap()
+                    .estimated(t.locate(f, 1).unwrap().1)
+            })
+            .collect();
+        assert_eq!(covered, expected);
+    }
     Ok(())
 }

@@ -1,6 +1,7 @@
 pub(crate) mod connection;
 mod fx;
 pub mod guide;
+pub(crate) mod markers;
 mod repair;
 mod sequence;
 use crate::{
@@ -33,6 +34,7 @@ macro_rules! glyph{
         static $name:Icon=Icon{name:stringify!($name),view:24.,body:concat!(r#"<path fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.8" d=""#,$path,r#""/>"#)};
     }
 }
+glyph!(FLAG, "M5 21V4m0 1c5-5 9 4 15-1v10c-6 5-10-4-15 1");
 glyph!(
     LOGO,
     "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M2 12c2-8 18-8 20 0C20 20 4 20 2 12Zm10-10c-7 4-7 16 0 20 7-4 7-16 0-20Z"
@@ -508,30 +510,48 @@ fn header(s: &State) -> El {
         .child(spacer());
     if s.studio.active {
         bar = bar
-            .child(btn("seq-history", "History", |s| s.studio.toggle_history()))
+            .child(btn("seq-history", "History", |s| {
+                s.markers = Default::default();
+                s.studio.toggle_history()
+            }))
             .child(spacer())
-            .child(btn("seq-reload", "Reload", |s| s.studio.reload()))
-            .child(tool("seq-undo", "Undo", &UNDO, |s| s.studio.restore(false)))
-            .child(tool("seq-redo", "Redo", &REDO, |s| s.studio.restore(true)));
+            .child(btn("seq-reload", "Reload", |s| {
+                s.markers = Default::default();
+                s.studio.reload()
+            }))
+            .child(tool("seq-undo", "Undo", &UNDO, |s| {
+                s.markers = Default::default();
+                s.studio.restore(false)
+            }))
+            .child(tool("seq-redo", "Redo", &REDO, |s| {
+                s.markers = Default::default();
+                s.studio.restore(true)
+            }));
     } else if let Some(clip) = &s.clip {
-        bar =
-            bar.child(label(project_title(&clip.path, 22), 13., 550., LIGHT))
-                .child(spacer())
-                .child(
-                    tool("undo", "Undo", &UNDO, |s| s.restore(false))
-                        .opacity(if s.undo.is_empty() { 0.35 } else { 1. }),
-                )
-                .child(
-                    tool("redo", "Redo", &REDO, |s| s.restore(true))
-                        .opacity(if s.redo.is_empty() { 0.35 } else { 1. }),
-                )
-                .child(el().w(1.).h(20.).mx(5.).fill(c(LINE)))
-                .child(
-                    base("photo", "Save current frame")
-                        .w(34.)
-                        .child(icon(&CAM, 17.).color(c(LIGHT)))
-                        .on_press(|s: &mut State, tx: &mut Tx| export_dialog(s, tx, true)),
-                );
+        bar = bar
+            .child(label(project_title(&clip.path, 22), 13., 550., LIGHT))
+            .child(spacer())
+            .child(
+                tool("undo", "Undo", &UNDO, |s| {
+                    s.markers = Default::default();
+                    s.restore(false)
+                })
+                .opacity(if s.undo.is_empty() { 0.35 } else { 1. }),
+            )
+            .child(
+                tool("redo", "Redo", &REDO, |s| {
+                    s.markers = Default::default();
+                    s.restore(true)
+                })
+                .opacity(if s.redo.is_empty() { 0.35 } else { 1. }),
+            )
+            .child(el().w(1.).h(20.).mx(5.).fill(c(LINE)))
+            .child(
+                base("photo", "Save current frame")
+                    .w(34.)
+                    .child(icon(&CAM, 17.).color(c(LIGHT)))
+                    .on_press(|s: &mut State, tx: &mut Tx| export_dialog(s, tx, true)),
+            );
     }
     if let Some(job) = &s.job {
         if job.still {
@@ -2311,6 +2331,7 @@ fn timeline(s: &State, w: f32) -> El {
         .child(tool("forward", "Next frame", &NEXT, |s| {
             s.seek(s.frame + 1)
         }))
+        .child(markers::button(s))
         .child(tool("add-key", "Toggle keyframe", &KEY, State::keyframe))
         .child(spacer())
         .child(btn("zoom_out", "−", |s| s.scale_time(false)))
@@ -2369,9 +2390,10 @@ fn timeline(s: &State, w: f32) -> El {
                 .fill(c(LIGHT)),
         );
         return col()
-            .size(w, 84.)
+            .size(w, 84. + markers::height(s))
             .fill(c(PANEL))
             .child(controls)
+            .child(markers::ribbon(s, width))
             .child(el().px(20.).child(strip));
     }
     let mut track = el()
@@ -2434,6 +2456,11 @@ fn timeline(s: &State, w: f32) -> El {
             }
             let [base, len, origin, _] = d.data_rect;
             let moved = (origin + d.dx / d.w * len).round() as usize;
+            let moved = if d.data >= 10. || matches!(d.data as usize, 1 | 2 | 6 | 7) {
+                markers::snap(s, moved, d.w)
+            } else {
+                moved
+            };
             let f = (base + d.x / d.w * len).round() as usize;
             let mode = d.data as usize;
             if matches!(mode,1..=3|6|7|10..) && d.dx.abs() > 1. && d.data_rect[3] == 0. {
@@ -2721,7 +2748,7 @@ fn timeline(s: &State, w: f32) -> El {
             clip.seconds(e.end - e.start)
         )
     };
-    col().size(w,222.+extra).fill(c(PANEL)).child(controls)
+    col().size(w,222.+extra+markers::height(s)).fill(c(PANEL)).child(controls).child(markers::ribbon(s,width))
         .child(el().px(20.).child(track))
         .child(row().h(34.).center_y().px(20.).child(label(status.chars().take(98).collect::<String>(),11.,500.,DIM)).child(spacer()).child(label("Space   Play / pause      I   In      O   Out      K   Keyframe      B   Compare",11.,450.,DIM)))
 }
@@ -2737,9 +2764,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let panel = if multi {
         h - 62. - sequence::height(s)
     } else if s.clip.is_some() && s.focus && s.edit.format == 1 {
-        h - 146.
+        h - 146. - markers::height(s)
     } else {
-        h - 284. - track_height(s)
+        h - 284. - track_height(s) - markers::height(s)
     };
     let mut main = col()
         .size(w, h)
@@ -2755,7 +2782,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 } else {
                     monitor(s, w - LEFT - RIGHT, panel)
                 })
-                .child(if multi {
+                .child(if s.markers.open {
+                    markers::inspector(s, panel)
+                } else if multi {
                     sequence::inspector(s, panel)
                 } else {
                     inspector(s, panel)
@@ -2794,7 +2823,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .px(8.)
         .py(8.)
         .gap(3.)
-        .absolute(x.clamp(4., w - 216.), y.clamp(4., h - 270.))
+        .absolute(x.clamp(4., w - 216.), y.clamp(4., h - 304.))
         .radius(10.)
         .fill(c(PANEL))
         .border(1., c(LINE))
@@ -2804,6 +2833,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             MINT,
         ))
         .child(line())
+        .child(action("menu-marker", "Add marker    P", |s, f| {
+            s.seek(f);
+            s.markers.open = true;
+            markers::add(s)
+        }))
         .child(action(
             "menu-key",
             if s.edit.tracking_at(f) {

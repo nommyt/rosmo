@@ -13,6 +13,7 @@ pub mod guide;
 pub mod guided;
 pub mod history;
 pub mod library;
+pub mod markers;
 pub mod media;
 pub mod pov;
 pub mod project;

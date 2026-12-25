@@ -6,7 +6,7 @@ use rosmo::{
     sequence::{Change, Kind},
 };
 pub fn height(s: &State) -> f32 {
-    246. + fx::extra(s) + sound::extra(s)
+    246. + fx::extra(s) + sound::extra(s) + markers::height(s)
 }
 fn short(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -892,6 +892,12 @@ fn drag(s: &mut State, d: &mut Drag) {
     {
         return fx::drag(s, d);
     }
+    let snap_key = if d.data == 7. && d.dx.abs() >= 3. {
+        let x = s.studio.left + (d.x.clamp(0., d.w) / d.w * s.studio.span() as f32) as usize;
+        Some(markers::snap(s, x, d.w))
+    } else {
+        None
+    };
     let st = &mut s.studio;
     if d.cancelled || d.escaped {
         st.ghost = None;
@@ -1059,7 +1065,9 @@ fn drag(s: &mut State, d: &mut Drag) {
         let target = if d.dx.abs() < 3. {
             old
         } else {
-            f.clamp(spans[i].start, spans[i].end - 1)
+            snap_key
+                .unwrap_or(f)
+                .clamp(spans[i].start, spans[i].end - 1)
         };
         let to = c.source_frame(target - spans[i].start, st.doc.fps);
         match d.phase {
@@ -1190,6 +1198,7 @@ pub fn timeline(s: &State, w: f32) -> El {
             s.studio.seek(s.studio.frame + 1)
         }))
         .child(spacer())
+        .child(markers::button(s))
         .child(tool("sequence-key", "Toggle camera key (K)", &KEY, |s| {
             s.studio.camera_key(false)
         }))
@@ -1454,6 +1463,6 @@ pub fn timeline(s: &State, w: f32) -> El {
                 .saturating_sub(span / 2)
                 .min(total.saturating_sub(span));
         });
-    col().size(w,height(s)).fill(c(PANEL)).child(controls).child(col().px(20.).gap(4.).child(bar).child(pan)
+    col().size(w,height(s)).fill(c(PANEL)).child(controls).child(markers::ribbon(s,width)).child(col().px(20.).gap(4.).child(bar).child(pan)
         .child(label("Drag clips to reorder    ·    S to split    ·    Drag diamonds to retime    ·    [  ] to jump between keys",11.,450.,DIM)))
 }

@@ -1,4 +1,4 @@
-# rosmo 0.24.1
+# rosmo 0.25
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -64,6 +64,22 @@ Open **Sequence → Camera**. The inspector follows the shot under the playhead.
 - For a tracked shot choose **Convert all tracks to keys** to sample the path every five source frames. This removes tracking from the sequence snapshot. Undo restores the track. Use a flat output aspect ratio to edit camera keys.
 
 Straight splits of the same recording at the same speed share the running decoder and optical flow history. The renderer applies each shot's own camera and color settings. Camera audio runs continuously across compatible cuts at equal volume.
+
+## Mark moments and cut highlights
+
+Press **P** as the video plays. The flag beside the transport opens **Markers**. Comma and period jump to the previous and next flag. Click a flag, type a name, choose a color and press **Save marker**. Drag a flag to move it, with snapping near the playhead, other flags and cuts. Camera keys snap to flags. Choose **Remove** to delete the selected flag. The clip preview’s right-click menu also adds a marker.
+
+- A **clip marker** belongs to a source frame. Adding the clip to a sequence copies its current markers with the rest of its edit. Changes to the original after insertion stay in the clip editor.
+- In Sequence use **Shot** to mark the picture under the playhead, including during playback. Shot flags move with the shot and follow speed ramps, trims and splits. A skipped frame appears at the closest displayed sample. Duplicated shots can be edited independently.
+- Use **Timeline** for an absolute cue such as a beat. This is the default in Sequence. Cues stay in place across picture edits. Cues beyond a shortened sequence return if the sequence grows again.
+
+To build a rough cut, put shot flags on the moments to keep. Position the playhead on the shot, choose **All shot marks** or the selected color, then set **Before** and **After** in source seconds. **Keep cuts** replaces that shot with editable highlights in source order. It combines touching ranges, preserves the camera, speed, color and subject paths, and keeps transitions to neighboring shots when there is enough material. Detached audio layers stay at their original times. Undo restores the whole shot. Use Rosmo 0.25 or later for marked projects.
+
+## Review tracking gaps
+
+In **Markers**, choose **Review tracking gaps** for all tracked shots. You can also open it from Subject tracking. Sort estimated intervals by duration or time, then select a row. Times refer to the current editor’s clock. The source frame numbers identify the original samples. **Play context** plays a short window around the midpoint and returns to it. Scrub to a clear frame within the interval. Choose **Correct position** for a local adjustment or **Reacquire** to search the interval, then draw the subject box.
+
+These intervals are positions estimated between matches or from the existing path. A nonzero confidence can still refer to the wrong person. Review the pictures, especially after an occlusion. A speed change can repeat or omit a source frame. The sequence list counts only estimates actually shown.
 
 ## Preview and export transitions
 
@@ -145,7 +161,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.24.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.25.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

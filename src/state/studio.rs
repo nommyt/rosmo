@@ -537,6 +537,7 @@ impl Studio {
         let mut t = (*self.doc).clone();
         let (index, jump) = match &op {
             Change::Move { to, .. } => (*to, true),
+            Change::Highlights { index, .. } => (*index, true),
             Change::Duplicate { index } | Change::Split { index, .. } => (*index + 1, true),
             Change::Remove { index } => (*index, true),
             _ => (self.index, false),
@@ -556,9 +557,12 @@ impl Studio {
                     | Change::Music { .. }
                     | Change::ClearMusic
             );
+        let marker = matches!(op, Change::Mark { .. });
         let color_only = matches!(&op, Change::Grade { .. } | Change::CopyColor { .. });
         let label = match &op {
             Change::Grade { .. } => "Grade shot",
+            Change::Mark { .. } => "Marker",
+            Change::Highlights { .. } => "Keep highlights",
             Change::CopyColor { .. } => "Copy color",
             Change::Duplicate { .. } => "Duplicate shot",
             Change::Remove { .. } => "Remove shot",
@@ -584,7 +588,16 @@ impl Studio {
         {
             self.message = e.to_string();
         } else {
-            if sound {
+            if marker {
+                // A marker does not change a pixel or a sample. Do not
+                // interrupt the playback clock, monitoring or decoder.
+                self.message.clear();
+                self.history = None;
+                self.doc = t.into();
+                if self.pending {
+                    self.refresh();
+                }
+            } else if sound {
                 self.message.clear();
                 self.history = None;
                 self.lane = if appending {
@@ -899,6 +912,7 @@ impl State {
         }
     }
     pub fn workspace(&mut self, on: bool) {
+        self.markers = Default::default();
         self.studio.cancel_selection();
         self.pause();
         self.flush();

@@ -122,6 +122,7 @@ pub struct TrackMark {
 }
 
 pub struct State {
+    pub markers: crate::ui::markers::Panel,
     pub guide: Option<crate::ui::guide::Guide>,
     pub studio: studio::Studio,
     pub project: Option<PathBuf>,
@@ -283,6 +284,7 @@ impl State {
             projects: true,
             recent: library::recent(),
             guide: None,
+            markers: Default::default(),
             project_name: rune::TextEdit::new(""),
             project_parent: None,
             project_error: String::new(),
@@ -484,6 +486,7 @@ impl State {
         let same = self.project.as_ref() == Some(&folder.root);
         let sequence = same && self.studio.active;
         if !same {
+            self.markers = Default::default();
             self.studio = studio::Studio::new(folder.root.clone(), self.headless);
         }
         self.project = Some(folder.root);
@@ -564,6 +567,7 @@ impl State {
         self.loading = i < self.items.len();
         self.selected = self.loading.then_some(i);
         self.request_cover(i);
+        self.markers = Default::default();
         self.clip = None;
         self.strip = (0..12).map(|_| Pixels::new()).collect();
         self.frame = 0;
@@ -1386,6 +1390,7 @@ impl State {
         self.redo.clear();
     }
     pub fn changed(&mut self) {
+        self.markers.review = None;
         self.before = false;
         self.dirty = Some(Instant::now());
         self.refresh()
@@ -1445,6 +1450,7 @@ impl State {
         let lut = doc.lut()?;
         self.pause();
         self.begin();
+        self.markers = Default::default();
         self.edit = doc.edit;
         self.lut = lut;
         self.music_len = 0.;
@@ -1566,7 +1572,12 @@ impl State {
         if !multi && self.clip.is_none() {
             return false;
         }
+        if k.key == Key::Escape && self.markers.open {
+            self.markers = Default::default();
+            return true;
+        }
         if k.is_command('z') {
+            self.markers = Default::default();
             if multi {
                 self.studio.restore(k.mods.shift)
             } else {
@@ -1604,6 +1615,7 @@ impl State {
             .position(|&n| k.is_command(n))
             .or_else(|| k.is_command('e').then_some(3))
         {
+            self.markers = Default::default();
             if multi {
                 self.studio.history = None;
                 self.studio.tab = [0, 3, 1, 2][i]
@@ -1654,6 +1666,21 @@ impl State {
         } else {
             String::new()
         };
+        match text.as_str() {
+            "p" if k.mods.shift => {
+                crate::ui::markers::toggle(self);
+                return true;
+            }
+            "p" => {
+                crate::ui::markers::add(self);
+                return true;
+            }
+            "," | "." => {
+                crate::ui::markers::jump(self, text == ".");
+                return true;
+            }
+            _ => {}
+        }
         if matches!(text.as_str(), "=" | "+" | "-" | "0") {
             let more = matches!(text.as_str(), "=" | "+");
             if multi {
@@ -1667,6 +1694,10 @@ impl State {
                 }
                 self.scale_time(more);
             }
+            return true;
+        }
+        if self.markers.open && matches!(k.key, Key::Delete | Key::Backspace) {
+            // Never delete a video shot from inside the marker inspector.
             return true;
         }
         if multi {

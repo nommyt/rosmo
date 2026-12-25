@@ -313,6 +313,8 @@ impl Settings {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Timeline {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<crate::markers::Marker>,
     pub version: u8,
     pub revision: u64,
     pub fps: f64,
@@ -329,6 +331,7 @@ impl Default for Timeline {
             revision: 0,
             fps: 30.,
             clips: vec![],
+            marks: vec![],
             music: None,
             more_music: vec![],
             output: Settings::from_edit(&Edit::new(1)),
@@ -444,6 +447,16 @@ impl CameraMove {
 #[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
+    Mark {
+        index: Option<usize>,
+        mark: crate::markers::Mark,
+    },
+    Highlights {
+        index: usize,
+        before: usize,
+        after: usize,
+        color: Option<crate::markers::Color>,
+    },
     Trim {
         index: usize,
         start: Option<usize>,
@@ -676,6 +689,9 @@ impl Timeline {
             self.version == 1 && (1.0..=240.).contains(&self.fps) && self.clips.len() <= 512,
             "Invalid timeline version, rate or clip count"
         );
+        // Absolute cues can sit beyond a shortened timeline. They
+        // become visible again when the sequence grows.
+        crate::markers::validate(&self.marks, usize::MAX)?;
         self.output.edit().validate(1)?;
         let mut incoming = 0;
         for (i, c) in self.clips.iter().enumerate() {
@@ -862,6 +878,13 @@ impl Timeline {
             Ok(())
         };
         match op {
+            Change::Mark { index, mark } => self.mark(index, mark)?,
+            Change::Highlights {
+                index,
+                before,
+                after,
+                color,
+            } => self.keep_highlights(index, before, after, color)?,
             Change::Trim { index, start, end } => {
                 clip(index)?;
                 let c = &mut self.clips[index];

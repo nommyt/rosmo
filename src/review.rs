@@ -4,6 +4,75 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// A contiguous estimate in the active trim. Range and frame use the
+/// visible clock. Source and seed always address the unretimed recording.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct Gap {
+    pub index: Option<usize>,
+    pub subject: usize,
+    pub source: [usize; 2],
+    pub range: [usize; 2],
+    pub frame: usize,
+    pub seed: usize,
+}
+impl Gap {
+    pub fn frames(&self) -> usize {
+        self.range[1] - self.range[0]
+    }
+}
+
+fn intervals(
+    e: &crate::edit::Edit,
+    start: usize,
+    end: usize,
+) -> impl Iterator<Item = (usize, [usize; 2])> + '_ {
+    e.subjects()
+        .enumerate()
+        .flat_map(move |(i, t)| t.gaps(start, end).into_iter().map(move |range| (i, range)))
+}
+
+pub fn clip_gaps(e: &crate::edit::Edit) -> Vec<Gap> {
+    intervals(e, e.start, e.end)
+        .map(|(subject, source)| {
+            let frame = source[0] + (source[1] - source[0]) / 2;
+            Gap {
+                index: None,
+                subject,
+                source,
+                range: source,
+                frame,
+                seed: frame,
+            }
+        })
+        .collect()
+}
+
+impl Timeline {
+    pub fn tracking_gaps(&self) -> Vec<Gap> {
+        let mut gaps = Vec::new();
+        for (i, (part, span)) in self.clips.iter().zip(self.spans()).enumerate() {
+            for (subject, source) in intervals(&part.edit, part.start, part.end) {
+                // Skipped samples cannot cause visible gaps. Keep repeats
+                // when calculating severity in output time.
+                let Some(r) = part.output_range(source[0]..source[1], self.fps) else {
+                    continue;
+                };
+                let mid = r.start + r.len() / 2;
+                gaps.push(Gap {
+                    index: Some(i),
+                    subject,
+                    source,
+                    range: [span.start + r.start, span.start + r.end],
+                    frame: span.start + mid,
+                    seed: part.source_frame(mid, self.fps),
+                });
+            }
+        }
+        gaps.sort_by_key(|g| g.range[0]);
+        gaps
+    }
+}
+
 fn choose(t: &Timeline, selection: &str, offset: usize) -> Result<Vec<usize>> {
     let total = t.total();
     ensure!(total > 0, "Empty timeline");
@@ -17,6 +86,17 @@ fn choose(t: &Timeline, selection: &str, offset: usize) -> Result<Vec<usize>> {
             ensure!(f < total, "Frame outside trim");
             frames.push(f);
         }
+    } else if selection == "gaps" {
+        let mut gaps = t.tracking_gaps();
+        ensure!(
+            !gaps.is_empty(),
+            "No estimated tracking intervals in this edit"
+        );
+        gaps.sort_by_key(|g| std::cmp::Reverse(g.frames()));
+        frames.extend(gaps.iter().take(36).map(|g| g.frame));
+    } else if selection == "marks" {
+        frames.extend(t.markers().into_iter().map(|m| m.output));
+        ensure!(!frames.is_empty(), "No visible markers within this trim");
     } else if selection == "cuts" {
         frames.push(0);
         for (i, p) in t.spans().iter().enumerate().skip(1) {

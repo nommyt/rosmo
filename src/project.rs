@@ -22,6 +22,7 @@ pub struct Project {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
+    pub marks: Option<Vec<crate::markers::Mark>>,
     pub note: Option<String>,
     pub revision: u64,
     pub preset: Option<String>,
@@ -269,6 +270,11 @@ impl Project {
                 for t in e.tracking.iter_mut().chain(&mut e.more_tracks) {
                     t.rebase(&c.rig, level, e.level);
                 }
+            }
+        }
+        if let Some(marks) = patch.marks {
+            for change in marks {
+                change.apply(&mut e.marks, 0..c.frames)?;
             }
         }
         if let Some(path) = patch.track_file {

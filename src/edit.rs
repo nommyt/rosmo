@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Edit {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<crate::markers::Marker>,
     #[serde(default)]
     pub color: crate::color::Color,
     #[serde(default = "yes")]
@@ -93,6 +95,7 @@ impl Default for Sound {
 impl Edit {
     pub fn new(frames: usize) -> Self {
         Self {
+            marks: vec![],
             flow: true,
             curvature: 0.,
             action_lens: false,
@@ -127,6 +130,7 @@ impl Edit {
         connection::check(keys, curves)
     }
     pub fn validate(&self, frames: usize) -> Result<()> {
+        crate::markers::validate(&self.marks, frames)?;
         ensure!(
             self.start < self.end
                 && self.end <= frames

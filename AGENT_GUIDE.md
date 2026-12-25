@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.24.1
+# Headless editing with rosmo 0.25
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -254,6 +254,38 @@ rosmo agent timeline "$dir" still 52 preview.png
 - `keyframe` inserts or replaces a source frame. Omit `camera` to hold the interpolated view. A camera array contains pan, tilt, roll and horizontal field of view in degrees using the output lens. Add a positive `radius` in source frames for local return keys. On a portrait timeline the snapshot adopts the converted portrait lens on first insertion.
 - `move_keyframe` uses absolute source frames for both `frame` and `to`. Crossing another key or leaving the trim fails the batch. `remove_keyframe` requires `index` and an existing source `frame`.
 - Camera keys can be edited inside manual gaps. To edit a tracked frame explicitly request `{"op":"bake_track","index":0}` before editing. This replaces tracking with sampled camera keys on that snapshot. Choose a reframed output before editing a 360° panorama.
+
+## Mark highlights with the CLI
+
+Use `agent edit PROJECT -` to send one or more changes in `marks`. Source frames are absolute and zero-based. Use the current revision from `agent summary PROJECT`. For a clip with at least 241 frames try
+
+```json
+{"revision":0,"marks":[
+  {"frame":60,"color":"mint","label":"Approach"},
+  {"frame":210,"color":"mint","label":"Exit"}
+]}
+```
+
+In a fresh sequence whose project folder already includes the recording, send this to `agent timeline DIR edit -`. The first shot inherits the saved source flags. Without an index, a mark belongs to the timeline and uses an output frame. With an index, the mark belongs to that shot and uses an absolute source frame.
+
+```json
+{"revision":0,"ops":[
+  {"op":"add","project":"ride.rosmo"},
+  {"op":"mark","index":0,"mark":{"frame":60,"to":62}},
+  {"op":"highlights","index":0,"before":30,"after":30,"color":"mint"},
+  {"op":"mark","mark":{"frame":0,"label":"Downbeat","color":"rose"}}
+]}
+```
+
+Marker changes use `frame`, optional `label` (one line, 80 characters), and optional `color` (amber, mint, blue, rose or violet). Reusing a frame updates just the supplied fields. Move with `to`. A collision fails the batch. Use `{"frame":62,"remove":true}` to delete one marker. Timeline show includes the absolute cues in `marks`, each clip’s visible source marks and all visible positions in `markers` with output frame, shot index or null, original frame, color and label.
+
+Highlights includes the marked frame, plus `before` and `after` source frames, clipped to the shot. Omit color to include all shot marks. Overlapping or adjacent ranges merge. Review the new indexes before editing downstream shots. Existing independent audio and absolute timeline cues remain fixed. Use `agent review PROJECT marks.png marks` or `agent timeline DIR review marks.png marks` for up to 36 distinct visible times.
+
+## Audit a subject path
+
+Use `agent gaps PROJECT` or `agent timeline DIR gaps` to list contiguous estimated intervals across all active subjects. The `range` is half-open in the returned clock, and `frame` is its center. The `source` interval and `seed` refer to the original footage. The sequence command also returns the shot index and omits gaps skipped by retiming. Indices start at zero.
+
+Generate a contact sheet with `agent review PROJECT gaps.png gaps` or `agent timeline DIR review gaps.png gaps`. It shows up to 36 longest gaps at their displayed midpoints, in time order. Coincident centers share a tile. Check the visible subject and use the repair commands at a clear frame. The list reports estimated samples. It cannot detect every incorrect identity. Rerun it after repair.
 
 ## Edit audio layers
 

@@ -249,6 +249,36 @@ fn agent_workflow() {
         true,
     );
     let shot = run(&["summary", "ride.rosmo"], None, true);
+    run(&["init", source, "moments.rosmo"], None, true);
+    let log = run(
+        &["edit", "moments.rosmo", "-"],
+        Some(
+            json!({"revision":0,"set":{"start":10,"end":30},"marks":[{"frame":15,"label":"Gate"},{"frame":12,"color":"rose"},{"frame":15,"to":23}]}),
+        ),
+        true,
+    );
+    assert_eq!(log["marks"][1]["frame"], 23);
+    assert_eq!(log["marks"][1]["label"], "Gate");
+    run(
+        &["edit", "moments.rosmo", "-"],
+        Some(json!({"revision":1,"marks":[{"frame":12,"label":"Changed"},{"frame":23,"to":12}]})),
+        false,
+    );
+    assert_eq!(
+        run(&["summary", "moments.rosmo"], None, true)["marks"],
+        log["marks"]
+    );
+    let review = run(
+        &["review", "moments.rosmo", "flags.png", "marks"],
+        None,
+        true,
+    );
+    assert_eq!(review["samples"][0][0], 12);
+    assert_eq!(review["samples"][1][0], 23);
+    assert_eq!(
+        run(&["gaps", "moments.rosmo"], None, true)["gaps"],
+        json!([])
+    );
     assert_eq!(shot["camera"], json!([0.0, -47.0, 0.0, 170.0]));
     assert_eq!(shot["level"], 3);
     let report = run(&["seams", "ride.rosmo", "1", "2"], None, true);
