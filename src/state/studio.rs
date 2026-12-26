@@ -27,6 +27,7 @@ pub struct CurveEditor {
 pub struct Studio {
     pub curve: CurveEditor,
     root: PathBuf,
+    pub captions: Option<crate::ui::captions::Panel>,
     pub active: bool,
     pub doc: Arc<Timeline>,
     pub index: usize,
@@ -119,6 +120,7 @@ impl Studio {
             root,
             curve: CurveEditor::default(),
             headless,
+            captions: None,
             active: false,
             doc: Arc::default(),
             index: 0,
@@ -153,6 +155,7 @@ impl Studio {
         }
     }
     pub fn toggle_history(&mut self) {
+        self.captions = None;
         if self.history.take().is_none() {
             self.read_history();
         }
@@ -168,6 +171,7 @@ impl Studio {
         }
     }
     pub fn reload(&mut self) {
+        self.captions = None;
         self.stop();
         match Timeline::open(&self.root) {
             Ok(t) => {
@@ -504,6 +508,7 @@ impl Studio {
         self.refresh()
     }
     pub fn restore(&mut self, redo: bool) {
+        self.captions = None;
         let mut t = (*self.doc).clone();
         if let Err(e) = t.save_action(&self.root, if redo { Action::Redo } else { Action::Undo }) {
             self.message = e.to_string();
@@ -559,9 +564,25 @@ impl Studio {
                     | Change::ClearMusic
             );
         let marker = matches!(op, Change::Mark { .. });
-        let color_only = matches!(&op, Change::Grade { .. } | Change::CopyColor { .. });
+        let visual_only = matches!(
+            &op,
+            Change::Grade { .. }
+                | Change::CopyColor { .. }
+                | Change::Caption { .. }
+                | Change::SplitCaption { .. }
+                | Change::RemoveCaption { .. }
+                | Change::CaptionVisibility { .. }
+                | Change::CaptionStyle { .. }
+                | Change::ImportSrt { .. }
+        );
         let label = match &op {
             Change::Grade { .. } => "Grade shot",
+            Change::Caption { .. } => "Edit caption",
+            Change::SplitCaption { .. } => "Split caption",
+            Change::RemoveCaption { .. } => "Remove caption",
+            Change::CaptionVisibility { .. } => "Caption visibility",
+            Change::CaptionStyle { .. } => "Style captions",
+            Change::ImportSrt { .. } => "Import subtitles",
             Change::Mark { .. } => "Marker",
             Change::Highlights { .. } => "Keep highlights",
             Change::CopyColor { .. } => "Copy color",
@@ -619,7 +640,7 @@ impl Studio {
                 if self.pending {
                     self.refresh();
                 }
-            } else if color_only {
+            } else if visual_only {
                 self.message.clear();
                 self.wheel = None;
                 self.doc = t.into();

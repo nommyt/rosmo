@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.25.1
+# Headless editing with rosmo 0.26
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -35,6 +35,29 @@ rosmo agent timeline . redo 13
 ```
 
 Substitute the current revision for every write. The first history row is the next action. Diff compares the current file with the next undo target, or the next redo target when requested. It returns up to 32 changes using JSON pointers. Large arrays and arrays of different lengths show counts and the first differing index. Follow up with query if truncated. Undo and redo each advance the revision. A new edit after undo clears redo. Each document retains up to 50 snapshots or 256 MiB. An edit patch or timeline batch may include a top-level note of up to 100 characters for its history label. Keep the hidden history folder beside the document. Media stays external.
+
+## Time captions with the CLI
+
+Use the revision and output frame rate from `rosmo agent timeline DIRECTORY show`. This example needs an existing sequence of at least 60 frames with revision 2.
+
+```sh
+rosmo agent timeline "$project" edit - <<'JSON'
+{"revision":2,"ops":[
+  {"op":"caption","cue":{"start":0,"end":60,"text":"Tree line","style":{"look":"title","size":8,"y":20}}},
+  {"op":"split_caption","start":0,"frame":30},
+  {"op":"caption","from":30,"cue":{"start":32,"end":60,"text":"Look through the turn"}}
+]}
+JSON
+rosmo agent timeline "$project" camera 40
+rosmo agent timeline "$project" review frames.png captions
+rosmo agent timeline "$project" srt words.srt
+```
+
+The single lane uses inclusive start and exclusive end on the output clock. Cues stay at those times across shot edits. A split copies the text and style. Use the old start as `from` to replace or move a cue. Use `{"op":"remove_caption","start":32}` to delete it. Cues must fit and cannot overlap. Each can contain 1–400 characters across up to six nonempty lines.
+
+- `{"op":"caption_style","style":{"look":"outline","size":6,"y":75}}` updates all cues. Choose `box`, `outline`, `yellow`, `title` or `mono`. Size uses 3–12 percent of the shorter dimension and y places the center 5–95 percent down the picture. Defaults are box, 5 and 80.
+- `{"op":"import_srt","path":"words.srt","replace":true}` replaces the lane. Omit replace to merge. Optional `style` applies to imported cues. Paths resolve from the working directory. Use UTF-8, at most 4 MB and 10,000 cues. Timestamps round to sequence frames.
+- `{"op":"caption_visibility","visible":false}` skips burned-in captions. Panorama output always skips them. The camera response includes the timed cue and effective `captions_visible`. Review samples up to 36 visible cues. The separate SRT command works even when hidden, clips at sequence end, drops styling and refuses to overwrite files.
 
 ## Grade a sequence
 

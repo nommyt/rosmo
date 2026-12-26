@@ -1572,6 +1572,9 @@ impl State {
         if !multi && self.clip.is_none() {
             return false;
         }
+        if multi && k.key == Key::Escape && self.studio.captions.take().is_some() {
+            return true;
+        }
         if k.key == Key::Escape && self.markers.open {
             self.markers = Default::default();
             return true;
@@ -1667,6 +1670,10 @@ impl State {
             String::new()
         };
         match text.as_str() {
+            "c" if multi && !k.mods.shift => {
+                crate::ui::captions::toggle(self);
+                return true;
+            }
             "p" if k.mods.shift => {
                 crate::ui::markers::toggle(self);
                 return true;
@@ -1696,7 +1703,9 @@ impl State {
             }
             return true;
         }
-        if self.markers.open && matches!(k.key, Key::Delete | Key::Backspace) {
+        if (self.markers.open || multi && self.studio.captions.is_some())
+            && matches!(k.key, Key::Delete | Key::Backspace)
+        {
             // Never delete a video shot from inside the marker inspector.
             return true;
         }

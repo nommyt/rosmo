@@ -6,7 +6,7 @@ use rosmo::{
     sequence::{Change, Kind},
 };
 pub fn height(s: &State) -> f32 {
-    246. + fx::extra(s) + sound::extra(s) + markers::height(s)
+    246. + captions::height(s) + fx::extra(s) + sound::extra(s) + markers::height(s)
 }
 fn short(path: &Path) -> String {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -1205,6 +1205,7 @@ pub fn timeline(s: &State, w: f32) -> El {
             s.studio.seek(s.studio.frame + 1)
         }))
         .child(spacer())
+        .child(captions::button(s))
         .child(markers::button(s))
         .child(tool("sequence-key", "Toggle camera key (K)", &KEY, |s| {
             s.studio.camera_key(false)
@@ -1470,6 +1471,6 @@ pub fn timeline(s: &State, w: f32) -> El {
                 .saturating_sub(span / 2)
                 .min(total.saturating_sub(span));
         });
-    col().size(w,height(s)).fill(c(PANEL)).child(controls).child(markers::ribbon(s,width)).child(col().px(20.).gap(4.).child(bar).child(pan)
+    col().size(w,height(s)).fill(c(PANEL)).child(controls).child(markers::ribbon(s,width)).child(captions::ribbon(s,width)).child(col().px(20.).gap(4.).child(bar).child(pan)
         .child(label("Drag clips to reorder    ·    S to split    ·    Drag diamonds to retime    ·    [  ] to jump between keys",11.,450.,DIM)))
 }

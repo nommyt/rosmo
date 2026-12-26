@@ -48,6 +48,7 @@ Use Command on macOS and Ctrl on Linux for Mod. Shortcuts apply to the current w
 **Sequence shortcuts**
 
 | Key | Action |
+| C | Edit captions, titles and SRT timing |
 | S | Split the shot at the playhead |
 | K | Add or remove a key in the shot at the playhead |
 | F | Add a local correction with return keys |

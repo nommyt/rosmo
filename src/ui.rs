@@ -1,3 +1,4 @@
+pub(crate) mod captions;
 pub(crate) mod connection;
 mod fx;
 pub mod guide;
@@ -2817,6 +2818,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })
                 .child(if s.markers.open {
                     markers::inspector(s, panel)
+                } else if multi && let Some(p) = &s.studio.captions {
+                    captions::inspector(s, p, panel)
                 } else if multi {
                     sequence::inspector(s, panel)
                 } else {

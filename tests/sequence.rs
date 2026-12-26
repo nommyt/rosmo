@@ -209,6 +209,15 @@ fn sequence_cli() {
     assert_eq!(run(&["undo", "3"], None, true)["frames"], 37);
     assert_eq!(run(&["diff", "redo"], None, true)["snapshot"], 3);
     assert_eq!(run(&["redo", "4"], None, true)["revision"], 5);
+    let cue = json!({"op":"caption","cue":{"start":7,"end":11,"text":"SNOW","style":{"look":"yellow","size":12,"y":50}}});
+    let add = |rev| Some(json!({"revision":rev,"ops":[cue]}));
+    assert_eq!(run(&["edit", "-"], add(5), true)["revision"], 6);
+    run(&["edit", "-"], add(6), false);
+    assert_eq!(run(&["camera", "9"], None, true)["caption"]["text"], "SNOW");
+    assert_eq!(run(&["srt", "sub.srt"], None, true)["revision"], 6);
+    run(&["srt", "sub.srt"], None, false);
+    run(&["review", "sub.png", "captions"], None, true);
+    assert!(root.join("sub.png").is_file());
     let pixels = ff(&[
         "-i",
         file,
@@ -1386,5 +1395,68 @@ fn tracking_queue_skips_invisible_estimates_and_maps_repeated_frames() -> anyhow
             .collect();
         assert_eq!(covered, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn subtitles_follow_output_time_across_cuts_and_repeated_samples() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut t = Timeline::default();
+    let mut slow = segment(30., 12);
+    slow.speed = 0.25;
+    t.insert(0, slow)?;
+    let op = |v: Value| serde_json::from_value::<Change>(v).unwrap();
+    let input = dir.path().join("input.srt");
+    fs::write(
+        &input,
+        "1\n00:00:00,033 --> 00:00:00,600\nSnow\nDay\n\n2\n00:00:00,600 --> 00:00:01,000\nFinish\n",
+    )?;
+    let import = op(json!({"op":"import_srt","path":input}));
+    t.change(import.clone())?;
+    assert!(!t.repeated_sample(0, 1));
+    assert!(t.repeated_sample(1, 2));
+    assert!(t.caption(0).is_none());
+    assert_eq!(t.caption(1).unwrap().text, "Snow\nDay");
+    assert_eq!(t.caption(18).unwrap().text, "Finish");
+    let original = t.captions.clone();
+    assert!(t.change(import).is_err());
+    assert!(
+        t.change(op(
+            json!({"op":"caption","from":1,"cue":{"start":3,"end":20,"text":"Conflicting"}})
+        ))
+        .is_err()
+    );
+    assert!(
+        t.change(op(
+            json!({"op":"caption","from":4,"cue":{"start":3,"end":9,"text":"Missing"}})
+        ))
+        .is_err()
+    );
+    assert_eq!(t.captions, original);
+    t.change(Change::Split { index: 0, frame: 6 })?;
+    t.change(Change::Move { index: 0, to: 1 })?;
+    assert_eq!(t.captions, original);
+    let output = dir.path().join("export.srt");
+    t.output.format = 3;
+    assert_eq!(t.write_srt(&output)?, 2);
+    assert!(t.write_srt(&output).is_err());
+    t.output.format = 0;
+    t.change(op(json!({"op":"split_caption","start":1,"frame":7})))?;
+    assert_eq!(t.captions.len(), 3);
+    t.change(op(json!({"op":"caption","from":7,"cue":{"start":8,"end":17,"text":"Fresh","style":{"look":"title"}}})))?;
+    t.change(op(json!({"op":"remove_caption","start":1})))?;
+    assert_eq!(t.caption(8).unwrap().text, "Fresh");
+    t.change(op(
+        json!({"op":"caption_style","style":{"look":"mono","y":30}}),
+    ))?;
+    assert!(t.captions.iter().all(|c| c.style.y == 30));
+    t.change(op(json!({"op":"import_srt","path":output,"replace":true})))?;
+    assert_eq!(t.captions, original);
+    t.change(op(json!({"op":"caption_visibility","visible":false})))?;
+    assert!(t.repeated_sample(0, 1));
+    t.save(dir.path())?;
+    let reopened = Timeline::open(dir.path())?;
+    assert!(reopened.hide_captions);
+    assert_eq!(reopened.captions, original);
     Ok(())
 }

@@ -320,6 +320,10 @@ impl Settings {
 #[serde(deny_unknown_fields)]
 pub struct Timeline {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captions: Vec<crate::captions::Caption>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_captions: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<crate::markers::Marker>,
     pub version: u8,
     pub revision: u64,
@@ -337,6 +341,8 @@ impl Default for Timeline {
             revision: 0,
             fps: 30.,
             clips: vec![],
+            captions: vec![],
+            hide_captions: false,
             marks: vec![],
             music: None,
             more_music: vec![],
@@ -453,6 +459,31 @@ impl CameraMove {
 #[derive(Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
+    Caption {
+        from: Option<usize>,
+        cue: crate::captions::Caption,
+    },
+    SplitCaption {
+        start: usize,
+        frame: usize,
+    },
+    RemoveCaption {
+        start: usize,
+    },
+    CaptionStyle {
+        style: crate::captions::Style,
+    },
+    CaptionVisibility {
+        visible: bool,
+    },
+    ImportSrt {
+        path: PathBuf,
+        #[serde(default)]
+        replace: bool,
+        #[serde(default)]
+        style: crate::captions::Style,
+    },
+
     Mark {
         index: Option<usize>,
         mark: crate::markers::Mark,
@@ -702,6 +733,7 @@ impl Timeline {
         );
         // Absolute cues can sit beyond a shortened timeline. They
         // become visible again when the sequence grows.
+        crate::captions::validate(&self.captions)?;
         crate::markers::validate(&self.marks, usize::MAX)?;
         self.output.edit().validate(1)?;
         let mut incoming = 0;
@@ -757,6 +789,9 @@ impl Timeline {
     /// A slow shot can display a source sample for several ticks. Never
     /// skip a dissolve, wipe or dip, even if neither input advances.
     pub fn repeated_sample(&self, a: usize, b: usize) -> bool {
+        if self.captions_visible() && self.caption(a) != self.caption(b) {
+            return false;
+        }
         let (mut start, mut incoming) = (0, 0);
         for c in &self.clips {
             let end = start + c.len_at(self.fps);
@@ -889,6 +924,16 @@ impl Timeline {
             Ok(())
         };
         match op {
+            Change::Caption { from, cue } => self.set_caption(from, cue)?,
+            Change::SplitCaption { start, frame } => self.split_caption(start, frame)?,
+            Change::RemoveCaption { start } => self.remove_caption(start)?,
+            Change::CaptionStyle { style } => self.style_captions(style)?,
+            Change::CaptionVisibility { visible } => self.hide_captions = !visible,
+            Change::ImportSrt {
+                path,
+                replace,
+                style,
+            } => self.import_srt(&path, replace, style)?,
             Change::Mark { index, mark } => self.mark(index, mark)?,
             Change::Highlights {
                 index,

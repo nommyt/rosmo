@@ -891,6 +891,7 @@ pub(crate) fn pump(
     mut pipe: impl Write + Send,
     packed: bool,
     total: usize,
+    mut captions: Option<crate::captions::Writer<'_>>,
     mut render: impl FnMut(usize, Option<VideoSlot>) -> Result<(Delivery, usize)>,
 ) -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
@@ -902,11 +903,17 @@ pub(crate) fn pump(
             }
         }
         let writer = scope.spawn(move || -> Result<()> {
+            let mut f = 0;
             for (frame, count) in queue {
                 let mut write = |bytes: &[u8]| -> Result<()> {
                     for _ in 0..count {
-                        pipe.write_all(bytes)
-                            .context("Encoder stopped. Check disk space and FFmpeg codecs")?;
+                        if let Some(writer) = &mut captions {
+                            writer.write(&mut pipe, f, bytes)?;
+                        } else {
+                            pipe.write_all(bytes)
+                                .context("Encoder stopped. Check disk space and FFmpeg codecs")?;
+                        }
+                        f += 1;
                     }
                     Ok(())
                 };
@@ -972,37 +979,43 @@ pub fn encode(
         crate::audio::mix(enc, c, edit, edit.start, false)
     })?;
     let (mut proc, input) = start_encoder(enc, temp.path())?;
-    pump(input, packed, edit.end - edit.start, |offset, slot| {
-        ensure!(progress(offset), "Export canceled");
-        let f = edit.start + offset;
-        dec.advance(f)?;
-        let output = if let Some(mut slot) = slot {
-            let flow = crate::gpu::prepare_flow(
-                &mut dec.motion,
-                &dec.frame,
-                &c.rig,
-                f,
-                edit.flow,
-                Some(&mut slot),
-            );
-            Delivery::Gpu(Box::new(slot.submit(&crate::video::Render {
-                frame: &dec.frame,
-                rig: &c.rig,
-                f,
-                e: edit,
-                lut,
-                dims: (w, h),
-                flow,
-            })?))
-        } else {
-            let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
-            Delivery::Bytes(
-                dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow),
-                None,
-            )
-        };
-        Ok((output, 1))
-    })?;
+    pump(
+        input,
+        packed,
+        edit.end - edit.start,
+        None,
+        |offset, slot| {
+            ensure!(progress(offset), "Export canceled");
+            let f = edit.start + offset;
+            dec.advance(f)?;
+            let output = if let Some(mut slot) = slot {
+                let flow = crate::gpu::prepare_flow(
+                    &mut dec.motion,
+                    &dec.frame,
+                    &c.rig,
+                    f,
+                    edit.flow,
+                    Some(&mut slot),
+                );
+                Delivery::Gpu(Box::new(slot.submit(&crate::video::Render {
+                    frame: &dec.frame,
+                    rig: &c.rig,
+                    f,
+                    e: edit,
+                    lut,
+                    dims: (w, h),
+                    flow,
+                })?))
+            } else {
+                let flow = dec.motion.at(&dec.frame, &c.rig, f, edit.flow);
+                Delivery::Bytes(
+                    dec.frame.with_flow(&c.rig, f, edit, lut, (w, h), flow),
+                    None,
+                )
+            };
+            Ok((output, 1))
+        },
+    )?;
     ensure!(proc.0.wait()?.success(), "FFmpeg encode failed");
     if !progress(edit.end - edit.start) {
         bail!("Export canceled")

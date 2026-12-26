@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Shared Osmo processing engines for the Rune editor and command-line tools.
 pub mod audio;
+pub mod captions;
 pub mod color;
 pub mod composite;
 pub mod djmd;

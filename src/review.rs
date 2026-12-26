@@ -94,6 +94,14 @@ fn choose(t: &Timeline, selection: &str, offset: usize) -> Result<Vec<usize>> {
         );
         gaps.sort_by_key(|g| std::cmp::Reverse(g.frames()));
         frames.extend(gaps.iter().take(36).map(|g| g.frame));
+    } else if selection == "captions" {
+        ensure!(t.captions_visible(), "Captions hidden or 360° output");
+        let n = t.captions.partition_point(|c| c.start < total);
+        ensure!(n > 0, "No captions on this timeline");
+        for i in 0..n.min(36) {
+            let c = &t.captions[if n <= 36 { i } else { i * (n - 1) / 35 }];
+            frames.push((c.start + c.end.min(total) - 1) / 2);
+        }
     } else if selection == "marks" {
         frames.extend(t.markers().into_iter().map(|m| m.output));
         ensure!(!frames.is_empty(), "No visible markers within this trim");

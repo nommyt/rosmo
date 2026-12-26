@@ -65,6 +65,7 @@ impl Reader {
 }
 #[derive(Default)]
 pub struct Mixer {
+    captions: crate::captions::Cache,
     readers: Vec<Reader>,
     live: Option<(usize, [f32; 4])>,
     next: Option<(usize, std::thread::JoinHandle<Result<Reader>>)>,
@@ -247,9 +248,10 @@ impl Mixer {
         result
     }
     pub fn frame(&mut self, t: &Timeline, f: usize, dims: (usize, usize)) -> Result<Vec<u8>> {
-        let (Delivery::Bytes(bytes, _), _) = self.compose(t, &t.spans(), f, dims, None)? else {
+        let (Delivery::Bytes(mut bytes, _), _) = self.compose(t, &t.spans(), f, dims, None)? else {
             unreachable!()
         };
+        self.captions.paint(t, f, dims, &mut bytes, self.deep)?;
         Ok(bytes)
     }
     fn compose(
@@ -836,10 +838,16 @@ impl Timeline {
             ..Default::default()
         };
         let spans = self.spans();
-        media::pump(input, packed, total, |f, slot| {
-            ensure!(progress(f), "Export canceled");
-            mixer.compose(self, &spans, f, dims, slot)
-        })?;
+        media::pump(
+            input,
+            packed,
+            total,
+            crate::captions::Writer::new(self, dims, packed),
+            |f, slot| {
+                ensure!(progress(f), "Export canceled");
+                mixer.compose(self, &spans, f, dims, slot)
+            },
+        )?;
         ensure!(process.0.wait()?.success(), "FFmpeg sequence export failed");
         if let Some(handle) = worker {
             handle

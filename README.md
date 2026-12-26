@@ -1,4 +1,4 @@
-# rosmo 0.25.1
+# rosmo 0.26
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -49,6 +49,17 @@ For the 0014 framing, select **Smooth POV → Action wide** before **Auto tilt**
 Open a 360 clip in **Clip editor → Frame** and set the in and out points. **Rider POV** sets a wide 16:9 lens aimed forward and down, with horizon stabilization. **Smooth POV** pairs the smoother gyro response with a stereographic lens, 170° horizontal field of view and −47° pitch. Auto tilt uses Smooth POV when Smooth is selected and Rider POV otherwise. Adjust the field of view up to 175° and use **Wide-angle curvature** to change edge distortion. At 0% straight lines stay straight. At 100% the lens uses stereographic projection. Older edits start at 0%. Use Rosmo 0.9 or later to reopen a curved lens edit.
 
 For dual-lens Osmo footage, **Auto tilt** starts from the same preset and analyzes just the trim. It aims to put the leading edge of a dark snowboard 71% down the image. It follows the camera’s smoothed heading through turns and adjusts only tilt. It works best with the camera facing forward, the board near the lower center and clear snow behind it. Gloves, shadows, white boards and sustained obstructions can cause misses. Check sharp bumps in the preview and drag or adjust the generated keyframes as needed. Undo removes the pass. The timeline fits dense keyframes to the trim. Use − and + to zoom. Thumbnails update after scrolling stops and show the visible range at a fixed viewing angle without grading. POV actions are available before adding camera keys or subject tracking.
+
+## Edit captions and titles
+
+Place one or more shots in **Sequence**. Press **C** or click **CC**. Seek to a gap, choose **At playhead**, type a title or subtitle and click **Add caption**. A new cue lasts up to 2.5 seconds and stops before the next cue. To correct a line, select it in the list or on the lane, edit and save.
+
+- Drag the middle of a cue to move it. Drag either end to trim. The edges snap to shot boundaries, markers, neighboring cues and the playhead. Use the frame buttons for fine changes. **Out** includes the current frame.
+- Split a cue to change wording partway through a shot. Text stays on the sequence clock across transitions, freezes, cuts and speed edits. If you rearrange shots, review the timing again. Shortening the sequence keeps later cues in the project.
+- Choose Box, Edge, Gold, Title or Mono. Adjust the size and vertical position, or use **Style all**. Check portrait framing after switching aspect ratios. Fonts wrap to the output width and may vary across platforms. Use simple left-to-right text on Linux.
+- Import plain UTF-8 SRT into free space or type lines manually. Rosmo does not transcribe speech. Export SRT for a separate timed text file. SRT carries timing and words only.
+
+Visible captions appear over the assembled picture in preview, stills, review sheets and flat video exports. **Hide** leaves the cues editable. For 360° output, use **Export SRT** separately so the player can keep subtitles in view when the viewer turns.
 
 ## Reframe a sequence shot
 
@@ -155,7 +166,7 @@ Choose the installation chapter for your platform. Open a folder from Projects o
 The archive contains the executable, a desktop entry, an icon and an optional user-local installer. Extract it, open the directory and run the following.
 
 ```sh
-sudo pacman -S --needed ffmpeg wayland libxkbcommon vulkan-icd-loader
+sudo pacman -S --needed ffmpeg wayland libxkbcommon vulkan-icd-loader fontconfig freetype2 ttf-dejavu
 ./rosmo
 ```
 
@@ -163,7 +174,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.25.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.26.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

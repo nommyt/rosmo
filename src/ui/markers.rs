@@ -116,6 +116,7 @@ fn select(s: &mut State, target: Target, seek: bool) {
 }
 
 pub fn toggle(s: &mut State) {
+    s.studio.captions = None;
     s.markers.review = None;
     s.markers.open = !s.markers.open;
     if s.markers.open {
@@ -156,6 +157,7 @@ fn edit(s: &mut State, index: Option<usize>, mark: Mark) {
 }
 
 pub fn add(s: &mut State) {
+    s.studio.captions = None;
     s.markers.review = None;
     let st = &s.studio;
     if st.active && st.doc.clips.is_empty() {
@@ -226,7 +228,7 @@ pub fn snap(s: &State, frame: usize, width: f32) -> usize {
     nearest(frame, points(s).iter().map(|p| p.output), width, span)
 }
 
-fn nearest(
+pub(super) fn nearest(
     frame: usize,
     candidates: impl Iterator<Item = usize>,
     width: f32,
