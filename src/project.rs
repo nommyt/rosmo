@@ -32,6 +32,7 @@ pub struct Patch {
     pub camera_move: Option<crate::sequence::CameraMove>,
     pub set: Option<Value>,
     pub keyframe: Option<Keyframe>,
+    pub key_range: Option<crate::edit::KeyRange>,
     pub connection: Option<crate::edit::Connection>,
 }
 #[derive(Clone, Default, Deserialize)]
@@ -302,6 +303,9 @@ impl Project {
                 "Keyframe outside source or covered by tracking"
             );
             e.set_camera(k.frame, k.camera, true);
+        }
+        if let Some(range) = patch.key_range {
+            e.edit_keys(e.start..e.end, c.fps, range)?;
         }
         if let Some(m) = patch.connection {
             e.connect(m.frame, m.curve)?;

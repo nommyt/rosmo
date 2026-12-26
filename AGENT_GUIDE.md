@@ -1,4 +1,4 @@
-# Headless editing with rosmo 0.26.1
+# Headless editing with rosmo 0.27
 
 Use `rosmo agent schema` for the command list, edit fields, numeric choices and an example patch. Every agent invocation returns a single JSON value on stdout. Diagnostics go to stderr. Check the exit code before consuming a result. A nonzero exit has an error field. The CLI runs without a Rune window, network service or MCP daemon.
 
@@ -397,6 +397,28 @@ rosmo agent status reel-job
 ```
 
 The sheet command samples the trim at evenly spaced bin centers. Use 1–36 tiles. The result gives frame numbers in row-major order, columns, tile dimensions, fps and proxy usage. Use still for a 16-bit PNG from the original lenses. The desktop guides and selection overlay are excluded from these renders. Use inspect for the complete JSON, which may include thousands of tracking samples. Use summary with an optional frame number to get the camera, box, estimated frame count and current revision in a small response.
+
+## Transfer camera keys
+
+For one source, run `rosmo agent keyframes INPUT.rosmo FIRST LAST`. For a sequence, run `rosmo agent timeline DIRECTORY keyframes INDEX FIRST LAST`. Both return the revision and a portable `block`. Use exact source-frame key positions, including both endpoints. Use the same key twice to copy one angle. Index is zero-based. The timeline command uses the shot's current output crop.
+
+This example copies a camera move from shot zero to shot one and fits it to 90 source-frame intervals. Both shots must have enough space inside their trims. Adjust the four frame numbers to the shot timings.
+
+```sh
+rosmo agent timeline "$project" keyframes 0 12 72 |
+  jq '{revision,ops:[{op:"key_range",index:1,action:{kind:"paste",block:.block,to:150,until:240}}]}' |
+  rosmo agent timeline "$project" edit -
+```
+
+For single-clip `agent edit`, place the action under `key_range` alongside `revision`. For `timeline edit`, use the action inside a `key_range` operation as above. The following actions use inclusive source frames.
+
+- `{"kind":"move","first":12,"last":72,"to":18,"until":94}` relocates and stretches a group. Omit until to preserve spacing.
+- `{"kind":"duplicate","first":12,"last":72,"to":100}` copies locally. An optional until sets the final key.
+- `{"kind":"reverse","first":12,"last":72}` mirrors camera timing and curves. Video and audio keep playing forward.
+- `{"kind":"delete","first":12,"last":72}` removes the selected keys.
+- `paste` takes the block returned by either keyframes command, `to` and optional `until`. Without until, the source frame rates determine the timing. Block keys use relative times from zero. Curves run between adjacent keys. The source default resolves inherited easing when shot defaults differ.
+
+The camera move must fit a free interval inside the trim and outside active subject tracking. Moves cannot cross unrelated keys or tracking. A collision or two keys rounding to one frame rejects the edit. Check the result with `camera` on the output clock or `summary` on the source clock.
 
 ## Change an edit
 

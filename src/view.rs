@@ -199,7 +199,10 @@ pub fn correction(e: &Edit, frames: usize, f: usize, radius: usize, cam: [f32; 4
         let i = e.keys.partition_point(|k| k.0 < edge);
         if i > 0
             && i < e.keys.len()
-            && !matches!(e.curve_from(e.keys[i - 1].0), Curve::Linear | Curve::Hold)
+            && !matches!(
+                e.curve_from(e.keys[i - 1].0),
+                Curve::Linear | Curve::Hold | Curve::Jump
+            )
         {
             ensure!(
                 e.keys[i - 1].1 == e.keys[i].1,

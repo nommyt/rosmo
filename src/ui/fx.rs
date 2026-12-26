@@ -5,62 +5,7 @@ use rosmo::effects::{Effect, Kind, Shape};
 use rosmo::sequence::Change;
 
 pub(super) const GOLD: u32 = 0xffc381;
-#[derive(Clone, Copy)]
-struct Scope {
-    index: Option<usize>,
-    start: usize,
-    end: usize,
-    frame: usize,
-    fps: f64,
-}
 impl Scope {
-    fn current(s: &State) -> Option<Self> {
-        if s.studio.active {
-            let st = &s.studio;
-            let (i, frame) = st.doc.locate(st.frame, st.index)?;
-            let c = &st.doc.clips[i];
-            Some(Self {
-                index: Some(i),
-                start: c.start,
-                end: c.end,
-                frame,
-                fps: c.fps,
-            })
-        } else {
-            Some(Self {
-                index: None,
-                start: s.edit.start,
-                end: s.edit.end,
-                frame: s.frame,
-                fps: s.fps() as f64,
-            })
-        }
-    }
-    fn edit(self, s: &State) -> &Edit {
-        match self.index {
-            Some(i) => &s.studio.doc.clips[i].edit,
-            None => &s.edit,
-        }
-    }
-    fn jump(self, s: &mut State, f: usize) {
-        let f = f.clamp(self.start, self.end - 1);
-        if let Some(i) = self.index {
-            let st = &mut s.studio;
-            let t = &st.doc;
-            let out = t.spans()[i].start + t.clips[i].local_frame(f, t.fps);
-            st.index = i;
-            st.seek(out);
-        } else {
-            s.seek(f)
-        }
-    }
-    fn message(self, s: &mut State, text: &str) {
-        if self.index.is_some() {
-            s.studio.message = text.into()
-        } else {
-            s.status = text.into()
-        }
-    }
     fn commit(self, s: &mut State, old: Option<Effect>, fx: Option<Effect>) {
         if old == fx {
             return;

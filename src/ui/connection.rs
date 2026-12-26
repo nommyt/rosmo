@@ -111,12 +111,15 @@ fn graph(m: Move, shot: Option<usize>, t: f32) -> El {
             .stroke(vec![point(0., x), point(1., x)], 1., c(FAINT))
             .stroke(vec![point(x, 0.), point(x, 1.)], 1., c(FAINT));
     }
-    if m.curve != Curve::Hold {
+    let step = matches!(m.curve, Curve::Hold | Curve::Jump);
+    if !step {
         shape = shape
             .stroke(vec![point(0., 0.), point(a, b)], 1.5, c(BLUE))
             .stroke(vec![point(1., 1.), point(u, v)], 1.5, c(BLUE));
     }
-    let path = if m.curve == Curve::Hold {
+    let path = if m.curve == Curve::Jump {
+        vec![point(0., 0.), point(0., 1.), point(1., 1.)]
+    } else if m.curve == Curve::Hold {
         vec![point(0., 0.), point(1., 0.), point(1., 1.)]
     } else {
         (0..=80)
@@ -141,7 +144,7 @@ fn graph(m: Move, shot: Option<usize>, t: f32) -> El {
         (point(u, v), 5., BLUE),
         (point(t, m.curve.sample(t)), 3.5, LIGHT),
     ] {
-        if m.curve == Curve::Hold && color == BLUE {
+        if step && color == BLUE {
             continue;
         }
         chart = chart.child(
@@ -152,7 +155,7 @@ fn graph(m: Move, shot: Option<usize>, t: f32) -> El {
                 .border(1., c(INK)),
         );
     }
-    if m.curve == Curve::Hold {
+    if step {
         chart
     } else {
         chart.on_drag(move |s: &mut State, d: &mut Drag, _| drag(s, d, shot, m))
@@ -226,6 +229,8 @@ pub(super) fn panel(
             .child(label(
                 if m.curve == Curve::Hold {
                     "Cuts at the next key"
+                } else if m.curve == Curve::Jump {
+                    "Cuts after the first key"
                 } else {
                     "Drag handles to customize"
                 },
@@ -277,10 +282,15 @@ pub(super) fn lane(
         };
         let n = ((hi - lo) / 5.).ceil() as usize;
         let mut pts = Vec::with_capacity(n + 2);
+        if curve == Curve::Jump && lo == start + 8. {
+            pts.push([0., 13.]);
+        }
         for i in 0..=n {
             let dx = (hi - lo) * i as f32 / n as f32;
             let t = (lo + dx - start - 8.) / (end - start - 16.);
-            let v = if curve == Curve::Hold {
+            let v = if curve == Curve::Jump {
+                1.
+            } else if curve == Curve::Hold {
                 0.
             } else {
                 curve.sample(t)

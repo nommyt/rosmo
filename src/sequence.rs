@@ -556,6 +556,10 @@ pub enum Change {
         camera: Option<[f32; 4]>,
         radius: Option<usize>,
     },
+    KeyRange {
+        index: usize,
+        action: crate::edit::KeyRange,
+    },
     MoveKeyframe {
         index: usize,
         frame: usize,
@@ -1124,6 +1128,18 @@ impl Timeline {
                     "No key at source frame {frame}"
                 );
                 Arc::make_mut(&mut c.edit).toggle_key(frame);
+            }
+            Change::KeyRange { index, action } => {
+                clip(index)?;
+                ensure!(
+                    self.output.format != 3,
+                    "Choose a reframed canvas for camera keys"
+                );
+                let c = &mut self.clips[index];
+                let mut e = (*c.edit).clone();
+                self.output.apply(&mut e);
+                e.edit_keys(c.start..c.end, c.fps, action)?;
+                c.edit = Arc::new(e);
             }
             Change::MoveKeyframe { index, frame, to } => {
                 let c = self.camera_clip(index, frame)?;

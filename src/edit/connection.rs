@@ -16,6 +16,7 @@ pub enum Curve {
     EaseIn,
     EaseOut,
     Hold,
+    Jump,
     FastBoth,
     Glide,
     Custom([f32; 4]),
@@ -76,6 +77,7 @@ impl Curve {
             Self::EaseIn => "Ease in",
             Self::EaseOut => "Ease out",
             Self::Hold => "Hold",
+            Self::Jump => "Jump",
             Self::FastBoth => "Fast ends",
             Self::Glide => "Glide",
             Self::Custom(_) => "Custom",
@@ -94,7 +96,7 @@ impl Curve {
             _ => [a, a, b, b],
         }
     }
-    fn valid(self) -> bool {
+    pub(super) fn valid(self) -> bool {
         match self {
             Self::Custom(p) => p.iter().all(|v| (0.0..=1.).contains(v)) && p[0] <= p[2],
             Self::Inherit => false,
@@ -113,6 +115,7 @@ impl Curve {
             Self::EaseIn => t * t,
             Self::EaseOut => t * (2. - t),
             Self::Hold => 0.,
+            Self::Jump => 1.,
             Self::FastBoth => cubic(0.8, 0.2, t),
             Self::Custom(_) | Self::Glide => {
                 let [x, y, u, v] = self.handles();
@@ -187,9 +190,16 @@ impl Edit {
     }
     // Shutter and gyro banking must never treat a held jump as a fast pan.
     pub(crate) fn crosses_hold(&self, lo: usize, hi: usize) -> bool {
-        let first = self.keys.partition_point(|k| k.0 <= lo).max(1);
-        let end = self.keys.partition_point(|k| k.0 <= hi);
-        (first..end).any(|i| self.curve_from(self.keys[i - 1].0) == Curve::Hold)
+        let first = self.keys.partition_point(|k| k.0 <= lo).saturating_sub(1);
+        let end = self
+            .keys
+            .partition_point(|k| k.0 < hi)
+            .min(self.keys.len().saturating_sub(1));
+        (first..end).any(|i| match self.curve_from(self.keys[i].0) {
+            Curve::Hold => self.keys[i + 1].0 <= hi,
+            Curve::Jump => self.keys[i].0 >= lo,
+            _ => false,
+        })
     }
 }
 

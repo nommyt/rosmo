@@ -24,6 +24,8 @@ Use Command on macOS and Ctrl on Linux for Mod. Shortcuts apply to the current w
 | Shift + Left / Right | Jump one second |
 | Home / End | First or last included frame |
 | [ / ] | Previous or next camera key |
+| Shift + K | Select, copy, move or reverse camera keys |
+| Mod + A / C / X / V | Select all, copy, cut or paste in Keyframe range |
 | − / + | Zoom the timeline around the playhead |
 | 0 | Fit the timeline |
 | M | Toggle audio monitoring |

@@ -1,4 +1,4 @@
-# rosmo 0.26.1
+# rosmo 0.27
 
 A local editor for projects of DJI Osmo 360 recordings and conventional videos. Edit individual sources and assemble them into a project timeline. The interface is native Rust with [Rune](https://github.com/anomalyco/rune). A wgpu compute pipeline handles projection, seam warping, blending and color processing on Metal or Vulkan. Rayon estimates optical flow and provides a CPU renderer. FFmpeg provides the media codecs. No account or cloud service is required.
 
@@ -133,6 +133,17 @@ Try **Tiny planet** on a snowboard run, **Sky tunnel** on a lift, or a twist to 
 
 Drag the gold block on the timeline to move it, or drag its ends to trim. The inspector strip seeks within one shot. **Set in** and **Set out** include the displayed frame. **Pulse** returns to the original framing. **In** builds to the effect, **Out** starts at its peak, and **Hold** keeps it steady. Use In and Out on opposite sides of a cut. Adjust strength, play from the start or remove the effect independently of the underlying camera. Timing follows the original recording through speed changes, trims and splits.
 
+## Edit keyframe ranges
+
+Open **Frame → Keyframe range** on a clip or **Sequence → Camera → Keyframe range** on a shot. **Shift K** opens and closes this tool. The small strip spans the source trim. Drag across diamonds to select consecutive keys or click one to seek. **Set first** and **Set last** use the key nearest the playhead. **Play selection** previews the move and returns to your previous position.
+
+- Drag any gold key on the main timeline to move the selection together. The group stops before other keys, the trim or a subject track. Release to record one undo step.
+- **Move to playhead** places the first selected key at the current frame. **End at playhead** keeps the first key in place and stretches or compresses the timing to the playhead. Leave enough frames for each key.
+- **Reverse** runs the camera move backward while the video continues forward. Curves reverse with the move. A reversed Hold becomes a Jump that cuts immediately after the starting key. For an exact 180° pan, the sign of the yaw change now chooses the direction. Review older edits with half-turns before exporting.
+- Copy or cut the selection, seek to free space in this or another shot and paste. The camera clipboard lasts for this app session. While the panel is open, use Command on Mac or Ctrl on Linux with A, C, X and V for select all, copy, cut and paste. Delete removes the selected keys. **Escape** closes the panel.
+
+Copies include angles, field of view and the curves between keys. The destination keeps its footage, lens model, stabilization, subject paths and effects. Rosmo converts the source timing to the new frame rate. A speed ramp can change the output duration. Check framing after an aspect ratio change. Select keys inside a single manual section between tracks. A paste into occupied space leaves the edit unchanged.
+
 ## Shape the motion between two keys
 
 Click the line between the camera diamonds. In **Frame** or **Sequence → Camera**, open **Motion curve**. The left key owns the move, so at a key you edit the move that starts there. The graph shows time along the bottom and progress toward the next camera angle up the side. A steep line means fast camera movement. **Play this move** previews the interval and returns to the playhead.
@@ -174,7 +185,7 @@ To add it to your launcher, run `./install-linux.sh`. This puts the binary under
 
 ### macOS on Apple Silicon
 
-Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.26.1.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
+Install FFmpeg with `brew install ffmpeg` and open the supplied `rosmo-0.27.app`. The local build is signed ad hoc. It is not notarized. The executable looks for Homebrew in /opt/homebrew/bin and /usr/local/bin before checking PATH. The editor can load the Osmo 360 D-Log M conversion LUT from an existing DJI Studio installation. The LUT is optional and is not included.
 
 ## Folder projects
 

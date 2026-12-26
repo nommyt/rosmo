@@ -1,7 +1,9 @@
 //! Serializable edits, camera automation and timeline geometry.
 mod connection;
+mod keys;
 use anyhow::{Result, ensure};
 pub use connection::{Connection, Connections, Curve, Move};
+pub use keys::{KeyBlock, KeyRange};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -344,7 +346,16 @@ impl Edit {
                 std::array::from_fn(|i| {
                     let delta = y[i] - x[i];
                     if i == 0 {
-                        wrap(x[i] + t * wrap(delta))
+                        // At a half-turn both arcs are equally short. Preserve the
+                        // sign so reversing the keys follows the same arc back.
+                        let arc = wrap(delta);
+                        wrap(
+                            x[i] + t * if arc == -180. && delta > 0. {
+                                180.
+                            } else {
+                                arc
+                            },
+                        )
                     } else {
                         x[i] + delta * t
                     }

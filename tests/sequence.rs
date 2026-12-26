@@ -218,6 +218,23 @@ fn sequence_cli() {
     run(&["srt", "sub.srt"], None, false);
     run(&["review", "sub.png", "captions"], None, true);
     assert!(root.join("sub.png").is_file());
+    let copied = run(&["keyframes", "0", "0", "11"], None, true);
+    assert_eq!(copied["block"]["fps"], 24.);
+    let paste = json!({"op":"key_range","index":1,"action":{"kind":"paste","block":copied["block"],"to":5}});
+    let report = run(&edit, Some(json!({"revision":6,"ops":[paste]})), true);
+    assert_eq!(report["revision"], 7);
+    let moved = run(&["keyframes", "1", "5", "19"], None, true);
+    assert_eq!(moved["block"]["fps"], 30.);
+    let reverse =
+        json!({"op":"key_range","index":1,"action":{"kind":"reverse","first":5,"last":19}});
+    run(
+        &edit,
+        Some(json!({"revision":7,"ops":[reverse,paste]})),
+        false,
+    );
+    assert_eq!(run(&["keyframes", "1", "5", "19"], None, true), moved);
+    assert_eq!(run(&["undo", "7"], None, true)["revision"], 8);
+    run(&["keyframes", "1", "5", "19"], None, false);
     let pixels = ff(&[
         "-i",
         file,

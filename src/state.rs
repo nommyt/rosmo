@@ -175,6 +175,7 @@ pub struct State {
     pub show_box: bool,
     pub moves_open: bool,
     pub fx_open: bool,
+    pub key_panel: crate::ui::keys::Panel,
     pub curve_open: bool,
     pub curve_drag: Option<crate::ui::connection::Draft>,
     pub fx_hover: Option<rosmo::effects::Kind>,
@@ -332,6 +333,7 @@ impl State {
             show_box: false,
             moves_open: false,
             fx_open: false,
+            key_panel: Default::default(),
             curve_open: false,
             curve_drag: None,
             fx_hover: None,
@@ -543,6 +545,7 @@ impl State {
         }
         self.pause();
         self.stop_strip.store(true, Ordering::Relaxed);
+        self.key_panel.clear();
         self.curve_drag = None;
         self.generation += 1;
         self.armed = false;
@@ -1579,7 +1582,11 @@ impl State {
             self.markers = Default::default();
             return true;
         }
+        if crate::ui::keys::shortcut(self, k) {
+            return true;
+        }
         if k.is_command('z') {
+            self.key_panel.clear();
             self.markers = Default::default();
             if multi {
                 self.studio.restore(k.mods.shift)

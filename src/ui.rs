@@ -2,6 +2,7 @@ pub(crate) mod captions;
 pub(crate) mod connection;
 mod fx;
 pub mod guide;
+pub(crate) mod keys;
 pub(crate) mod markers;
 mod repair;
 mod sequence;
@@ -15,6 +16,64 @@ use rune::{
     el, icon, row, text, tok::TextStyle,
 };
 use std::{path::Path, sync::atomic::Ordering};
+
+#[derive(Clone, Copy)]
+struct Scope {
+    index: Option<usize>,
+    start: usize,
+    end: usize,
+    frame: usize,
+    fps: f64,
+}
+impl Scope {
+    fn current(s: &State) -> Option<Self> {
+        if s.studio.active {
+            let st = &s.studio;
+            let (i, frame) = st.doc.locate(st.frame, st.index)?;
+            let c = &st.doc.clips[i];
+            Some(Self {
+                index: Some(i),
+                start: c.start,
+                end: c.end,
+                frame,
+                fps: c.fps,
+            })
+        } else {
+            Some(Self {
+                index: None,
+                start: s.edit.start,
+                end: s.edit.end,
+                frame: s.frame,
+                fps: s.fps() as f64,
+            })
+        }
+    }
+    fn edit(self, s: &State) -> &Edit {
+        match self.index {
+            Some(i) => &s.studio.doc.clips[i].edit,
+            None => &s.edit,
+        }
+    }
+    fn jump(self, s: &mut State, f: usize) {
+        let f = f.clamp(self.start, self.end - 1);
+        if let Some(i) = self.index {
+            let st = &mut s.studio;
+            let t = &st.doc;
+            let out = t.spans()[i].start + t.clips[i].local_frame(f, t.fps);
+            st.index = i;
+            st.seek(out);
+        } else {
+            s.seek(f)
+        }
+    }
+    fn message(self, s: &mut State, text: &str) {
+        if self.index.is_some() {
+            s.studio.message = text.into()
+        } else {
+            s.status = text.into()
+        }
+    }
+}
 
 const BG: u32 = 0x101115;
 const PANEL: u32 = 0x191b20;
@@ -1173,6 +1232,9 @@ fn follow_axes(at: usize, mode: rosmo::track::FollowMode, index: Option<usize>) 
     r
 }
 fn reframe(s: &State) -> El {
+    if s.key_panel.open && s.edit.format != 3 {
+        return keys::panel(s);
+    }
     if s.fx_open && s.edit.format != 3 {
         return fx::panel(s);
     }
@@ -1207,7 +1269,9 @@ fn reframe(s: &State) -> El {
                 .child(btn("reels", "Reels", |s| s.social(2))),
         );
     if s.edit.format != 3 {
-        p = p.child(fx::button(s.edit.effects.len()));
+        p = p
+            .child(fx::button(s.edit.effects.len()))
+            .child(keys::button());
         if !s.edit.tracking_at(f) {
             p = connection::panel(s, p, None, &s.edit, f, 0..s.frames());
         }
@@ -2497,6 +2561,12 @@ fn timeline(s: &State, w: f32) -> El {
             };
             let f = (base + d.x / d.w * len).round() as usize;
             let mode = d.data as usize;
+            if mode >= 10
+                && let Some(&(key, _)) = s.edit.keys.get(mode - 10)
+                && keys::highlight(s, None).is_some_and(|r| r.contains(&key))
+            {
+                return keys::drag(s, d, None, key, moved);
+            }
             if matches!(mode,1..=3|6|7|10..) && d.dx.abs() > 1. && d.data_rect[3] == 0. {
                 s.begin();
                 d.data_rect[3] = 1.
@@ -2624,9 +2694,11 @@ fn timeline(s: &State, w: f32) -> El {
         track = track.child(label("K   Add camera keyframe", 11., 500., DIM).absolute(9., 79.))
     }
     track = connection::lane(track, e, &e.keys, at, width, 78., Some(s.frame));
+    let selection = keys::highlight(s, None);
     for (i, (f, _)) in e.keys.iter().enumerate() {
-        if (left..right).contains(f) {
-            let x = at(*f);
+        let preview = keys::preview(s, &selection, *f);
+        if (left..right).contains(&preview) {
+            let x = at(preview);
             let prev = i
                 .checked_sub(1)
                 .map_or(f32::INFINITY, |j| x - at(e.keys[j].0));
@@ -2639,7 +2711,13 @@ fn timeline(s: &State, w: f32) -> El {
             track = track.child(
                 icon(&KEY, size)
                     .absolute(x - size * 0.5, 86. - size * 0.5)
-                    .color(c(if *f == s.frame { LIGHT } else { MINT })),
+                    .color(c(if selection.as_ref().is_some_and(|r| r.contains(f)) {
+                        fx::GOLD
+                    } else if *f == s.frame {
+                        LIGHT
+                    } else {
+                        MINT
+                    })),
             )
         }
     }

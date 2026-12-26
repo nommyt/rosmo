@@ -551,6 +551,9 @@ pub fn inspector(s: &State, h: f32) -> El {
             }
         }
         1 => pane = sound::panel(s, pane),
+        3 if s.key_panel.open && t.output.format != 3 && !t.clips.is_empty() => {
+            pane = pane.child(keys::panel(s))
+        }
         3 if s.fx_open && t.output.format != 3 && !t.clips.is_empty() => {
             pane = pane.child(fx::panel(s))
         }
@@ -593,6 +596,7 @@ pub fn inspector(s: &State, h: f32) -> El {
                 }
                 pane = pane
                     .child(fx::button(t.clips[index].edit.effects.len()))
+                    .child(keys::button())
                     .child(step(
                         "FPV bank",
                         format!("{:.0}%", t.clips[index].edit.bank),
@@ -905,8 +909,10 @@ fn drag(s: &mut State, d: &mut Drag) {
     } else {
         None
     };
+    let selected = keys::highlight(s, Some(s.studio.index));
     let st = &mut s.studio;
     if d.cancelled || d.escaped {
+        s.key_panel.draft = None;
         st.ghost = None;
         return;
     }
@@ -1077,6 +1083,9 @@ fn drag(s: &mut State, d: &mut Drag) {
                 .clamp(spans[i].start, spans[i].end - 1)
         };
         let to = c.source_frame(target - spans[i].start, st.doc.fps);
+        if selected.is_some_and(|r| r.contains(&key)) {
+            return keys::drag(s, d, Some(i), key, to);
+        }
         match d.phase {
             Phase::Move => st.ghost = Some((d.window[0], timestamp(target, st.doc.fps))),
             Phase::Up => {
@@ -1408,17 +1417,20 @@ pub fn timeline(s: &State, w: f32) -> El {
                 selected.filter(|(i, _)| *i == index).map(|(_, f)| f),
             );
             let mut last = -10.;
+            let selection = keys::highlight(s, Some(index));
             for &(key, _) in part.visible_keys() {
                 if part.edit.tracking_at(key) {
                     continue;
                 }
-                let f = p.start + part.local_frame(key, t.fps);
+                let f = p.start + part.local_frame(keys::preview(s, &selection, key), t.fps);
                 let x = at(f);
                 if !(0.0..=width).contains(&x) || (x - last < 5. && f != st.frame) {
                     continue;
                 }
                 last = x;
-                let color = if f == st.frame {
+                let color = if selection.as_ref().is_some_and(|r| r.contains(&key)) {
+                    fx::GOLD
+                } else if f == st.frame {
                     LIGHT
                 } else if index == st.index {
                     MINT

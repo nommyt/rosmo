@@ -530,6 +530,7 @@ impl Studio {
     pub fn change(&mut self, op: Change) {
         if let Change::CameraMove { index, .. }
         | Change::CameraEffect { index, .. }
+        | Change::KeyRange { index, .. }
         | Change::Connection { index, .. }
         | Change::Stabilize { index, .. }
         | Change::Bank { index, .. }
@@ -696,6 +697,8 @@ impl Studio {
             Action::Edit("Camera effect")
         } else if matches!(op, Change::Stabilize { .. }) {
             Action::Edit("Stitching and stabilization")
+        } else if matches!(op, Change::KeyRange { .. }) {
+            Action::Edit("Camera key range")
         } else if matches!(op, Change::Connection { .. }) {
             Action::Edit("Camera curve")
         } else if merge {
