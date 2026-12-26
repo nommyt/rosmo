@@ -232,7 +232,10 @@ struct Key {
     tone: [f32; 5],
     strength: f32,
 }
-thread_local! {static CACHE:RefCell<Option<(Key,Arc<Lut>)>>=const{RefCell::new(None)};}
+// A transition alternates between two grades on every frame. Keep both
+// tables warm without retaining an unbounded chain of slider edits.
+type GradeCache = [Option<(Key, Arc<Lut>)>; 2];
+thread_local! {static CACHE:RefCell<GradeCache>=const{RefCell::new([None,None])};}
 /// Compile the same transform for Metal, Vulkan and Rayon, once per change.
 /// Keep the input LUT at its native resolution when grading is bypassed.
 pub fn compiled(e: &Edit, lut: Option<&Lut>) -> Option<Arc<Lut>> {
@@ -251,10 +254,12 @@ pub fn compiled(e: &Edit, lut: Option<&Lut>) -> Option<Arc<Lut>> {
         strength: e.lut_strength,
     };
     CACHE.with_borrow_mut(|cache| {
-        if let Some((old, table)) = cache
-            && *old == key
+        if let Some(i) = cache
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(old, _)| *old == key))
         {
-            return Some(table.clone());
+            cache.swap(0, i);
+            return cache[0].as_ref().map(|(_, table)| table.clone());
         }
         let mut grade = Grade::new(e, None);
         let [ev, _, _, w, t, ..] = e.grade;
@@ -314,13 +319,33 @@ pub fn compiled(e: &Edit, lut: Option<&Lut>) -> Option<Arc<Lut>> {
             min: Vec3::ZERO,
             scale: Vec3::splat((N - 1) as f32),
         });
-        *cache = Some((key, table.clone()));
+        cache[1] = cache[0].replace((key, table.clone()));
         Some(table)
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapping_grades_reuse_both_tables_and_evict_the_colder_one() {
+        let mut a = Edit::new(80);
+        a.color.profile = 1;
+        a.grade[0] = 0.5;
+        let mut b = a.clone();
+        b.grade[0] = 1.;
+        let id = |e: &Edit| compiled(e, None).unwrap().id;
+        let (x, y) = (id(&a), id(&b));
+        assert_ne!(x, y);
+        for _ in 0..4 {
+            assert_eq!((id(&a), id(&b)), (x, y));
+        }
+        let mut c = a.clone();
+        c.grade[0] = 2.;
+        assert_ne!(id(&c), y);
+        assert_eq!(id(&b), y);
+        assert_ne!(id(&a), x);
+    }
+
     #[test]
     fn transfer_and_profiles() {
         for k in 0..=1000 {

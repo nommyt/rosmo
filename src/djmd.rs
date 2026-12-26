@@ -311,7 +311,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
         let support = 4. * fps / 30.;
         let coverage = (i.min(raw.len() - 1 - i) as f32 / support - 1.).clamp(0., 1.);
         if coverage == 0. {
-            return (0., 0.);
+            return (0., 0., 0.);
         }
         // A sharp gyro jump can leave a false stationary peak on
         // either side. Clear the turn bonus across its whole stencil.
@@ -339,7 +339,19 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             let large = (bend / 1.5f32.to_radians()).powi(2);
             coverage * stable * small / ((1. + small) * (1. + large))
         };
-        (score(wide, 0.14), score(short, 0.10))
+        // A quiet moment within a steady sweep is different from a
+        // reversal. Compare headings 100 ms to either side of the apex.
+        // Both must lie on the same side, with the jump guard above.
+        let strength = |angle: f32| {
+            let v = angle / 0.4f32.to_radians();
+            v / (1. + v * v).sqrt()
+        };
+        let reversal = (strength(at(-3.)) * strength(at(3.))).max(0.);
+        (
+            score(wide, 0.14),
+            score(short, 0.10),
+            coverage * stable * reversal,
+        )
     };
     let confidence: Vec<_> = (0..raw.len())
         .map(|i| {
@@ -347,7 +359,7 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             let hi = (i + step).min(raw.len() - 1);
             let velocity = (raw[hi] - raw[lo]) * fps / (hi - lo).max(1) as f32;
             let rate = velocity / 90f32.to_radians();
-            let (wide, short) = curvature(i);
+            let (wide, short, reversal) = curvature(i);
             let weight = |turn: f32| {
                 let settled = (0.1 + 0.9 / (1. + rate * rate)) * (1. + turn / (1. + rate * rate));
                 0.08 + settled.powi(3)
@@ -365,7 +377,8 @@ fn smooth_heading(raw: &[f32], held: &[f32], fps: f32) -> Vec<f32> {
             let sweep = (raw[i + r] - raw[i - r]) * fps / (2 * span) as f32;
             let progress = 1. - 1. / (1. + (sweep / 4f32.to_radians()).powi(2));
             let apex = weight((1.25 + 0.375 * progress) * short);
-            moving + at_rest * (apex - moving)
+            let base = moving + at_rest * (apex - moving);
+            base * (1. + 0.4 * at_rest * reversal)
         })
         .collect();
     // A raised cosine has zero slope at both ends of its support.
@@ -451,6 +464,34 @@ fn smooth_preserves_holds_and_limits_lag_through_spins() {
     for i in 30..210 {
         assert!((path[i] - spin[i]).abs() <= 30.01_f32.to_radians());
         assert!((path[i] - path[i - 1]).to_degrees().abs() < 6.1);
+    }
+}
+
+#[test]
+fn smooth_reversals_do_not_turn_a_gyro_spike_into_a_carve() {
+    for hz in [24, 30, 60, 120] {
+        let mut raw = vec![0.; hz * 8];
+        raw[hz * 4] = 1.;
+        let path = smooth_heading(&raw, &raw, hz as f32);
+        assert!(path.iter().all(|x| x.abs() < 0.03));
+        let turn: Vec<_> = (0..hz * 8)
+            .map(|i| {
+                let t = (i as f32 / hz as f32 - 4.).abs();
+                -0.45 * (1. + t * t).sqrt()
+            })
+            .collect();
+        let path = smooth_heading(&turn, &turn, hz as f32);
+        let apex = path
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert!((apex as f32 / hz as f32 - 4.54).abs() < 0.1);
+        assert!(
+            path.windows(2)
+                .all(|w| (w[1] - w[0]).abs() * (hz as f32) < 0.65)
+        );
     }
 }
 

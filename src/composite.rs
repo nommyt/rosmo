@@ -25,6 +25,26 @@ struct Reader {
     edit: Edit,
     shown: Option<(usize, [f32; 4])>,
 }
+// Reuse immutable calibration, luma sampling plans and LUTs from active
+// readers only. Each seek still gets its own decoder and motion history.
+struct Inputs {
+    clip: Option<Arc<Clip>>,
+    lut: Option<Arc<Lut>>,
+}
+impl Inputs {
+    fn reuse(readers: &[Reader], part: &Segment) -> Self {
+        Self {
+            clip: readers
+                .iter()
+                .find(|r| r.clip.path == part.source)
+                .map(|r| r.clip.clone()),
+            lut: readers
+                .iter()
+                .find(|r| r.edit.lut == part.edit.lut)
+                .and_then(|r| r.lut.clone()),
+        }
+    }
+}
 impl Reader {
     fn new(
         index: usize,
@@ -33,15 +53,19 @@ impl Reader {
         output: Settings,
         deep: bool,
         rate: f64,
+        inputs: Inputs,
     ) -> Result<Self> {
-        let c =
-            Clip::load(&part.source).with_context(|| format!("Open {}", part.source.display()))?;
+        let c = match inputs.clip {
+            Some(c) => c,
+            None => Clip::load(&part.source)
+                .with_context(|| format!("Open {}", part.source.display()))?,
+        };
         ensure!(
             part.frames == c.frames && (c.fps - part.fps).abs() < 0.001,
             "Source changed since insertion"
         );
         let decoder = Arc::new(Mutex::new(Decoder::sequence(&c, f, deep, part, rate)?));
-        Self::projection(index, part, output, c, decoder)
+        Self::projection(index, part, output, c, decoder, inputs.lut)
     }
     fn projection(
         index: usize,
@@ -49,10 +73,14 @@ impl Reader {
         output: Settings,
         c: Arc<Clip>,
         decoder: Arc<Mutex<Decoder>>,
+        cached: Option<Arc<Lut>>,
     ) -> Result<Self> {
         let mut edit = (*part.edit).clone();
         output.apply(&mut edit);
-        let lut = edit.lut.as_deref().map(Lut::read).transpose()?;
+        let lut = match cached {
+            Some(lut) => Some(lut),
+            None => edit.lut.as_deref().map(Lut::read).transpose()?,
+        };
         Ok(Self {
             index,
             shown: None,
@@ -128,9 +156,24 @@ impl Mixer {
             let a = i.min(r.index);
             i.abs_diff(r.index) == 1 && t.clips[a].shares_overlap(&t.clips[a + 1], t.fps)
         }) {
-            Reader::projection(i, part, t.output, other.clip.clone(), other.decoder.clone())?
+            Reader::projection(
+                i,
+                part,
+                t.output,
+                other.clip.clone(),
+                other.decoder.clone(),
+                Inputs::reuse(&self.readers, part).lut,
+            )?
         } else {
-            Reader::new(i, part, f, t.output, self.deep, t.fps)?
+            Reader::new(
+                i,
+                part,
+                f,
+                t.output,
+                self.deep,
+                t.fps,
+                Inputs::reuse(&self.readers, part),
+            )?
         };
         {
             let mut d = r.decoder.lock().unwrap();
@@ -303,10 +346,11 @@ impl Mixer {
             let part = t.clips[i + 1].clone();
             let frame = part.source_frame(0, t.fps);
             let (output, deep, rate) = (t.output, self.deep, t.fps);
+            let inputs = Inputs::reuse(&self.readers, &part);
             self.next = Some((
                 i + 1,
                 std::thread::spawn(move || {
-                    let r = Reader::new(i + 1, &part, frame, output, deep, rate)?;
+                    let r = Reader::new(i + 1, &part, frame, output, deep, rate, inputs)?;
                     r.decoder.lock().unwrap().advance(frame)?;
                     Ok(r)
                 }),
@@ -1059,5 +1103,6 @@ fn matching_overlap_shares_decode_until_the_next_trim() -> Result<()> {
     m.frame(&changed, 15, dims)?;
     assert!(!Arc::ptr_eq(&m.readers[0].decoder, &m.readers[1].decoder));
     assert!(m.shown_camera(1, 16).is_some());
+    assert!(Arc::ptr_eq(&m.readers[0].clip, &m.readers[1].clip));
     Ok(())
 }

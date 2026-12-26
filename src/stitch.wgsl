@@ -2,7 +2,7 @@
 // two adjacent output pixels, keeping 48-bit writes word-aligned.
 @group(0) @binding(0) var<storage,read> src:array<u32>;
 @group(0) @binding(1) var<storage,read_write> dst:array<u32>;
-@group(0) @binding(2) var<storage,read> p:array<vec4f>;
+@group(0) @binding(2) var<uniform> p:array<vec4f,27>;
 @group(0) @binding(3) var<storage,read> lut:array<vec4f>;
 @group(0) @binding(4) var<storage,read> field:array<vec4f>;
 fn matrix(i:u32)->mat3x3f{return mat3x3f(p[i].xyz,p[i+1].xyz,p[i+2].xyz);}

@@ -324,7 +324,8 @@ impl Engine {
             )
         };
         let lut = make(sizes[2], upload);
-        let params = make(16 * 27, upload);
+        // Camera and grade parameters are constant across every pixel of a dispatch.
+        let params = make(16 * 27, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let flow = make(crate::flow::N * 16, upload);
         let entries: Vec<_> = [&src, &out, &params, &lut, &flow]
             .iter()

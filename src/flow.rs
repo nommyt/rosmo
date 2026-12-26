@@ -138,6 +138,11 @@ fn aggregate(costs: &[Costs], reverse: bool) -> Vec<Costs> {
     let mut prev: Costs = [0.; D];
     for step in 0..N * 2 {
         let i = if reverse { N - 1 - step % N } else { step % N };
+        // Once a row on the second lap exactly matches its first pass,
+        // the recurrence has identical inputs for the rest of the ring.
+        // Check periodically to avoid comparing all disparities every row.
+        let checkpoint = step >= N && step.is_multiple_of(16);
+        let first = if checkpoint { Some(out[i]) } else { None };
         // Independent lanes avoid a serial minimum dependency across
         // every disparity in both passes around the seam.
         let mut minima = [f32::INFINITY; 4];
@@ -145,6 +150,9 @@ fn aggregate(costs: &[Costs], reverse: bool) -> Vec<Costs> {
             let change = prev[k.saturating_sub(1)].min(prev[(k + 1).min(D - 1)]) + 1.25;
             out[i][k] = prev[k].min(change);
             minima[k % 4] = minima[k % 4].min(out[i][k] + costs[i][k]);
+        }
+        if first.is_some_and(|row| row == out[i]) {
+            break;
         }
         let floor = minima[0].min(minima[1]).min(minima[2].min(minima[3]));
         prev = std::array::from_fn(|k| out[i][k] + costs[i][k] - floor);
@@ -232,40 +240,46 @@ fn refine(strip: &[Row], offsets: &[f32]) -> Vec<f32> {
 fn cut(strip: &[Row], offsets: &[f32], prev: Option<&[Prior]>) -> Vec<f32> {
     const K: usize = SEARCH * 2 + 1;
     let mut costs = vec![[0.; K]; N];
-    costs.par_iter_mut().enumerate().for_each(|(i, items)| {
-        let shift = offsets[i] / STEP;
-        let sample = |lens: usize, x: f32| {
-            let pos = HALF as f32 + x + if lens == 0 { -shift } else { shift };
-            let p = pos as usize;
-            let a = &strip[i][lens];
-            a[p] + pos.fract() * (a[p + 1] - a[p])
-        };
-        // Prefer cutting beside thin features, even when both lenses
-        // agree at the center of an edge. Steering across the edge on
-        // consecutive frames can make a branch or pole flicker.
-        let taps: [[f32; 2]; K + 4] = std::array::from_fn(|k| {
-            let x = k as f32 - (SEARCH + 2) as f32;
-            [sample(0, x), sample(1, x)]
-        });
-        let error = taps.map(|[a, b]| (a - b).abs().min(0.18));
-        for (k, score) in items.iter_mut().enumerate() {
-            let x = k as f32 - SEARCH as f32;
-            // A thin branch can have the same background on both sides.
-            // Bound the contrast over the whole footprint of the cut so
-            // opposite slopes cannot cancel each other at its center.
-            let edge = |lens: usize| {
-                let [a, b, c] = [taps[k + 1][lens], taps[k + 2][lens], taps[k + 3][lens]];
-                a.max(b).max(c) - a.min(b).min(c)
+    costs
+        .par_iter_mut()
+        .with_min_len(32)
+        .enumerate()
+        .for_each(|(i, items)| {
+            let shift = offsets[i] / STEP;
+            let sample = |lens: usize, x: f32| {
+                let pos = HALF as f32 + x + if lens == 0 { -shift } else { shift };
+                let p = pos as usize;
+                let a = &strip[i][lens];
+                a[p] + pos.fract() * (a[p + 1] - a[p])
             };
-            *score =
-                (error[k] + error[k + 4]) * 0.3 + error[k + 1] + error[k + 3] + 2.4 * error[k + 2];
-            *score += 0.9 * (edge(0) + edge(1)).min(0.4);
-            *score += 0.003 * x.abs();
-            if let Some(p) = prev {
-                *score += 0.007 * p[i].trust * (x - p[i].field.y / STEP).abs().min(4.)
+            // Prefer cutting beside thin features, even when both lenses
+            // agree at the center of an edge. Steering across the edge on
+            // consecutive frames can make a branch or pole flicker.
+            let taps: [[f32; 2]; K + 4] = std::array::from_fn(|k| {
+                let x = k as f32 - (SEARCH + 2) as f32;
+                [sample(0, x), sample(1, x)]
+            });
+            let error = taps.map(|[a, b]| (a - b).abs().min(0.18));
+            for (k, score) in items.iter_mut().enumerate() {
+                let x = k as f32 - SEARCH as f32;
+                // A thin branch can have the same background on both sides.
+                // Bound the contrast over the whole footprint of the cut so
+                // opposite slopes cannot cancel each other at its center.
+                let edge = |lens: usize| {
+                    let [a, b, c] = [taps[k + 1][lens], taps[k + 2][lens], taps[k + 3][lens]];
+                    a.max(b).max(c) - a.min(b).min(c)
+                };
+                *score = (error[k] + error[k + 4]) * 0.3
+                    + error[k + 1]
+                    + error[k + 3]
+                    + 2.4 * error[k + 2];
+                *score += 0.9 * (edge(0) + edge(1)).min(0.4);
+                *score += 0.003 * x.abs();
+                if let Some(p) = prev {
+                    *score += 0.007 * p[i].trust * (x - p[i].field.y / STEP).abs().min(4.)
+                }
             }
-        }
-    });
+        });
     // Shortest path with one warmup lap, then backtrack.
     const {
         assert!(K <= u8::MAX as usize);
@@ -421,10 +435,14 @@ fn align(samples: &[Patch], tangent: &[f32]) -> Vec<Patch> {
 }
 
 fn polish(aligned: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f32]) {
-    let steps: Vec<_> = (0..N)
-        .into_par_iter()
+    // Neighboring windows overlap. Apply the bounded step directly at
+    // each knot so a depth edge doesn't drag the next surface with it.
+    offsets
+        .par_iter_mut()
+        .zip(tangent.par_iter_mut())
+        .enumerate()
         .with_min_len(32)
-        .map(|i| {
+        .for_each(|(i, (offset, t))| {
             let (mut xx, mut yy, mut xy, mut xe, mut ye) = (0.0015, 0.0015, 0., 0., 0.);
             for j in 0..7 {
                 let k = (i * SUB + RING + j - 3) % RING;
@@ -451,15 +469,11 @@ fn polish(aligned: &[Patch], offsets: &mut [f32], tangent: &mut [f32], bias: &[f
                 }
             }
             let denom = xx * yy - xy * xy;
-            (Vec2::new(yy * xe - xy * ye, xx * ye - xy * xe) / denom).clamp_length_max(0.8)
-        })
-        .collect();
-    for i in 0..N {
-        let d = (steps[(i + N - 1) % N] + steps[i] * 6. + steps[(i + 1) % N]) / 8.;
-        offsets[i] =
-            (offsets[i] + d.x * STEP).clamp(-(ZERO as f32) * STEP, (D - ZERO - 1) as f32 * STEP);
-        tangent[i] = (tangent[i] + d.y * TAU / RING as f32).clamp(-0.005, 0.005);
-    }
+            let d = (Vec2::new(yy * xe - xy * ye, xx * ye - xy * xe) / denom).clamp_length_max(0.8);
+            *offset =
+                (*offset + d.x * STEP).clamp(-(ZERO as f32) * STEP, (D - ZERO - 1) as f32 * STEP);
+            *t = (*t + d.y * TAU / RING as f32).clamp(-0.005, 0.005);
+        });
 }
 
 // Low frequency brightness differences in flat snow or sky show up as
@@ -702,6 +716,39 @@ pub fn metrics(frame: &Frame, rig: &Rig, flow: &Flow) -> (f32, f32) {
     }
     (sum * 255. / RING as f32).into()
 }
+#[test]
+fn converged_aggregation_matches_two_full_laps() {
+    // Include flat plateaus, depth changes, and a jump across the wrap.
+    let costs: Vec<Costs> = (0..N)
+        .map(|i| {
+            std::array::from_fn(|k| {
+                if i % 173 < 40 {
+                    0.
+                } else {
+                    (i * 37 + k * 71 + i * k) as f32 % 91. / 31.
+                }
+            })
+        })
+        .collect();
+    for reverse in [false, true] {
+        let actual = aggregate(&costs, reverse);
+        let mut state = [0f32; D];
+        for step in 0..2 * N {
+            let i = if reverse { N - 1 - step % N } else { step % N };
+            let row: Costs = std::array::from_fn(|k| {
+                let neighbor = state[k.saturating_sub(1)].min(state[(k + 1).min(D - 1)]);
+                state[k].min(neighbor + 1.25)
+            });
+            if step >= N {
+                assert_eq!(row, actual[i]);
+            }
+            state = std::array::from_fn(|k| row[k] + costs[i][k]);
+            let min = state.into_iter().fold(f32::INFINITY, f32::min);
+            state = state.map(|cost| cost - min);
+        }
+    }
+}
+
 #[test]
 fn translated_texture() {
     let mut line = [[0.; W]; 2];
